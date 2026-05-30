@@ -12,6 +12,8 @@
 #include "endpoint.h"
 #include "node_external_reference.h"
 
+#include <ngtcp2/ngtcp2_crypto_ossl.h>
+
 namespace node {
 
 using v8::Context;
@@ -21,6 +23,14 @@ using v8::ObjectTemplate;
 using v8::Value;
 
 namespace quic {
+
+namespace {
+uv_once_t crypto_init_flag = UV_ONCE_INIT;
+
+void InitNgtcp2CryptoOnce() {
+  ngtcp2_crypto_ossl_init();
+}
+}  // namespace
 
 void CreatePerIsolateProperties(IsolateData* isolate_data,
                                 Local<ObjectTemplate> target) {
@@ -33,6 +43,7 @@ void CreatePerContextProperties(Local<Object> target,
                                 Local<Value> unused,
                                 Local<Context> context,
                                 void* priv) {
+  uv_once(&crypto_init_flag, InitNgtcp2CryptoOnce);
   Realm* realm = Realm::GetCurrent(context);
   BindingData::InitPerContext(realm, target);
   Endpoint::InitPerContext(realm, target);

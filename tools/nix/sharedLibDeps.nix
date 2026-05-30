@@ -1,7 +1,10 @@
 {
   pkgs ? import ./pkgs.nix { },
+  withLief ? true,
+  withQuic ? false,
   withSQLite ? true,
   withSSL ? true,
+  withFFI ? true,
   withTemporal ? false,
 }:
 {
@@ -10,9 +13,8 @@
     brotli
     gtest
     libuv
+    merve
     nbytes
-    nghttp3
-    ngtcp2
     simdjson
     simdutf
     uvwasi
@@ -23,38 +25,31 @@
   hdr-histogram = pkgs.hdrhistogram_c;
   http-parser = pkgs.llhttp;
   nghttp2 = pkgs.nghttp2.overrideAttrs {
-    patches = [
-      (pkgs.fetchpatch2 {
-        url = "https://github.com/nghttp2/nghttp2/commit/7784fa979d0bcf801a35f1afbb25fb048d815cd7.patch?full_index=1";
-        revert = true;
-        excludes = [ "lib/includes/nghttp2/nghttp2.h" ];
-        hash = "sha256-RG87Qifjpl7HTP9ac2JwHj2XAbDlFgOpAnpZX3ET6gU=";
-      })
-    ];
+    version = "1.69.0";
+    src = pkgs.fetchurl {
+      url = "https://github.com/nghttp2/nghttp2/releases/download/v1.69.0/nghttp2-1.69.0.tar.bz2";
+      hash = "sha256-PxhfWxw+d4heuc8/LE2ksan3OiS/WVe4KRg60Tf4Lcg=";
+    };
   };
 }
+// (pkgs.lib.optionalAttrs withLief {
+  inherit (pkgs) lief;
+})
+// (pkgs.lib.optionalAttrs withQuic {
+  inherit (pkgs)
+    nghttp3
+    ngtcp2
+    ;
+})
 // (pkgs.lib.optionalAttrs withSQLite {
   inherit (pkgs) sqlite;
 })
-// (pkgs.lib.optionalAttrs withSSL {
-  openssl = pkgs.openssl.overrideAttrs (old: {
-    version = "3.5.4";
-    src = pkgs.fetchurl {
-      url = builtins.replaceStrings [ old.version ] [ "3.5.4" ] old.src.url;
-      hash = "sha256-lnMR+ElVMWlpvbHY1LmDcY70IzhjnGIexMNP3e81Xpk=";
-    };
-    doCheck = false;
-    configureFlags = (old.configureFlags or [ ]) ++ [
-      "no-docs"
-      "no-tests"
-    ];
-    outputs = [
-      "bin"
-      "out"
-      "dev"
-    ];
-  });
+// (pkgs.lib.optionalAttrs withFFI {
+  ffi = pkgs.libffiReal;
 })
+// (pkgs.lib.optionalAttrs withSSL ({
+  openssl = (import ./openssl-matrix.nix { inherit pkgs; }).openssl_3_5;
+}))
 // (pkgs.lib.optionalAttrs withTemporal {
   inherit (pkgs) temporal_capi;
 })
