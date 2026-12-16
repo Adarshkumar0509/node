@@ -48,7 +48,7 @@ class ParallelMove {
 
     // Named constructors.
     static RegisterLoad Const(ValueKind kind, int32_t constant) {
-      V8_ASSUME(kind == kI32 || kind == kI64);
+      V8_ASSUME(kind == kI32 || kind == kI64 || kind == kF32 || kind == kF64);
       return {kConstant, kind, constant};
     }
     static RegisterLoad Stack(int32_t offset, ValueKind kind) {
@@ -164,12 +164,13 @@ class ParallelMove {
       // - FP registers can only occur with f32 / f64 / s128 kinds (mixed kinds
       //   only if they hold the initial zero value).
       // - others must match exactly.
-      DCHECK_EQ(is_object_reference(register_move(dst)->kind),
-                is_object_reference(kind));
-      DCHECK_EQ(dst.is_fp(), register_move(dst)->kind == kF32 ||
-                                 register_move(dst)->kind == kF64 ||
-                                 register_move(dst)->kind == kS128);
-      if (!is_object_reference(kind) && !dst.is_fp()) {
+      DCHECK_EQ(is_reference(register_move(dst)->kind), is_reference(kind));
+      DCHECK(!dst.is_simd128() || register_move(dst)->kind == kS128);
+      DCHECK_EQ(dst.is_fp(),
+                register_move(dst)->kind == kF32 ||
+                    register_move(dst)->kind == kF64 ||
+                    (!dst.is_simd128() && register_move(dst)->kind == kS128));
+      if (!is_reference(kind) && !dst.is_fp()) {
         DCHECK_EQ(register_move(dst)->kind, kind);
       }
       // Potentially upgrade an existing `kF32` move to a `kF64` move.

@@ -126,7 +126,10 @@ def build_and_check(target):
   e = dict(os.environ)
   e['V8_GM_OUTDIR'] = f"{args.out}"
   e['V8_GM_BUILD_DIR_PREFIX'] = build_prefix
-  run([f"{sys.executable}", f"{GM}", f"{machine_target()}.release.gn_args"],
+  run([
+      f"{sys.executable}", f"{GM}", "quiet",
+      f"{machine_target()}.release.gn_args"
+  ],
       env=e)
 
   # Patch the default config according to our needs
@@ -158,17 +161,77 @@ def build_and_check(target):
         f.write(f"{extra} = {val}\n")
 
   # Build mksnapshot
-  run([f"{sys.executable}", f"{GM}", f"{machine_target()}.release.mksnapshot"],
+  run([
+      f"{sys.executable}", f"{GM}", "quiet",
+      f"{machine_target()}.release.mksnapshot"
+  ],
       env=e)
 
   # Generate static roots file and check if it changed
-  filename = f"static-roots-{target}.h"
-  out_file = Path(tempfile.gettempdir()) / filename
+  out_file = Path(tempfile.gettempdir()) / f"static-roots-{target}.h"
   run([f"{build_dir / 'mksnapshot'}", "--static-roots-src", f"{out_file}"])
-  target_file = V8_PATH / 'src' / 'roots' / filename
+  target_file = V8_PATH / 'src' / 'gen' / target / 'static-roots.h'
   if not filecmp.cmp(out_file, target_file):
     shutil.move(out_file, target_file)
     return True
+  return False
+
+
+def update_v8_internal_h():
+  print("-> Updating v8-internal.h")
+  internal_h_path = V8_PATH / 'include' / 'v8-internal.h'
+  content = internal_h_path.read_text()
+
+  common_values = {}
+
+  common_names_map = {
+      'UndefinedValue': 'kUndefinedValue',
+      'NullValue': 'kNullValue',
+      'TrueValue': 'kTrueValue',
+      'FalseValue': 'kFalseValue',
+      'EmptyString': 'kempty_string',
+      'TheHoleValue': 'kTheHoleValue',
+  }
+
+  for config in STATIC_ROOT_CONFIGURATIONS.keys():
+    file_path = V8_PATH / 'src' / 'gen' / config / 'static-roots.h'
+    if not file_path.exists():
+      print(
+          f"Warning: {file_path} does not exist. Skipping v8-internal.h update."
+      )
+      return False
+
+    file_content = file_path.read_text()
+
+    for internal_name, static_name in common_names_map.items():
+      match = re.search(
+          f"static constexpr Tagged_t {static_name} = (0x[0-9a-f]+);",
+          file_content)
+      if not match:
+        print(f"Error: Could not find {static_name} in {file_path}")
+        return False
+      val = match.group(1)
+      if internal_name in common_values:
+        if common_values[internal_name] != val:
+          print(
+              f"Error: Value mismatch for {internal_name}. {common_values[internal_name]} vs {val}"
+          )
+          return False
+      else:
+        common_values[internal_name] = val
+
+  new_content = content
+
+  for name, val in common_values.items():
+    pattern = f"V\\({name}, 0x[0-9a-f]+\\)"
+    replacement = f"V({name}, {val})"
+    new_content = re.sub(pattern, replacement, new_content)
+
+  if content != new_content:
+    print(f"Updating {internal_h_path}")
+    internal_h_path.write_text(new_content)
+    return True
+
   return False
 
 
@@ -185,6 +248,9 @@ else:
   for target in all_configs:
     if build_and_check(target):
       changed = True
+
+if update_v8_internal_h():
+  changed = True
 
 if changed:
   exit(1)

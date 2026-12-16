@@ -24,10 +24,8 @@ struct WasmModule;
 
 // We use ValueType instances constructed from canonical type indices, so we
 // can't let them get bigger than what we have storage space for.
-// We could raise this limit using unused bits in the ValueType, but that
-// doesn't seem urgent, as we have no evidence of the current limit being
-// an actual limitation in practice.
-static constexpr size_t kMaxCanonicalTypes = kV8MaxWasmTypes;
+// We can raise this limit as long as we have unused bits in the ValueType.
+static constexpr size_t kMaxCanonicalTypes = 2 * kV8MaxWasmTypes;
 // We don't want any valid modules to fail canonicalization.
 static_assert(kMaxCanonicalTypes >= kV8MaxWasmTypes);
 // We want the invalid index to fail any range checks.
@@ -49,10 +47,44 @@ static_assert(kMaxCanonicalTypes <= (1 << CanonicalValueType::kNumIndexBits));
 class TypeCanonicalizer {
  public:
   static constexpr CanonicalTypeIndex kPredefinedArrayI8Index{0};
-  static constexpr CanonicalTypeIndex kPredefinedArrayI16Index{1};
-  static constexpr CanonicalTypeIndex kPredefinedArrayExternRefIndex{2};
-  static constexpr CanonicalTypeIndex kPredefinedArrayFuncRefIndex{3};
-  static constexpr uint32_t kNumberOfPredefinedTypes = 4;
+  static constexpr CanonicalTypeIndex kPredefinedArrayI8SharedIndex{1};
+  static constexpr CanonicalTypeIndex kPredefinedArrayI16Index{2};
+  static constexpr CanonicalTypeIndex kPredefinedArrayI16SharedIndex{3};
+  static constexpr CanonicalTypeIndex kPredefinedArrayExternRefIndex{4};
+  static constexpr CanonicalTypeIndex kPredefinedArrayFuncRefIndex{5};
+  // Function signatures for compile-time builtins.
+  // Shorthands: "r" = nullable "externref", "e" = non-nullable "ref extern",
+  // "s" = "(ref shared null extern)", "t" = "(ref shared extern)".
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_e_i{6};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_t_i{7};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_e_r{8};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_t_s{9};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_e_rr{10};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_t_ss{11};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_e_rii{12};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_t_sii{13};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_i_r{14};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_i_s{15};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_i_ri{16};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_i_si{17};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_i_rr{18};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_i_ss{19};
+  // Shorthands: "a16" = nullable array of i16, "a8" analogous,
+  // "as16" = shared nullable array of i16, "as8" analogous,
+  // "n8" = non-nullable array of i8, "ns8" = non-nullable shared array of i8.
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_e_a16ii{20};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_t_as16ii{21};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_i_ra16i{22};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_i_sas16i{23};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_i_ra8i{24};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_i_sas8i{25};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_n8_r{26};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_ns8_s{27};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_e_a8ii{28};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_t_as8ii{29};
+  static constexpr CanonicalTypeIndex kPredefinedSigIndex_configureAll{30};
+
+  static constexpr uint32_t kNumberOfPredefinedTypes = 31;
 
   TypeCanonicalizer();
 
@@ -100,21 +132,23 @@ class TypeCanonicalizer {
   V8_EXPORT_PRIVATE size_t GetCurrentNumberOfTypes() const;
 
   // Prepares wasm for the provided canonical type index. This reserves enough
-  // space in the canonical rtts and the JSToWasm wrappers on the isolate roots.
-  V8_EXPORT_PRIVATE static void PrepareForCanonicalTypeId(
-      Isolate* isolate, CanonicalTypeIndex id);
+  // space in the canonical rtts on the isolate roots. If {shared}, it also
+  // reserves enough space in the shared canonical rtts of the shared space
+  // isolate.
+  V8_EXPORT_PRIVATE static void PrepareForCanonicalTypeId(Isolate* isolate,
+                                                          CanonicalTypeIndex id,
+                                                          SharedFlag shared);
   // Reset the canonical rtts and JSToWasm wrappers on the isolate roots for
   // testing purposes (in production cases canonical type ids are never freed).
   V8_EXPORT_PRIVATE static void ClearWasmCanonicalTypesForTesting(
       Isolate* isolate);
 
-  bool IsFunctionSignature(CanonicalTypeIndex index) const;
-  bool IsStruct(CanonicalTypeIndex index) const;
-  bool IsArray(CanonicalTypeIndex index) const;
-  bool IsShared(CanonicalTypeIndex index) const;
+  SharedFlag IsShared(CanonicalTypeIndex index) const;
   bool has_descriptor(CanonicalTypeIndex index) const;
+  bool is_descriptor(CanonicalTypeIndex index) const;
 
-  // Currently only used for heap verification.
+  // TODO(manoskouk): Implement a fast version of this if we have evidence that
+  // it is needed.
   uint8_t GetSubtypingDepth_Slow(CanonicalTypeIndex index) const {
     uint8_t depth = 0;
     const CanonicalType* type = canonical_types_[index];
@@ -125,7 +159,8 @@ class TypeCanonicalizer {
     return depth;
   }
 
-  bool IsHeapSubtype(CanonicalTypeIndex sub, CanonicalTypeIndex super) const;
+  V8_EXPORT_PRIVATE bool IsHeapSubtype(CanonicalTypeIndex sub,
+                                       CanonicalTypeIndex super) const;
   bool IsCanonicalSubtype_Locked(CanonicalTypeIndex sub_index,
                                  CanonicalTypeIndex super_index) const;
 
@@ -151,12 +186,12 @@ class TypeCanonicalizer {
     CanonicalTypeIndex describes{kNoType};
     Kind kind = kFunction;
     bool is_final = false;
-    bool is_shared = false;
+    SharedFlag is_shared = SharedFlag{false};
     // 1 unused byte in the struct.
 
     constexpr CanonicalType(const CanonicalSig* sig,
                             CanonicalTypeIndex supertype, bool is_final,
-                            bool is_shared)
+                            SharedFlag is_shared)
         : function_sig(sig),
           supertype(supertype),
           kind(kFunction),
@@ -167,7 +202,7 @@ class TypeCanonicalizer {
                             CanonicalTypeIndex supertype,
                             CanonicalTypeIndex descriptor,
                             CanonicalTypeIndex describes, bool is_final,
-                            bool is_shared)
+                            SharedFlag is_shared)
         : struct_type(type),
           supertype(supertype),
           descriptor(descriptor),
@@ -178,7 +213,7 @@ class TypeCanonicalizer {
 
     constexpr CanonicalType(const CanonicalArrayType* type,
                             CanonicalTypeIndex supertype, bool is_final,
-                            bool is_shared)
+                            SharedFlag is_shared)
         : array_type(type),
           supertype(supertype),
           kind(kArray),
@@ -187,7 +222,7 @@ class TypeCanonicalizer {
 
     constexpr CanonicalType(const CanonicalContType* type,
                             CanonicalTypeIndex supertype, bool is_final,
-                            bool is_shared)
+                            SharedFlag is_shared)
         : cont_type(type),
           supertype(supertype),
           kind(kCont),
@@ -228,8 +263,9 @@ class TypeCanonicalizer {
       // hashing.
       uint32_t supertype_index = MakeGroupRelative(type.supertype);
       static_assert(kMaxCanonicalTypes <= kMaxUInt32 >> 3);
-      uint32_t metadata =
-          (supertype_index << 2) | (type.is_shared << 1) | (type.is_final << 0);
+      uint32_t metadata = (supertype_index << 2) |
+                          ((type.is_shared.value()) << 1) |
+                          (type.is_final << 0);
       hasher.Add(metadata);
       switch (type.kind) {
         case CanonicalType::kFunction:
@@ -304,7 +340,11 @@ class TypeCanonicalizer {
 #if V8_HASHES_COLLIDE
       if (v8_flags.hashes_collide) return base::kCollidingHash;
 #endif  // V8_HASHES_COLLIDE
-      return hasher.hash();
+      size_t h = hasher.hash();
+      if constexpr (V8_LOWER_LIMITS_MODE_BOOL) {
+        h &= 0xf;
+      }
+      return h;
     }
   };
 
@@ -355,6 +395,7 @@ class TypeCanonicalizer {
           return type2.kind == CanonicalType::kCont &&
                  EqualContType(*type1.cont_type, *type2.cont_type);
       }
+      UNREACHABLE();
     }
 
     bool EqualTypes(base::Vector<const CanonicalType> types1,
@@ -459,13 +500,13 @@ class TypeCanonicalizer {
   // Conceptually a vector of CanonicalType. Modification generally requires
   // synchronization, read-only access can be done without locking.
   class CanonicalTypeVector {
-    static constexpr uint32_t kSegmentSize = 1024;
+    static constexpr uint32_t kSegmentSize = 2048;
     static constexpr uint32_t kNumSegments =
         (kMaxCanonicalTypes + kSegmentSize - 1) / kSegmentSize;
     static_assert(kSegmentSize * kNumSegments >= kMaxCanonicalTypes);
     static_assert(
         kNumSegments <= 1024,
-        "Reconsider this data structures when increasing kMaxCanonicalTypes");
+        "Reconsider this data structure when increasing kMaxCanonicalTypes");
 
    public:
     const CanonicalType* operator[](CanonicalTypeIndex index) const {
@@ -531,7 +572,9 @@ class TypeCanonicalizer {
     std::atomic<Segment*> segments_[kNumSegments]{};
   };
 
-  void AddPredefinedArrayTypes();
+  void AddPredefinedTypes();
+  void AddPredefinedSingletonGroup(CanonicalTypeIndex index,
+                                   const CanonicalType& type);
 
   CanonicalTypeIndex FindCanonicalGroup(const CanonicalGroup&) const;
   CanonicalTypeIndex FindCanonicalGroup(const CanonicalSingletonGroup&) const;

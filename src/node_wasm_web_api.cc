@@ -44,6 +44,7 @@ Local<Function> WasmStreamingObject::Initialize(Environment* env) {
 void WasmStreamingObject::RegisterExternalReferences(
     ExternalReferenceRegistry* registry) {
   registry->Register(New);
+  registry->Register(SetURL);
   registry->Register(Push);
   registry->Register(Finish);
   registry->Register(Abort);
@@ -106,7 +107,7 @@ void WasmStreamingObject::Push(const FunctionCallbackInfo<Value>& args) {
 
   if (chunk->IsArrayBufferView()) [[likely]] {
     Local<ArrayBufferView> view = chunk.As<ArrayBufferView>();
-    bytes = view->Buffer()->Data();
+    bytes = view->GetBuffer()->Data();
     offset = view->ByteOffset();
     size = view->ByteLength();
   } else if (chunk->IsArrayBuffer()) [[likely]] {
@@ -132,7 +133,7 @@ void WasmStreamingObject::Finish(const FunctionCallbackInfo<Value>& args) {
   CHECK(obj->streaming_);
 
   CHECK_EQ(args.Length(), 0);
-  obj->streaming_->Finish();
+  obj->streaming_->Finish(WasmStreaming::ModuleCachingCallback{});
 }
 
 void WasmStreamingObject::Abort(const FunctionCallbackInfo<Value>& args) {
@@ -156,7 +157,7 @@ void StartStreamingCompilation(const FunctionCallbackInfo<Value>& info) {
 
   // Create the wrapper object.
   std::shared_ptr<WasmStreaming> streaming =
-      WasmStreaming::Unpack(info.GetIsolate(), info.Data());
+      WasmStreaming::Unpack(info.GetIsolate(), info.DataV2());
   Environment* env = Environment::GetCurrent(info);
   Local<Object> obj;
   if (!WasmStreamingObject::Create(env, streaming).ToLocal(&obj)) {

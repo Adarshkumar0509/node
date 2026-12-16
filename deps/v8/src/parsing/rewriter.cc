@@ -20,6 +20,12 @@
   Visit(param);                                   \
   if (CheckStackOverflow()) return;
 
+// Use this macro when a recursive Process() call may mutate state that would be
+// invalid to consume once stack overflow has been reported.
+#define PROCESS_AND_RETURN_IF_STACK_OVERFLOW(param) \
+  Process(param);                                   \
+  if (CheckStackOverflow()) return;
+
 namespace v8::internal {
 
 class Processor final : public AstVisitor<Processor> {
@@ -124,7 +130,7 @@ void Processor::Process(ZonePtrList<Statement>* statements) {
   // early.
   for (int i = statements->length() - 1; i >= 0 && (breakable_ || !is_set_);
        --i) {
-    Visit(statements->at(i));
+    VISIT_AND_RETURN_IF_STACK_OVERFLOW(statements->at(i));
     statements->Set(i, replacement_);
   }
 }
@@ -141,7 +147,7 @@ void Processor::VisitBlock(Block* node) {
   // to prevent rewriting in that case.
   if (!node->ignore_completion_value()) {
     BreakableScope scope(this, node->is_breakable());
-    Process(node->statements());
+    PROCESS_AND_RETURN_IF_STACK_OVERFLOW(node->statements());
   }
   replacement_ = node;
 }
@@ -161,12 +167,12 @@ void Processor::VisitIfStatement(IfStatement* node) {
   // Rewrite both branches.
   bool set_after = is_set_;
 
-  Visit(node->then_statement());
+  VISIT_AND_RETURN_IF_STACK_OVERFLOW(node->then_statement());
   node->set_then_statement(replacement_);
   bool set_in_then = is_set_;
 
   is_set_ = set_after;
-  Visit(node->else_statement());
+  VISIT_AND_RETURN_IF_STACK_OVERFLOW(node->else_statement());
   node->set_else_statement(replacement_);
 
   replacement_ = set_in_then && is_set_ ? node : AssignUndefinedBefore(node);
@@ -182,7 +188,7 @@ void Processor::VisitIterationStatement(IterationStatement* node) {
   DCHECK(breakable_ || !is_set_);
   BreakableScope scope(this);
 
-  Visit(node->body());
+  VISIT_AND_RETURN_IF_STACK_OVERFLOW(node->body());
   node->set_body(replacement_);
 
   replacement_ = AssignUndefinedBefore(node);
@@ -227,7 +233,14 @@ void Processor::VisitTryCatchStatement(TryCatchStatement* node) {
   VISIT_AND_RETURN_IF_STACK_OVERFLOW(node->catch_block());
   node->set_catch_block(static_cast<Block*>(replacement_));
 
-  replacement_ = is_set_ && set_in_try ? node : AssignUndefinedBefore(node);
+  if (!is_set_) {
+    Expression* undef = factory()->NewUndefinedLiteral(kNoSourcePosition);
+    Expression* assignment = SetResult(undef);
+    node->catch_block()->statements()->InsertAt(
+        0, factory()->NewExpressionStatement(assignment, kNoSourcePosition),
+        zone());
+  }
+  replacement_ = set_in_try ? node : AssignUndefinedBefore(node);
   is_set_ = true;
 }
 
@@ -241,39 +254,34 @@ void Processor::VisitTryFinallyStatement(TryFinallyStatement* node) {
     VISIT_AND_RETURN_IF_STACK_OVERFLOW(node->finally_block());
     node->set_finally_block(replacement_->AsBlock());
     CHECK_NOT_NULL(closure_scope());
-    if (is_set_) {
-      // Save .result value at the beginning of the finally block and restore it
-      // at the end again: ".backup = .result; ...; .result = .backup" This is
-      // necessary because the finally block does not normally contribute to the
-      // completion value.
-      Variable* backup = closure_scope()->NewTemporary(
-          factory()->ast_value_factory()->dot_result_string());
-      Expression* backup_proxy = factory()->NewVariableProxy(backup);
-      Expression* result_proxy = factory()->NewVariableProxy(result_);
-      Expression* save = factory()->NewAssignment(
-          Token::kAssign, backup_proxy, result_proxy, kNoSourcePosition);
-      Expression* restore = factory()->NewAssignment(
-          Token::kAssign, result_proxy, backup_proxy, kNoSourcePosition);
-      node->finally_block()->statements()->InsertAt(
-          0, factory()->NewExpressionStatement(save, kNoSourcePosition),
-          zone());
-      node->finally_block()->statements()->Add(
-          factory()->NewExpressionStatement(restore, kNoSourcePosition),
-          zone());
-    } else {
+    if (!is_set_) {
       // If is_set_ is false, it means the finally block has a 'break' or a
       // 'continue' and was not preceded by a statement that assigned to
       // .result. Try-finally statements return the abrupt completions from the
       // finally block, meaning this case should get an undefined.
-      //
-      // Since the finally block will definitely result in an abrupt completion,
-      // there's no need to save and restore the .result.
       Expression* undef = factory()->NewUndefinedLiteral(kNoSourcePosition);
       Expression* assignment = SetResult(undef);
       node->finally_block()->statements()->InsertAt(
           0, factory()->NewExpressionStatement(assignment, kNoSourcePosition),
           zone());
     }
+    // Save .result value at the beginning of the finally block and restore it
+    // at the end again: ".backup = .result; ...; .result = .backup". This is
+    // necessary because the finally block does not contribute to the completion
+    // value on normal completion (even if it contained a labeled break whose
+    // target is inside the finally block).
+    Variable* backup = closure_scope()->NewTemporary(
+        factory()->ast_value_factory()->dot_result_string());
+    Expression* backup_proxy = factory()->NewVariableProxy(backup);
+    Expression* result_proxy = factory()->NewVariableProxy(result_);
+    Expression* save = factory()->NewAssignment(
+        Token::kAssign, backup_proxy, result_proxy, kNoSourcePosition);
+    Expression* restore = factory()->NewAssignment(
+        Token::kAssign, result_proxy, backup_proxy, kNoSourcePosition);
+    node->finally_block()->statements()->InsertAt(
+        0, factory()->NewExpressionStatement(save, kNoSourcePosition), zone());
+    node->finally_block()->statements()->Add(
+        factory()->NewExpressionStatement(restore, kNoSourcePosition), zone());
     // We can't tell whether the finally-block is guaranteed to set .result, so
     // reset is_set_ before visiting the try-block.
     is_set_ = false;
@@ -297,7 +305,7 @@ void Processor::VisitSwitchStatement(SwitchStatement* node) {
   ZonePtrList<CaseClause>* clauses = node->cases();
   for (int i = clauses->length() - 1; i >= 0; --i) {
     CaseClause* clause = clauses->at(i);
-    Process(clause->statements());
+    PROCESS_AND_RETURN_IF_STACK_OVERFLOW(clause->statements());
   }
 
   replacement_ = AssignUndefinedBefore(node);
@@ -318,7 +326,7 @@ void Processor::VisitBreakStatement(BreakStatement* node) {
 
 
 void Processor::VisitWithStatement(WithStatement* node) {
-  Visit(node->statement());
+  VISIT_AND_RETURN_IF_STACK_OVERFLOW(node->statement());
   node->set_statement(replacement_);
 
   replacement_ = is_set_ ? node : AssignUndefinedBefore(node);
@@ -328,8 +336,6 @@ void Processor::VisitWithStatement(WithStatement* node) {
 
 void Processor::VisitSloppyBlockFunctionStatement(
     SloppyBlockFunctionStatement* node) {
-  Visit(node->statement());
-  node->set_statement(replacement_);
   replacement_ = node;
 }
 
@@ -417,6 +423,11 @@ std::optional<VariableProxy*> Rewriter::RewriteBody(
                         result, info->ast_value_factory(), info->zone());
     processor.Process(body);
 
+    if (processor.HasStackOverflow()) {
+      *out_has_stack_overflow = true;
+      return std::nullopt;
+    }
+
     if (processor.result_assigned()) {
       int pos = kNoSourcePosition;
       VariableProxy* result_value =
@@ -429,15 +440,11 @@ std::optional<VariableProxy*> Rewriter::RewriteBody(
       }
       return result_value;
     }
-
-    if (processor.HasStackOverflow()) {
-      *out_has_stack_overflow = true;
-      return std::nullopt;
-    }
   }
   return nullptr;
 }
 
+#undef PROCESS_AND_RETURN_IF_STACK_OVERFLOW
 #undef VISIT_AND_RETURN_IF_STACK_OVERFLOW
 
 }  // namespace v8::internal

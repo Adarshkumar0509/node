@@ -122,23 +122,65 @@ Perfect forward secrecy is achieved by randomly generating a key pair for
 key-agreement on every TLS/SSL handshake (in contrast to using the same key for
 all sessions). Methods implementing this technique are called "ephemeral".
 
-Currently two methods are commonly used to achieve perfect forward secrecy (note
-the character "E" appended to the traditional abbreviations):
+The following key-agreement methods provide perfect forward secrecy (note the
+character "E" appended to the traditional abbreviations):
 
 * [ECDHE][]: An ephemeral version of the Elliptic Curve Diffie-Hellman
   key-agreement protocol.
 * [DHE][]: An ephemeral version of the Diffie-Hellman key-agreement protocol.
+* Hybrid post-quantum key exchange: TLSv1.3 groups such as `X25519MLKEM768`
+  that combine ECDHE with the ML-KEM key-encapsulation mechanism. The session
+  keys stay secret as long as either component is unbroken, which protects
+  recorded traffic against later decryption by a quantum computer.
 
-Perfect forward secrecy using ECDHE is enabled by default. The `ecdhCurve`
-option can be used when creating a TLS server to customize the list of supported
-ECDH curves to use. See [`tls.createServer()`][] for more info.
+Perfect forward secrecy is enabled by default. With TLSv1.3, the default group
+list prefers `X25519MLKEM768`. With TLSv1.2, which does not support the
+post-quantum groups, ECDHE is used. The `ecdhCurve` option can be used to
+customize the list of supported ECDH curves for TLSv1.2 and below, and the list
+of supported TLS groups for TLSv1.3. See [`tls.createSecureContext()`][] for
+more info.
 
-DHE is disabled by default but can be enabled alongside ECDHE by setting the
-`dhparam` option to `'auto'`. Custom DHE parameters are also supported but
-discouraged in favor of automatically selected, well-known parameters.
+DHE is used with TLSv1.2 when the client offers one of the [RFC 7919][] FFDHE
+groups, such as `ffdhe2048`, in its supported groups. It can also be enabled for
+other clients by setting the `dhparam` option to `'auto'`. Custom DHE
+parameters are also supported but discouraged in favor of automatically
+selected, well-known parameters.
 
-Perfect forward secrecy was optional up to TLSv1.2. As of TLSv1.3, (EC)DHE is
-always used (with the exception of PSK-only connections).
+Perfect forward secrecy was optional up to TLSv1.2. The default cipher list
+still includes TLSv1.2 cipher suites with RSA key exchange, which do not
+provide it. As of TLSv1.3, (EC)DHE or a hybrid post-quantum group is always
+used (with the exception of PSK-only connections).
+
+#### Requiring post-quantum key exchange
+
+To accept only connections that use a hybrid post-quantum group, require
+TLSv1.3 and limit `ecdhCurve` to post-quantum groups. Peers that support only
+TLSv1.2 or only classical groups fail the handshake.
+
+```mjs
+import { createServer } from 'node:tls';
+
+const server = createServer({
+  key,
+  cert,
+  minVersion: 'TLSv1.3',
+  ecdhCurve: 'X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024',
+});
+```
+
+```cjs
+const { createServer } = require('node:tls');
+
+const server = createServer({
+  key,
+  cert,
+  minVersion: 'TLSv1.3',
+  ecdhCurve: 'X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024',
+});
+```
+
+The same options can be passed to [`tls.connect()`][] to require post-quantum
+key exchange on the client.
 
 ### ALPN and SNI
 
@@ -181,8 +223,8 @@ On the client connection, a custom `checkServerIdentity` should be passed
 because the default one will fail in the absence of a certificate.
 
 According to the [RFC 4279][], PSK identities up to 128 bytes in length and
-PSKs up to 64 bytes in length must be supported. As of OpenSSL 1.1.0
-maximum identity size is 128 bytes, and maximum PSK length is 256 bytes.
+PSKs up to 64 bytes in length must be supported. In OpenSSL the maximum
+identity size is 128 bytes, and the maximum PSK length is 256 bytes.
 
 The current implementation doesn't support asynchronous PSK callbacks due to the
 limitations of the underlying OpenSSL API.
@@ -230,9 +272,14 @@ threshold is exceeded. The limits are configurable:
   in seconds. **Default:** `600` (10 minutes).
 
 The default renegotiation limits should not be modified without a full
-understanding of the implications and risks.
+understanding of the implications and risks. Reading or writing either
+property emits a deprecation warning (see [DEP0213][]).
 
 TLSv1.3 does not support renegotiation.
+
+Renegotiation is deprecated (see [DEP0213][]) and is disabled by default, for
+servers and clients. The `allowRenegotiation` option of [`tls.createServer()`][]
+and [`tls.connect()`][] can be set to `true` to enable it.
 
 ### Session resumption
 
@@ -467,34 +514,63 @@ to set the security level to 0 while using the default OpenSSL cipher list, you 
 
 ```mjs
 import { createServer, connect } from 'node:tls';
-const port = 443;
+import { readFileSync } from 'node:fs';
+const port = 8000;
 
-createServer({ ciphers: 'DEFAULT@SECLEVEL=0', minVersion: 'TLSv1' }, function(socket) {
+createServer({
+  key: readFileSync('server-key.pem'),
+  cert: readFileSync('server-cert.pem'),
+  ciphers: 'DEFAULT@SECLEVEL=0',
+  minVersion: 'TLSv1',
+}, function(socket) {
   console.log('Client connected with protocol:', socket.getProtocol());
   socket.end();
   this.close();
 })
 .listen(port, () => {
-  connect(port, { ciphers: 'DEFAULT@SECLEVEL=0', maxVersion: 'TLSv1' });
+  connect(port, {
+    ciphers: 'DEFAULT@SECLEVEL=0',
+    minVersion: 'TLSv1',
+    maxVersion: 'TLSv1',
+    ca: [ readFileSync('server-cert.pem') ],
+  });
 });
 ```
 
 ```cjs
 const { createServer, connect } = require('node:tls');
-const port = 443;
+const { readFileSync } = require('node:fs');
+const port = 8000;
 
-createServer({ ciphers: 'DEFAULT@SECLEVEL=0', minVersion: 'TLSv1' }, function(socket) {
+createServer({
+  key: readFileSync('server-key.pem'),
+  cert: readFileSync('server-cert.pem'),
+  ciphers: 'DEFAULT@SECLEVEL=0',
+  minVersion: 'TLSv1',
+}, function(socket) {
   console.log('Client connected with protocol:', socket.getProtocol());
   socket.end();
   this.close();
 })
 .listen(port, () => {
-  connect(port, { ciphers: 'DEFAULT@SECLEVEL=0', maxVersion: 'TLSv1' });
+  connect(port, {
+    ciphers: 'DEFAULT@SECLEVEL=0',
+    minVersion: 'TLSv1',
+    maxVersion: 'TLSv1',
+    ca: [ readFileSync('server-cert.pem') ],
+  });
 });
 ```
 
 This approach sets the security level to 0, allowing the use of legacy features while still
 leveraging the default OpenSSL ciphers.
+
+To generate the certificate and key for this example, run:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -sha256 -subj '/CN=localhost' \
+  -keyout server-key.pem -out server-cert.pem
+```
 
 ### Using [`--tls-cipher-list`][]
 
@@ -615,6 +691,13 @@ server.on('keylog', (line, tlsSocket) => {
 <!-- YAML
 added: v0.9.2
 changes:
+  - version:
+     - v27.0.0-alpha.0.3.0
+     - v26.15.0
+     - v24.24.0
+     - v22.24.0
+    pr-url: https://github.com/nodejs-private/node-private/pull/951
+    description: The `sessionData` is now opaque and bound to the SNI.
   - version: v0.11.12
     pr-url: https://github.com/nodejs/node-v0.x-archive/pull/7118
     description: The `callback` argument is now supported.
@@ -630,6 +713,13 @@ The listener callback is passed three arguments when called:
 * `sessionData` {Buffer} The TLS session data
 * `callback` {Function} A callback function taking no arguments that must be
   invoked in order for data to be sent or received over the secure connection.
+
+`sessionData` is an opaque Node.js value, not a DER-encoded TLS session. It is
+bound to the ClientHello SNI and must be stored and returned without
+modification. Session data cached by Node.js versions that predate this binding
+is rejected as a cache miss, and the connection continues with a full
+handshake. Applications sharing a session cache between Node.js versions during
+a rolling upgrade must tolerate temporary cache misses and full handshakes.
 
 Listening for this event will have an effect only on connections established
 after the addition of the event listener.
@@ -686,6 +776,14 @@ An npm module like [asn1.js][] may be used to parse the certificates.
 
 <!-- YAML
 added: v0.9.2
+changes:
+  - version:
+     - v27.0.0-alpha.0.3.0
+     - v26.15.0
+     - v24.24.0
+     - v22.24.0
+    pr-url: https://github.com/nodejs-private/node-private/pull/951
+    description: The `sessionData` is now opaque and bound to the SNI.
 -->
 
 The `'resumeSession'` event is emitted when the client requests to resume a
@@ -701,6 +799,7 @@ called:
 The event listener should perform a lookup in external storage for the
 `sessionData` saved by the [`'newSession'`][] event handler using the given
 `sessionId`. If found, call `callback(null, sessionData)` to resume the session.
+The value must be treated as opaque and returned without modification.
 If not found, the session cannot be resumed. `callback()` must be called
 without `sessionData` so that the handshake can continue and a new session can
 be created. It is possible to call `callback(err)` to terminate the incoming
@@ -740,12 +839,9 @@ server. If `tlsSocket.authorized` is `false`, then `socket.authorizationError`
 is set to describe how authorization failed. Depending on the settings
 of the TLS server, unauthorized connections may still be accepted.
 
-The `tlsSocket.alpnProtocol` property is a string that contains the selected
-ALPN protocol. When ALPN has no selected protocol because the client or the
-server did not send an ALPN extension, `tlsSocket.alpnProtocol` equals `false`.
-
-The `tlsSocket.servername` property is a string containing the server name
-requested via SNI.
+The [`tls.TLSSocket.servername`][] and [`tls.TLSSocket.alpnProtocol`][]
+properties can be used to check which server name was requested, and which
+protocol was negotiated.
 
 ### Event: `'tlsClientError'`
 
@@ -874,6 +970,12 @@ connection is open.
 <!-- YAML
 added: v0.11.4
 changes:
+  - version: REPLACEME
+    pr-url: https://github.com/nodejs/node/pull/67618
+    description: The `allowRenegotiation` option now defaults to `false`.
+  - version: v27.0.0-alpha.0.2.0
+    pr-url: https://github.com/nodejs/node/pull/67532
+    description: The `allowRenegotiation` option is now supported.
   - version: v12.2.0
     pr-url: https://github.com/nodejs/node/pull/27497
     description: The `enableTrace` option is now supported.
@@ -900,6 +1002,7 @@ changes:
   * `ALPNProtocols`: See [`tls.createServer()`][]
   * `SNICallback`: See [`tls.createServer()`][]
   * `ALPNCallback`: See [`tls.createServer()`][]
+  * `allowRenegotiation`: See [`tls.createServer()`][]
   * `session` {Buffer} A `Buffer` instance containing a TLS session.
   * `requestOCSP` {boolean} If `true`, specifies that the OCSP status request
     extension will be added to the client hello and an `'OCSPResponse'` event
@@ -1042,6 +1145,18 @@ Returns the bound `address`, the address `family` name, and `port` of the
 underlying socket as reported by the operating system:
 `{ port: 12346, family: 'IPv4', address: '127.0.0.1' }`.
 
+### `tlsSocket.alpnProtocol`
+
+<!-- YAML
+added: v6.0.0
+-->
+
+* Type: {string|boolean|null}
+
+The negotiated ALPN protocol. This is `null` before the handshake completes.
+Once the handshake completes, it settles as either the negotiated protocol
+name, or `false` if the peers did not negotiate an ALPN protocol.
+
 ### `tlsSocket.authorizationError`
 
 <!-- YAML
@@ -1055,6 +1170,13 @@ property is set only when `tlsSocket.authorized === false`.
 
 <!-- YAML
 added: v0.11.4
+changes:
+  - version:
+    - v26.8.0
+    - v24.22.0
+    pr-url: https://github.com/nodejs/node/pull/64677
+    description: On TLS 1.3, a resumed session where the client presented no
+                 certificate is no longer reported as authorized.
 -->
 
 * Type: {boolean}
@@ -1062,14 +1184,28 @@ added: v0.11.4
 This property is `true` if the peer certificate was signed by one of the CAs
 specified when creating the `tls.TLSSocket` instance, otherwise `false`.
 
+The peer certificate is only verified during a full TLS handshake. When a
+connection is established by resuming a previous session (see
+[Session Resumption][]), verification is not repeated: `authorized` and
+`authorizationError` carry the result stored with the session, including
+any verification error and the case where the client presented no
+certificate at all.
+
 ### `tlsSocket.disableRenegotiation()`
 
 <!-- YAML
 added: v8.4.0
+deprecated: v27.0.0-alpha.0.2.0
 -->
+
+> Stability: 0 - Deprecated. See [DEP0213][].
 
 Disables TLS renegotiation for this `TLSSocket` instance. Once called, attempts
 to renegotiate will trigger an `'error'` event on the `TLSSocket`.
+
+Renegotiation is disabled by default, and the peer's attempts to renegotiate
+are then refused without an error. This method only has an effect on a
+connection created with `allowRenegotiation: true`.
 
 ### `tlsSocket.enableTrace()`
 
@@ -1185,7 +1321,7 @@ For example, a TLSv1.2 protocol with AES256-SHA cipher:
 ```
 
 See
-[SSL\_CIPHER\_get\_name](https://www.openssl.org/docs/man1.1.1/man3/SSL_CIPHER_get_name.html)
+[SSL\_CIPHER\_get\_name](https://www.openssl.org/docs/man3.0/man3/SSL_CIPHER_get_name.html)
 for more information.
 
 ### `tlsSocket.getEphemeralKeyInfo()`
@@ -1196,12 +1332,20 @@ added: v5.0.0
 
 * Returns: {Object}
 
-Returns an object representing the type, name, and size of parameter of
-an ephemeral key exchange in [perfect forward secrecy][] on a client
-connection. It returns an empty object when the key exchange is not
-ephemeral. As this is only supported on a client socket; `null` is returned
-if called on a server socket. The supported types are `'DH'` and `'ECDH'`. The
-`name` property is available only when type is `'ECDH'`.
+Returns an object describing ephemeral key agreement in [perfect forward
+secrecy][] on a client connection. It returns an empty object when the key
+agreement is not ephemeral. As this is only supported on a client socket;
+`null` is returned if called on a server socket. Use
+[`tlsSocket.getNegotiatedGroup()`][] to get the negotiated group on a server
+socket. The supported types are `'DH'`, `'ECDH'`, and `'TLSGroup'`. For `'DH'` and `'ECDH'`, the object describes peer
+temporary key parameters. For `'TLSGroup'`, the object identifies the negotiated
+TLS Supported Group used for key agreement when a peer temporary key object is
+not available.
+
+The `name` property is available only when type is `'ECDH'` or `'TLSGroup'`. The
+`size` property is not available when type is `'TLSGroup'`. For `'TLSGroup'`,
+`name` is the negotiated TLS Supported Group name. Standardized TLS group names
+and code points are listed in the [IANA TLS Supported Groups registry][].
 
 For example: `{ type: 'ECDH', name: 'prime256v1', size: 256 }`.
 
@@ -1212,7 +1356,7 @@ added: v9.9.0
 -->
 
 * Returns: {Buffer|undefined} The latest `Finished` message that has been
-  sent to the socket as part of a SSL/TLS handshake, or `undefined` if
+  sent to the socket as part of an SSL/TLS handshake, or `undefined` if
   no `Finished` message has been sent yet.
 
 As the `Finished` messages are message digests of the complete handshake
@@ -1222,6 +1366,23 @@ provided by SSL/TLS is not desired or is not enough.
 
 Corresponds to the `SSL_get_finished` routine in OpenSSL and may be used
 to implement the `tls-unique` channel binding from [RFC 5929][].
+
+### `tlsSocket.getNegotiatedGroup()`
+
+<!-- YAML
+added: v27.0.0-alpha.0.3.0
+-->
+
+* Returns: {string|undefined} The name of the TLS group used for key
+  agreement, or `undefined` if no group was negotiated.
+
+Returns the TLS Supported Group negotiated for key agreement, for example
+`'X25519MLKEM768'`, `'x25519'`, or `'secp256r1'`. Unlike
+[`tlsSocket.getEphemeralKeyInfo()`][], this method works on both client and
+server sockets. `undefined` is returned when the key agreement does not use a
+group, such as with TLSv1.2 RSA key exchange, or before the handshake has
+completed. With TLSv1.2 DHE key exchange, only the server socket reports the
+group.
 
 ### `tlsSocket.getPeerCertificate([detailed])`
 
@@ -1295,14 +1456,16 @@ certificate.
 The certificate may contain information about the public key, depending on
 the key type.
 
-For RSA keys, the following properties may be defined:
+For RSA and RSA-PSS keys, the following properties may be defined:
 
 * `bits` {number} The RSA bit size. Example: `1024`.
 * `exponent` {string} The RSA exponent, as a string in hexadecimal number
   notation. Example: `'0x010001'`.
 * `modulus` {string} The RSA modulus, as a hexadecimal string. Example:
   `'B56CE45CB7...'`.
-* `pubkey` {Buffer} The public key.
+* `pubkey` {Buffer} The DER-encoded SubjectPublicKeyInfo (SPKI). For RSA-PSS
+  keys, it includes the RSA-PSS algorithm identifier and any restrictions in
+  the public key's RSA-PSS parameters.
 
 For EC keys, the following properties may be defined:
 
@@ -1355,7 +1518,7 @@ added: v9.9.0
 -->
 
 * Returns: {Buffer|undefined} The latest `Finished` message that is expected
-  or has actually been received from the socket as part of a SSL/TLS handshake,
+  or has actually been received from the socket as part of an SSL/TLS handshake,
   or `undefined` if there is no `Finished` message so far.
 
 As the `Finished` messages are message digests of the complete handshake
@@ -1430,7 +1593,7 @@ added: v12.11.0
   the client in the order of decreasing preference.
 
 See
-[SSL\_get\_shared\_sigalgs](https://www.openssl.org/docs/man1.1.1/man3/SSL_get_shared_sigalgs.html)
+[SSL\_get\_shared\_sigalgs](https://www.openssl.org/docs/man3.0/man3/SSL_get_shared_sigalgs.html)
 for more information.
 
 ### `tlsSocket.getTLSTicket()`
@@ -1526,13 +1689,20 @@ Returns the numeric representation of the remote port. For example, `443`.
 
 <!-- YAML
 added: v0.11.8
+deprecated: v27.0.0-alpha.0.2.0
 changes:
+  - version: REPLACEME
+    pr-url: https://github.com/nodejs/node/pull/67618
+    description: Runtime deprecation. This method now fails unless the
+                 connection was created with the `allowRenegotiation` option.
   - version: v18.0.0
     pr-url: https://github.com/nodejs/node/pull/41678
     description: Passing an invalid callback to the `callback` argument
                  now throws `ERR_INVALID_ARG_TYPE` instead of
                  `ERR_INVALID_CALLBACK`.
 -->
+
+> Stability: 0 - Deprecated. See [DEP0213][].
 
 * `options` {Object}
   * `rejectUnauthorized` {boolean} If not `false`, the server certificate is
@@ -1562,6 +1732,22 @@ When running as the server, the socket will be destroyed with an error after
 For TLSv1.3, renegotiation cannot be initiated, it is not supported by the
 protocol.
 
+Unless the connection was created with `allowRenegotiation: true`, this method
+returns `false` and `callback` is called with an
+[`ERR_TLS_RENEGOTIATION_DISABLED`][] error.
+
+### `tlsSocket.servername`
+
+<!-- YAML
+added: v0.11.3
+-->
+
+* Type: {string|boolean|null}
+
+The SNI (Server Name Indication) host name associated with the socket. This is
+`null` before the handshake completes. Once the handshake completes it settles
+as either the host name string, or `false` if SNI was not used.
+
 ### `tlsSocket.setKeyCert(context)`
 
 <!-- YAML
@@ -1577,6 +1763,12 @@ added:
 The `tlsSocket.setKeyCert()` method sets the private key and certificate to use
 for the socket. This is mainly useful if you wish to select a server certificate
 from a TLS server's `ALPNCallback`.
+
+If `context` has no certificate, the socket keeps its current certificate and
+only the `ca` and `crl` of `context` are applied. A `ca` replaces the trust
+store used to verify the peer certificate, including any CRL added to it
+before, while a `crl` without a `ca` is added to the current trust store. A
+context without a certificate, `ca` or `crl` throws an error.
 
 ### `tlsSocket.setMaxSendFragment(size)`
 
@@ -1597,6 +1789,29 @@ and its integrity is verified; large fragments can span multiple roundtrips
 and their processing can be delayed due to packet loss or reordering. However,
 smaller fragments add extra TLS framing bytes and CPU overhead, which may
 decrease overall server throughput.
+
+### `tlsSocket.socket`
+
+<!-- YAML
+added:
+ - v27.0.0-alpha.0.0.0
+ - v26.14.0
+-->
+
+* Type: {net.Socket|stream.Duplex|null}
+
+The underlying socket or stream that this socket reads and writes TLS data
+through. This is the `socket` passed to [`new tls.TLSSocket()`][] or
+[`tls.connect()`][], or the connection given to a [`tls.Server`][] by its
+`'connection'` event.
+
+This is only `null` for client sockets that manage their own connection,
+created by [`tls.connect()`][] with a `port` or `path` rather than a `socket`.
+Connection details such as `remoteAddress` are then available directly on this
+socket. Server sockets always have an underlying socket.
+
+This remains available after the socket has been destroyed, for example to
+identify the underlying connection from a [`'tlsClientError'`][] listener.
 
 ## `tls.checkServerIdentity(hostname, cert)`
 
@@ -1647,6 +1862,12 @@ was present (see [CVE-2021-44531][]). Applications that wish to accept
 <!-- YAML
 added: v0.11.3
 changes:
+  - version: REPLACEME
+    pr-url: https://github.com/nodejs/node/pull/67618
+    description: The `allowRenegotiation` option now defaults to `false`.
+  - version: v27.0.0-alpha.0.2.0
+    pr-url: https://github.com/nodejs/node/pull/67532
+    description: The `allowRenegotiation` option is now supported.
   - version:
       - v15.1.0
       - v14.18.0
@@ -1737,10 +1958,16 @@ changes:
     verification fails. The method should return `undefined` if the `servername`
     and `cert` are verified.
   * `session` {Buffer} A `Buffer` instance, containing TLS session.
+  * `requestOCSP` {boolean} If `true`, specifies that the OCSP status request
+    extension will be added to the client hello and an `'OCSPResponse'` event
+    will be emitted on the socket before establishing a secure communication.
   * `minDHSize` {number} Minimum size of the DH parameter in bits to accept a
     TLS connection. When a server offers a DH parameter with a size less
     than `minDHSize`, the TLS connection is destroyed and an error is thrown.
     **Default:** `1024`.
+  * `allowRenegotiation` {boolean} If `true`, the client accepts renegotiation
+    requested by the server. Renegotiation is deprecated (see [DEP0213][]).
+    **Default:** `false`.
   * `highWaterMark` {number} Consistent with the readable stream `highWaterMark` parameter.
     **Default:** `16 * 1024`.
   * `timeout`: {number} If set and if a socket is created internally, will call
@@ -1892,6 +2119,16 @@ argument.
 <!-- YAML
 added: v0.11.13
 changes:
+  - version: v27.0.0-alpha.0.0.0
+    pr-url: https://github.com/nodejs/node/pull/64777
+    description: Using the `clientCertEngine`, `privateKeyEngine`, or
+                 `privateKeyIdentifier` option now throws
+                 `ERR_CRYPTO_CUSTOM_ENGINE_NOT_SUPPORTED`.
+  - version:
+     - v26.4.0
+     - v24.19.0
+    pr-url: https://github.com/nodejs/node/pull/62217
+    description: The `certificateCompression` option has been added.
   - version:
     - v22.9.0
     - v20.18.0
@@ -1985,30 +2222,45 @@ changes:
     the same order as their private keys in `key`. If the intermediate
     certificates are not provided, the peer will not be able to validate the
     certificate, and the handshake will fail.
+  * `certificateCompression` {string\[]} An array of supported certificate
+    compression algorithm names, in preference order. Supported values are
+    `'zlib'`, `'brotli'`, and `'zstd'`. When set, enables TLS certificate
+    compression ([RFC 8879][]) which compresses certificates during the TLS
+    handshake, reducing handshake size. Only effective with TLSv1.3.
+    **Default:** `[]` (disabled).
   * `sigalgs` {string} Colon-separated list of supported signature algorithms.
     The list can contain digest algorithms (`SHA256`, `MD5` etc.), public key
     algorithms (`RSA-PSS`, `ECDSA` etc.), combination of both (e.g
     'RSA+SHA384') or TLS v1.3 scheme names (e.g. `rsa_pss_pss_sha512`).
-    See [OpenSSL man pages](https://www.openssl.org/docs/man1.1.1/man3/SSL_CTX_set1_sigalgs_list.html)
+    See [OpenSSL man pages](https://www.openssl.org/docs/man3.0/man3/SSL_CTX_set1_sigalgs_list.html)
     for more info.
   * `ciphers` {string} Cipher suite specification, replacing the default. For
     more information, see [Modifying the default TLS cipher suite][]. Permitted
     ciphers can be obtained via [`tls.getCiphers()`][]. Cipher names must be
     uppercased in order for OpenSSL to accept them.
-  * `clientCertEngine` {string} Name of an OpenSSL engine which can provide the
-    client certificate. **Deprecated.**
   * `crl` {string|string\[]|Buffer|Buffer\[]} PEM formatted CRLs (Certificate
     Revocation Lists).
   * `dhparam` {string|Buffer} `'auto'` or custom Diffie-Hellman parameters,
-    required for non-ECDHE [perfect forward secrecy][]. If omitted or invalid,
-    the parameters are silently discarded and DHE ciphers will not be available.
-    [ECDHE][]-based [perfect forward secrecy][] will still be available.
-  * `ecdhCurve` {string} A string describing a named curve or a colon separated
-    list of curve NIDs or names, for example `P-521:P-384:P-256`, to use for
-    ECDH key agreement. Set to `auto` to select the
-    curve automatically. Use [`crypto.getCurves()`][] to obtain a list of
-    available curve names. On recent releases, `openssl ecparam -list_curves`
-    will also display the name and description of each available elliptic curve.
+    used for DHE [perfect forward secrecy][] with TLSv1.2 clients that do not
+    offer an [RFC 7919][] FFDHE group. If omitted or invalid, the parameters
+    are silently discarded and DHE ciphers are only available to clients that
+    offer an FFDHE group. [ECDHE][]-based [perfect forward secrecy][] will
+    still be available.
+  * `ecdhCurve` {string} A string describing a named curve, TLS group, or
+    colon-separated list of named curves or TLS groups to use for key agreement,
+    for example `X25519MLKEM768:X25519`, `X25519`, or `P-521:P-384:P-256`. The
+    historical name of this option refers to ECDH key agreement in TLSv1.2 and
+    below. In TLSv1.3, this option configures the TLS Supported Groups and
+    key share groups offered or accepted by the TLS stack. Set to `auto` to
+    use the OpenSSL default list, which prefers the `X25519MLKEM768` hybrid
+    post-quantum group. A list replaces the default list, so a list without a
+    post-quantum group disables post-quantum key exchange. The `DEFAULT`
+    keyword stands for the default list within a list, for example
+    `DEFAULT:SecP384r1MLKEM1024`. See [perfect forward secrecy][]. Use
+    [`crypto.getCurves()`][] to obtain a list of available elliptic curve
+    names. For TLS group names, use
+    `openssl list -tls-groups` or consult the [IANA TLS Supported Groups
+    registry][].
     **Default:** [`tls.DEFAULT_ECDH_CURVE`][].
   * `honorCipherOrder` {boolean} Attempt to use the server's cipher suite
     preferences instead of the client's. When `true`, causes
@@ -2023,12 +2275,6 @@ changes:
     occur in an array. `object.passphrase` is optional. Encrypted keys will be
     decrypted with `object.passphrase` if provided, or `options.passphrase` if
     it is not.
-  * `privateKeyEngine` {string} Name of an OpenSSL engine to get private key
-    from. Should be used together with `privateKeyIdentifier`. **Deprecated.**
-  * `privateKeyIdentifier` {string} Identifier of a private key managed by
-    an OpenSSL engine. Should be used together with `privateKeyEngine`.
-    Should not be set together with `key`, because both options define a
-    private key in different ways. **Deprecated.**
   * `maxVersion` {string} Optionally set the maximum TLS version to allow. One
     of `'TLSv1.3'`, `'TLSv1.2'`, `'TLSv1.1'`, or `'TLSv1'`. Cannot be specified
     along with the `secureProtocol` option; use one or the other.
@@ -2101,6 +2347,16 @@ permissible, use 2048 bits or larger for stronger security.
 <!-- YAML
 added: v0.3.2
 changes:
+  - version: REPLACEME
+    pr-url: https://github.com/nodejs/node/pull/67618
+    description: The `allowRenegotiation` option now defaults to `false`.
+  - version: v27.0.0-alpha.0.2.0
+    pr-url: https://github.com/nodejs/node/pull/67532
+    description: The `allowRenegotiation` option is now supported.
+  - version: v27.0.0-alpha.0.0.0
+    pr-url: https://github.com/nodejs/node/pull/64777
+    description: Using the `clientCertEngine` option now throws
+                 `ERR_CRYPTO_CUSTOM_ENGINE_NOT_SUPPORTED`.
   - version:
     - v22.4.0
     - v20.16.0
@@ -2134,13 +2390,21 @@ changes:
 -->
 
 * `options` {Object}
+  * `allowRenegotiation` {boolean} If `true`, connections to the server may be
+    renegotiated, either when requested by the client or through local calls to
+    [`tlsSocket.renegotiate()`][]. Renegotiation is deprecated (see
+    [DEP0213][]), and setting this to `true` emits a deprecation warning.
+    Setting this to `true` throws [`ERR_TLS_RENEGOTIATION_UNSUPPORTED`][]
+    where the TLS library does not support renegotiation on servers.
+    **Default:** `false`.
   * `ALPNProtocols` {string\[]|Buffer|TypedArray|DataView} An array of strings,
     or a single `Buffer`, `TypedArray`, or `DataView` containing the supported
     ALPN protocols. Buffers should have the format `[len][name][len][name]...`
     e.g. `0x05hello0x05world`, where the first byte is the length of the next
     protocol name. Passing an array is usually much simpler, e.g.
     `['hello', 'world']`. (Protocols should be ordered by their priority.)
-  * `ALPNCallback` {Function} If set, this will be called when a
+  * `ALPNCallback` {Function} If set, this will be called
+    (with `this` set to the `tls.TLSSocket` instance) when a
     client opens a connection using the ALPN extension. One argument will
     be passed to the callback: an object containing `servername` and
     `protocols` fields, respectively containing the server name from
@@ -2151,8 +2415,6 @@ changes:
     If a string is returned that does not match one of the client's ALPN
     protocols, an error will be thrown. This option cannot be used with the
     `ALPNProtocols` option, and setting both options will throw an error.
-  * `clientCertEngine` {string} Name of an OpenSSL engine which can provide the
-    client certificate. **Deprecated.**
   * `enableTrace` {boolean} If `true`, [`tls.TLSSocket.enableTrace()`][] will be
     called on new connections. Tracing can be enabled after the secure
     connection is established, but this option must be used to trace the secure
@@ -2172,7 +2434,8 @@ changes:
     [Session Resumption][] for more information. **Default:** `300`.
   * `SNICallback(servername, callback)` {Function} A function that will be
     called if the client supports SNI TLS extension. Two arguments will be
-    passed when called: `servername` and `callback`. `callback` is an
+    passed when called: `servername` and `callback`, with `this` set to the
+    `tls.TLSSocket` instance associated with the connection. `callback` is an
     error-first callback that takes two optional arguments: `error` and `ctx`.
     `ctx`, if provided, is a `SecureContext` instance.
     [`tls.createSecureContext()`][] can be used to get a proper `SecureContext`.
@@ -2196,7 +2459,7 @@ changes:
 Creates a new [`tls.Server`][]. The `secureConnectionListener`, if provided, is
 automatically set as a listener for the [`'secureConnection'`][] event.
 
-The `ticketKeys` options is automatically shared between `node:cluster` module
+The `ticketKeys` option is automatically shared between `node:cluster` module
 workers.
 
 The following illustrates a simple echo server:
@@ -2290,7 +2553,7 @@ The certificates will be deduplicated before being set as the default.
 
 This function only affects the current Node.js thread. Previous
 sessions cached by the HTTPS agent won't be affected by this change, so
-this method should be called before any unwanted cachable TLS connections are
+this method should be called before any unwanted cacheable TLS connections are
 made.
 
 To use system CA certificates as the default:
@@ -2375,11 +2638,55 @@ TLSv1.2 and below.
 console.log(tls.getCiphers()); // ['aes128-gcm-sha256', 'aes128-sha', ...]
 ```
 
+## `tls.getGroups()`
+
+<!-- YAML
+added: v27.0.0-alpha.0.3.0
+-->
+
+* Returns: {string\[]}
+
+Returns an array with the names of the TLS groups that can be used in the
+`ecdhCurve` option of [`tls.createSecureContext()`][] and in
+[`tls.DEFAULT_ECDH_CURVE`][]. Not all supported groups are enabled by default.
+
+Requires OpenSSL 3.5 or later. Throws `ERR_CRYPTO_UNSUPPORTED_OPERATION`
+otherwise.
+
+```js
+console.log(tls.getGroups()); // ['MLKEM1024', 'MLKEM512', 'MLKEM768', ...]
+```
+
+## `tls.getCertificateCompressionAlgorithms()`
+
+<!-- YAML
+added:
+ - v26.4.0
+ - v24.19.0
+-->
+
+* Returns: {string\[]}
+
+Returns an array with the names of the RFC 8879 certificate compression
+algorithms supported by the current OpenSSL build, suitable for use in the
+`certificateCompression` option of [`tls.createSecureContext()`][]. Possible
+values include `'zlib'`, `'brotli'`, and `'zstd'`.
+
+The array is empty when certificate compression is unavailable.
+
+```js
+console.log(tls.getCertificateCompressionAlgorithms()); // ['zlib', 'brotli', 'zstd']
+```
+
 ## `tls.rootCertificates`
 
 <!-- YAML
 added: v12.3.0
+deprecated: v27.0.0-alpha.0.3.0
 -->
+
+> Stability: 0 - Deprecated. Use [`tls.getCACertificates()`][] instead.
+> See [DEP0214][].
 
 * Type: {string\[]}
 
@@ -2404,8 +2711,11 @@ changes:
     description: Default value changed to `'auto'`.
 -->
 
-The default curve name to use for ECDH key agreement in a tls server. The
-default value is `'auto'`. See [`tls.createSecureContext()`][] for further
+The default named curve or TLS group list to use for key agreement in TLS
+clients and servers. The default value is `'auto'`, or the value of the
+[`--tls-groups`][] command-line option. `'auto'` uses the OpenSSL default list.
+With the bundled OpenSSL, that list prefers the `X25519MLKEM768` hybrid
+post-quantum group for TLSv1.3. See [`tls.createSecureContext()`][] for further
 information.
 
 ## `tls.DEFAULT_MAX_VERSION`
@@ -2452,10 +2762,13 @@ added: v0.11.3
 
 [CVE-2021-44531]: https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2021-44531
 [Chrome's 'modern cryptography' setting]: https://www.chromium.org/Home/chromium-security/education/tls#TOC-Cipher-Suites
+[DEP0213]: deprecations.md#dep0213-tls-renegotiation
+[DEP0214]: deprecations.md#dep0214-tlsrootcertificates
 [DHE]: https://en.wikipedia.org/wiki/Diffie%E2%80%93Hellman_key_exchange
 [ECDHE]: https://en.wikipedia.org/wiki/Elliptic_curve_Diffie%E2%80%93Hellman
+[IANA TLS Supported Groups registry]: https://www.iana.org/assignments/tls-parameters/tls-parameters.xhtml#tls-parameters-8
 [Modifying the default TLS cipher suite]: #modifying-the-default-tls-cipher-suite
-[Mozilla's publicly trusted list of CAs]: https://hg.mozilla.org/mozilla-central/raw-file/tip/security/nss/lib/ckfw/builtins/certdata.txt
+[Mozilla's publicly trusted list of CAs]: https://github.com/mozilla/nss/blob/HEAD/lib/ckfw/builtins/certdata.txt
 [OCSP request]: https://en.wikipedia.org/wiki/OCSP_stapling
 [OpenSSL Options]: crypto.md#openssl-options
 [OpenSSL Security Level]: #openssl-security-level
@@ -2466,7 +2779,9 @@ added: v0.11.3
 [RFC 4279]: https://tools.ietf.org/html/rfc4279
 [RFC 5077]: https://tools.ietf.org/html/rfc5077
 [RFC 5929]: https://tools.ietf.org/html/rfc5929
-[SSL_METHODS]: https://www.openssl.org/docs/man1.1.1/man7/ssl.html#Dealing-with-Protocol-Methods
+[RFC 7919]: https://tools.ietf.org/html/rfc7919
+[RFC 8879]: https://tools.ietf.org/html/rfc8879
+[SSL_METHODS]: https://www.openssl.org/docs/man3.0/man7/ssl.html#Dealing-with-Protocol-Methods
 [Session Resumption]: #session-resumption
 [Stream]: stream.md#stream
 [TLS recommendations]: https://wiki.mozilla.org/Security/Server_Side_TLS
@@ -2476,21 +2791,26 @@ added: v0.11.3
 [`'secureConnect'`]: #event-secureconnect
 [`'secureConnection'`]: #event-secureconnection
 [`'session'`]: #event-session
+[`'tlsClientError'`]: #event-tlsclienterror
 [`--tls-cipher-list`]: cli.md#--tls-cipher-listlist
+[`--tls-groups`]: cli.md#--tls-groupslist
 [`--use-bundled-ca`]: cli.md#--use-bundled-ca---use-openssl-ca
 [`--use-openssl-ca`]: cli.md#--use-bundled-ca---use-openssl-ca
 [`--use-system-ca`]: cli.md#--use-system-ca
 [`Duplex`]: stream.md#class-streamduplex
+[`ERR_TLS_RENEGOTIATION_DISABLED`]: errors.md#err_tls_renegotiation_disabled
+[`ERR_TLS_RENEGOTIATION_UNSUPPORTED`]: errors.md#err_tls_renegotiation_unsupported
 [`NODE_EXTRA_CA_CERTS`]: cli.md#node_extra_ca_certsfile
 [`NODE_OPTIONS`]: cli.md#node_optionsoptions
-[`SSL_export_keying_material`]: https://www.openssl.org/docs/man1.1.1/man3/SSL_export_keying_material.html
-[`SSL_get_version`]: https://www.openssl.org/docs/man1.1.1/man3/SSL_get_version.html
+[`SSL_export_keying_material`]: https://www.openssl.org/docs/man3.0/man3/SSL_export_keying_material.html
+[`SSL_get_version`]: https://www.openssl.org/docs/man3.0/man3/SSL_get_version.html
 [`crypto.getCurves()`]: crypto.md#cryptogetcurves
 [`import()`]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/import
 [`net.Server.address()`]: net.md#serveraddress
 [`net.Server`]: net.md#class-netserver
 [`net.Socket`]: net.md#class-netsocket
 [`net.createServer()`]: net.md#netcreateserveroptions-connectionlistener
+[`new tls.TLSSocket()`]: #new-tlstlssocketsocket-options
 [`server.addContext()`]: #serveraddcontexthostname-context
 [`server.getTicketKeys()`]: #servergetticketkeys
 [`server.listen()`]: net.md#serverlisten
@@ -2501,11 +2821,13 @@ added: v0.11.3
 [`tls.DEFAULT_MAX_VERSION`]: #tlsdefault_max_version
 [`tls.DEFAULT_MIN_VERSION`]: #tlsdefault_min_version
 [`tls.Server`]: #class-tlsserver
+[`tls.TLSSocket.alpnProtocol`]: #tlssocketalpnprotocol
 [`tls.TLSSocket.enableTrace()`]: #tlssocketenabletrace
 [`tls.TLSSocket.getPeerCertificate()`]: #tlssocketgetpeercertificatedetailed
 [`tls.TLSSocket.getProtocol()`]: #tlssocketgetprotocol
 [`tls.TLSSocket.getSession()`]: #tlssocketgetsession
 [`tls.TLSSocket.getTLSTicket()`]: #tlssocketgettlsticket
+[`tls.TLSSocket.servername`]: #tlssocketservername
 [`tls.TLSSocket`]: #class-tlstlssocket
 [`tls.connect()`]: #tlsconnectoptions-callback
 [`tls.createSecureContext()`]: #tlscreatesecurecontextoptions
@@ -2513,9 +2835,12 @@ added: v0.11.3
 [`tls.getCACertificates()`]: #tlsgetcacertificatestype
 [`tls.getCiphers()`]: #tlsgetciphers
 [`tls.rootCertificates`]: #tlsrootcertificates
+[`tlsSocket.getEphemeralKeyInfo()`]: #tlssocketgetephemeralkeyinfo
+[`tlsSocket.getNegotiatedGroup()`]: #tlssocketgetnegotiatedgroup
+[`tlsSocket.renegotiate()`]: #tlssocketrenegotiateoptions-callback
 [`x509.checkHost()`]: crypto.md#x509checkhostname-options
 [asn1.js]: https://www.npmjs.com/package/asn1.js
 [certificate object]: #certificate-object
-[cipher list format]: https://www.openssl.org/docs/man1.1.1/man1/ciphers.html#CIPHER-LIST-FORMAT
+[cipher list format]: https://www.openssl.org/docs/man3.0/man1/ciphers.html#CIPHER-LIST-FORMAT
 [forward secrecy]: https://en.wikipedia.org/wiki/Perfect_forward_secrecy
 [perfect forward secrecy]: #perfect-forward-secrecy

@@ -1,10 +1,10 @@
 'use strict'
 
 const assert = require('node:assert')
+const { addAbortListener } = require('node:events')
 const { Readable } = require('node:stream')
 const { RequestAbortedError, NotSupportedError, InvalidArgumentError, AbortError } = require('../core/errors')
 const util = require('../core/util')
-const { ReadableStreamFrom } = require('../core/util')
 
 const kConsume = Symbol('kConsume')
 const kReading = Symbol('kReading')
@@ -83,12 +83,18 @@ class BodyReadable extends Readable {
    * @returns {void}
    */
   _destroy (err, callback) {
-    if (!err && !this._readableState.endEmitted) {
+    const synthesized = !err && !this._readableState.endEmitted
+    if (synthesized) {
       err = new RequestAbortedError()
     }
 
     if (err) {
-      this[kAbort]()
+      this[kAbort](err)
+    }
+
+    if (synthesized && this.listenerCount('error') === 0) {
+      // Errorless destroy() must not throw when no 'error' listener is attached.
+      this.once('error', noop)
     }
 
     // Workaround for Node "bug". If the stream is destroyed in same
@@ -156,10 +162,16 @@ class BodyReadable extends Readable {
   push (chunk) {
     if (chunk) {
       this[kBytesRead] += chunk.length
-      if (this[kConsume]) {
+      if (this[kConsume]?.started) {
         consumePush(this[kConsume], chunk)
         return this[kReading] ? super.push(chunk) : true
       }
+      // consume() was called but consumeStart() hasn't run yet: keep routing
+      // the chunk through the normal push path so it flows through the
+      // decoder and lands in the readable buffer in order; consumeStart()
+      // drains it from there. Bypassing super.push() here would deliver raw
+      // bytes ahead of already-buffered content and desynchronize the
+      // decoder (see the setEncoding() tests).
     }
 
     return super.push(chunk)
@@ -245,7 +257,7 @@ class BodyReadable extends Readable {
    */
   get body () {
     if (!this[kBody]) {
-      this[kBody] = ReadableStreamFrom(this)
+      this[kBody] = ReadableStream.from(this)
       if (this[kConsume]) {
         // TODO: Is this the best way to force a lock?
         this[kBody].getReader() // Ensure stream is locked.
@@ -293,10 +305,10 @@ class BodyReadable extends Readable {
         const onAbort = () => {
           this.destroy(signal.reason ?? new AbortError())
         }
-        signal.addEventListener('abort', onAbort)
+        const abortListener = addAbortListener(signal, onAbort)
         this
           .on('close', function () {
-            signal.removeEventListener('abort', onAbort)
+            abortListener[Symbol.dispose]()
             if (signal.aborted) {
               reject(signal.reason ?? new AbortError())
             } else {
@@ -324,7 +336,15 @@ class BodyReadable extends Readable {
    */
   setEncoding (encoding) {
     if (Buffer.isEncoding(encoding)) {
-      this._readableState.encoding = encoding
+      // Delegate to Node.js Readable.setEncoding() which initializes a
+      // StringDecoder and re-encodes already-buffered chunks. This properly
+      // handles multi-byte sequences split at chunk boundaries for the
+      // for-await / on('data') paths. Without this, Node.js uses
+      // buf.toString(encoding) on each chunk, producing U+FFFD for split chars.
+      //
+      // The consume path (body.text(), body.json(), ...) copes with the
+      // decoded strings this leaves in state.buffer, see consumeStart().
+      super.setEncoding(encoding)
     }
     return this
   }
@@ -371,6 +391,7 @@ function isUnusable (bodyReadable) {
  * @property {((err: Error) => void)} reject
  * @property {number} length
  * @property {Buffer[]} body
+ * @property {boolean} started
  */
 
 /**
@@ -380,8 +401,6 @@ function isUnusable (bodyReadable) {
  * @returns {Promise<ConsumeReturnType<T>>}
  */
 function consume (stream, type) {
-  assert(!stream[kConsume])
-
   return new Promise((resolve, reject) => {
     if (isUnusable(stream)) {
       const rState = stream._readableState
@@ -395,15 +414,17 @@ function consume (stream, type) {
         reject(rState.errored ?? new TypeError('unusable'))
       }
     } else {
+      stream[kConsume] = {
+        type,
+        stream,
+        resolve,
+        reject,
+        length: 0,
+        body: [],
+        started: false
+      }
       queueMicrotask(() => {
-        stream[kConsume] = {
-          type,
-          stream,
-          resolve,
-          reject,
-          length: 0,
-          body: []
-        }
+        stream[kConsume].started = true
 
         stream
           .on('error', function (err) {
@@ -444,13 +465,28 @@ function consumeStart (consume) {
     }
   }
 
-  if (state.endEmitted) {
-    consumeEnd(this[kConsume], this._readableState.encoding)
-  } else {
-    consume.stream.on('end', function () {
-      consumeEnd(this[kConsume], this._readableState.encoding)
-    })
+  // If setEncoding() was called, state.buffer holds decoded strings, which
+  // consumePush() turns back into bytes. The trailing bytes of a multi-byte
+  // sequence split across a chunk boundary are not part of any of those
+  // strings, they are held inside the decoder until the rest arrives, so
+  // take them from there.
+  const decoder = state.decoder
+  if (decoder != null && decoder.lastNeed > 0) {
+    consumePush(consume, Buffer.from(decoder.lastChar.subarray(0, decoder.lastTotal - decoder.lastNeed)))
   }
+
+  if (state.endEmitted) {
+    // No `this` to read the consume off here: consumeStart is a free function, called from
+    // the queueMicrotask above. The callback below does have one, because the emitter passes
+    // the stream as its receiver. Returning matters too - consumeEnd() clears consume.stream,
+    // which the resume() below would then dereference.
+    consumeEnd(consume, state.encoding)
+    return
+  }
+
+  consume.stream.on('end', function () {
+    consumeEnd(this[kConsume], this._readableState.encoding)
+  })
 
   consume.stream.resume()
 
@@ -541,10 +577,22 @@ function consumeEnd (consume, encoding) {
 
 /**
  * @param {Consume} consume
- * @param {Buffer} chunk
+ * @param {Buffer|string} chunk
  * @returns {void}
  */
 function consumePush (consume, chunk) {
+  if (consume.body === null) {
+    return
+  }
+
+  if (typeof chunk === 'string') {
+    // Buffered before the consume started, while an encoding was set.
+    // consume.length has to stay a byte count and chunksDecode()/chunksConcat()
+    // only work on bytes, so re-encode. A string's own length is in UTF-16 code
+    // units and Uint8Array.prototype.set() ignores a string argument entirely.
+    chunk = Buffer.from(chunk, consume.stream._readableState.encoding)
+  }
+
   consume.length += chunk.length
   consume.body.push(chunk)
 }

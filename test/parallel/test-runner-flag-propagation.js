@@ -15,8 +15,12 @@ const runner = path.join(fixtureDir, 'runner.mjs');
 describe('test runner flag propagation', () => {
   describe('via command line', () => {
     const flagPropagationTests = [
-      ['--experimental-config-file', 'node.config.json', ''],
-      ['--experimental-default-config-file', '', false],
+      ['--config-file=node.config.json', '', '', '--config-file',
+       'should not propagate --config-file to child tests'],
+      ['--experimental-config-file=node.config.json', '', '', '--config-file',
+       'should not propagate --experimental-config-file to child tests'],
+      ['--experimental-default-config-file', '', '', '--config-file',
+       'should not propagate --experimental-default-config-file to child tests'],
       ['--env-file', '.env', '.env'],
       ['--env-file-if-exists', '.env', '.env'],
       ['--test-concurrency', '2', '2'],
@@ -32,8 +36,11 @@ describe('test runner flag propagation', () => {
       ['--require', './index.js', './index.js'],
     ];
 
-    for (const [flagName, testValue, expectedValue] of flagPropagationTests) {
-      const testDescription = `should propagate ${flagName} to child tests as expected`;
+    for (const [flagName,
+                testValue,
+                expectedValue,
+                propagatedFlag = flagName,
+                testDescription = `should propagate ${flagName} to child tests as expected`] of flagPropagationTests) {
 
       it(testDescription, () => {
         const args = [
@@ -45,7 +52,7 @@ describe('test runner flag propagation', () => {
           // Use the runner fixture
           runner,
           // Pass parameters to the fixture
-          `--flag=${flagName}`,
+          `--flag=${propagatedFlag}`,
           `--expected=${expectedValue}`,
           `--description="${testDescription}"`,
         ].filter(Boolean);
@@ -90,7 +97,7 @@ describe('test runner flag propagation', () => {
         tmpdir.refresh();
 
         // Create a temporary config file
-        const configFile = path.join(tmpdir.path, 'test-config.json');
+        const configFile = tmpdir.resolve('test-config.json');
         const configContent = {
           [namespace]: {
             [flagName.replace('--', '')]: configValue
@@ -103,7 +110,7 @@ describe('test runner flag propagation', () => {
           '--test-reporter=tap',
           '--no-warnings',
           '--expose-internals',
-          `--experimental-config-file=${configFile}`,
+          `--config-file=${configFile}`,
           runner,
           `--flag=${flagName}`,
           `--expected=${expectedValue}`,

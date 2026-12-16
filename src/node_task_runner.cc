@@ -1,7 +1,13 @@
 #include "node_task_runner.h"
+#include "simdjson.h"
 #include "util-inl.h"
 
 #include <regex>  // NOLINT(build/c++11)
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif  // _WIN32
 
 namespace node::task_runner {
 
@@ -60,7 +66,11 @@ ProcessRunner::ProcessRunner(std::shared_ptr<InitializationResultImpl> result,
   }
 
 #ifdef _WIN32
-  if (file_.ends_with("cmd.exe")) {
+  static constexpr std::string_view cmd_exe = "cmd.exe";
+  if (file_.size() >= cmd_exe.size() &&
+      StringEqualNoCaseN(file_.data() + file_.size() - cmd_exe.size(),
+                         cmd_exe.data(),
+                         cmd_exe.size())) {
     // If the file is cmd.exe, use the following command line arguments:
     // "/c" Carries out the command and exit.
     // "/d" Disables execution of AutoRun commands.
@@ -123,7 +133,7 @@ void ProcessRunner::SetEnvironmentVariables() {
   // Add NODE_RUN_PACKAGE_JSON_PATH environment variable to the environment to
   // indicate which package.json is being processed.
   env_vars_.push_back("NODE_RUN_PACKAGE_JSON_PATH=" +
-                      package_json_path_.string());
+                      ConvertPathToUTF8(package_json_path_));
 
   env_ = std::unique_ptr<char*[]>(new char*[env_vars_.size() + 1]);
   options_.env = env_.get();
@@ -150,7 +160,7 @@ std::string EscapeShell(const std::string_view input) {
   }
 
   static constexpr std::string_view forbidden_characters =
-      "[\t\n\r \"#$&'()*;<>?\\\\`|~]";
+      "[\t\n\r \"#$&'()*;<>%?\\\\`|~]";
 
   // Check if input contains any forbidden characters
   // If it doesn't, return the input as is.
@@ -170,11 +180,12 @@ std::string EscapeShell(const std::string_view input) {
   static const std::regex tripleSingleQuote("\\\\\"\"\"");
   escaped = std::regex_replace(escaped, leadingQuotePairs, "");
   escaped = std::regex_replace(escaped, tripleSingleQuote, "\\\"");
+  escaped = std::regex_replace(escaped, std::regex("%"), "^%");
 #else
-  // Replace single quotes("'") with "\\'" and wrap the result
+  // Replace single quotes("'") with `'"'"'` and wrap the result
   // in single quotes.
   std::string escaped =
-      std::regex_replace(std::string(input), std::regex("'"), "\\'");
+      std::regex_replace(std::string(input), std::regex("'"), "'\"'\"'");
   escaped = "'" + escaped + "'";
   // Remove excessive quote pairs and handle edge cases
   static const std::regex tripleSingleQuote("\\\\'''");
@@ -193,26 +204,147 @@ void ProcessRunner::ExitCallback(uv_process_t* handle,
                                  int term_signal) {
   const auto self = static_cast<ProcessRunner*>(handle->data);
   uv_close(reinterpret_cast<uv_handle_t*>(handle), nullptr);
+#ifndef _WIN32
+  self->StopForwardingSignals();
+#endif  // _WIN32
   self->OnExit(exit_status, term_signal);
 }
 
 void ProcessRunner::OnExit(int64_t exit_status, int term_signal) {
-  if (exit_status > 0) {
-    init_result_->exit_code_ = ExitCode::kGenericUserError;
+  if (term_signal != 0) {
+    // Fallback if the signal can't be re-raised.
+    term_signal_ = term_signal;
+    init_result_->exit_code_ = static_cast<ExitCode>(128 + term_signal);
   } else {
-    init_result_->exit_code_ = ExitCode::kNoFailure;
+    init_result_->exit_code_ = static_cast<ExitCode>(exit_status);
   }
 }
 
+#ifndef _WIN32
+// Signals that a terminal sends to its whole foreground process group.
+static bool IsTerminalGeneratedSignal(int signum) {
+  return signum == SIGINT || signum == SIGQUIT || signum == SIGHUP;
+}
+
+// Whether the runner is in the foreground process group of its controlling
+// terminal. The script inherits that process group.
+static bool IsInTerminalForegroundGroup() {
+  const pid_t group = getpgrp();
+  for (int fd = 0; fd <= 2; fd++) {
+    // Fails if the fd is not the controlling terminal.
+    const pid_t foreground = tcgetpgrp(fd);
+    if (foreground != -1) return foreground == group;
+  }
+  // The stdio may be redirected while a controlling terminal exists.
+  const int fd = open("/dev/tty", O_RDONLY | O_NOCTTY | O_CLOEXEC);
+  if (fd == -1) return false;
+  const pid_t foreground = tcgetpgrp(fd);
+  close(fd);
+  return foreground == group;
+}
+
+void ProcessRunner::SignalCallback(uv_signal_t* handle, int signum) {
+  const auto self = static_cast<ProcessRunner*>(handle->data);
+  // The terminal has already sent this signal to the script (e.g. Ctrl+C).
+  // Forwarding it would deliver it twice.
+  if (IsTerminalGeneratedSignal(signum) && IsInTerminalForegroundGroup()) {
+    return;
+  }
+  USE(uv_process_kill(&self->process_, signum));
+}
+
+void ProcessRunner::StartForwardingSignals() {
+  for (size_t i = 0; i < std::size(kForwardedSignals); i++) {
+    CHECK_EQ(sigaction(kForwardedSignals[i], nullptr, &previous_actions_[i]),
+             0);
+    uv_signal_t* signal_handle = &signal_handles_[i];
+    CHECK_EQ(uv_signal_init(loop_, signal_handle), 0);
+    signal_handle->data = this;
+    CHECK_EQ(
+        uv_signal_start(signal_handle, SignalCallback, kForwardedSignals[i]),
+        0);
+  }
+}
+
+void ProcessRunner::StopForwardingSignals() {
+  // Block the signals so none arrives while uv_close leaves them SIG_DFL.
+  sigset_t forwarded;
+  sigset_t previous_mask;
+  sigemptyset(&forwarded);
+  for (int signum : kForwardedSignals) sigaddset(&forwarded, signum);
+  CHECK_EQ(pthread_sigmask(SIG_BLOCK, &forwarded, &previous_mask), 0);
+  for (size_t i = 0; i < std::size(kForwardedSignals); i++) {
+    uv_close(reinterpret_cast<uv_handle_t*>(&signal_handles_[i]), nullptr);
+    // Not necessarily SignalExit, e.g. with kNoDefaultSignalHandling.
+    CHECK_EQ(sigaction(kForwardedSignals[i], &previous_actions_[i], nullptr),
+             0);
+  }
+  CHECK_EQ(pthread_sigmask(SIG_SETMASK, &previous_mask, nullptr), 0);
+}
+
+// Re-raising these would make the runner dump core too.
+static bool IsCoreDumpSignal(int signum) {
+  switch (signum) {
+    case SIGABRT:
+    case SIGBUS:
+    case SIGFPE:
+    case SIGILL:
+    case SIGQUIT:
+    case SIGSEGV:
+    case SIGSYS:
+    case SIGTRAP:
+    case SIGXCPU:
+    case SIGXFSZ:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Exit with the same signal as the child.
+static void ReraiseSignal(int signum) {
+  ResetStdio(true);
+
+  // SIGKILL and SIGSTOP can't be caught, so they're always SIG_DFL.
+  if (signum != SIGKILL && signum != SIGSTOP) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_DFL;
+    CHECK_EQ(sigaction(signum, &sa, nullptr), 0);
+  }
+
+  sigset_t sigmask;
+  sigemptyset(&sigmask);
+  sigaddset(&sigmask, signum);
+  CHECK_EQ(pthread_sigmask(SIG_UNBLOCK, &sigmask, nullptr), 0);
+
+  raise(signum);
+}
+#endif  // _WIN32
+
 void ProcessRunner::Run() {
   // keeps the string alive until destructor
-  cwd_ = package_json_path_.parent_path().string();
+  cwd_ = ConvertPathToUTF8(package_json_path_.parent_path());
   options_.cwd = cwd_.c_str();
+#ifndef _WIN32
+  // Stopped in ExitCallback.
+  StartForwardingSignals();
+#endif  // _WIN32
   if (int r = uv_spawn(loop_, &process_, &options_)) {
     fprintf(stderr, "Error: %s\n", uv_strerror(r));
+    init_result_->exit_code_ = ExitCode::kGenericUserError;
+#ifndef _WIN32
+    StopForwardingSignals();
+#endif  // _WIN32
   }
 
   uv_run(loop_, UV_RUN_DEFAULT);
+
+#ifndef _WIN32
+  if (term_signal_ != 0 && !IsCoreDumpSignal(term_signal_)) {
+    ReraiseSignal(term_signal_);
+  }
+#endif  // _WIN32
 }
 
 std::optional<std::tuple<std::filesystem::path, std::string, std::string>>
@@ -227,15 +359,17 @@ FindPackageJson(const std::filesystem::path& cwd) {
        directory_path = directory_path.parent_path()) {
     // Append "path/node_modules/.bin" to the env var, if it is a directory.
     auto node_modules_bin = directory_path / "node_modules" / ".bin";
-    if (std::filesystem::is_directory(node_modules_bin)) {
-      path_env_var += node_modules_bin.string() + env_var_separator;
+    // Skip directories that can't be inspected (e.g. permission denied).
+    std::error_code error_code;
+    if (std::filesystem::is_directory(node_modules_bin, error_code)) {
+      path_env_var += ConvertPathToUTF8(node_modules_bin) + env_var_separator;
     }
 
     if (raw_content.empty()) {
       package_json_path = directory_path / "package.json";
       // This is required for Windows because std::filesystem::path::c_str()
       // returns wchar_t* on Windows, and char* on other platforms.
-      std::string contents = package_json_path.string();
+      std::string contents = ConvertPathToUTF8(package_json_path);
       USE(ReadFileSync(&raw_content, contents.c_str()) > 0);
     }
   }
@@ -249,16 +383,45 @@ FindPackageJson(const std::filesystem::path& cwd) {
   return {{package_json_path, raw_content, path_env_var}};
 }
 
+// Prints every "name: command" pair in the scripts object to the given stream.
+static void PrintScripts(FILE* out,
+                         simdjson::ondemand::object& scripts_object) {
+  // Reset the object to iterate from the beginning, in case it was read before.
+  scripts_object.reset();
+  simdjson::ondemand::value value;
+  for (auto field : scripts_object) {
+    std::string_view key_str;
+    std::string_view value_str;
+    if (!field.unescaped_key().get(key_str) && !field.value().get(value) &&
+        !value.get_string().get(value_str)) {
+      fprintf(out,
+              "  %.*s: %.*s\n",
+              static_cast<int>(key_str.size()),
+              key_str.data(),
+              static_cast<int>(value_str.size()),
+              value_str.data());
+    }
+  }
+}
+
 void RunTask(const std::shared_ptr<InitializationResultImpl>& result,
              std::string_view command_id,
              const std::vector<std::string_view>& positional_args) {
-  auto cwd = std::filesystem::current_path();
+  std::error_code error_code;
+  auto cwd = std::filesystem::current_path(error_code);
+  if (error_code) {
+    fprintf(stderr,
+            "Can't determine the current working directory: %s\n",
+            error_code.message().c_str());
+    result->exit_code_ = ExitCode::kGenericUserError;
+    return;
+  }
   auto package_json = FindPackageJson(cwd);
 
   if (!package_json.has_value()) {
     fprintf(stderr,
             "Can't find package.json for directory %s\n",
-            cwd.string().c_str());
+            ConvertPathToUTF8(cwd).c_str());
     result->exit_code_ = ExitCode::kGenericUserError;
     return;
   }
@@ -274,7 +437,7 @@ void RunTask(const std::shared_ptr<InitializationResultImpl>& result,
   simdjson::ondemand::object main_object;
 
   if (json_parser.iterate(raw_json).get(document)) {
-    fprintf(stderr, "Can't parse %s\n", path.string().c_str());
+    fprintf(stderr, "Can't parse %s\n", ConvertPathToUTF8(path).c_str());
     result->exit_code_ = ExitCode::kGenericUserError;
     return;
   }
@@ -283,9 +446,9 @@ void RunTask(const std::shared_ptr<InitializationResultImpl>& result,
     if (root_error == simdjson::error_code::INCORRECT_TYPE) {
       fprintf(stderr,
               "Root value unexpected not an object for %s\n\n",
-              path.string().c_str());
+              ConvertPathToUTF8(path).c_str());
     } else {
-      fprintf(stderr, "Can't parse %s\n", path.string().c_str());
+      fprintf(stderr, "Can't parse %s\n", ConvertPathToUTF8(path).c_str());
     }
     result->exit_code_ = ExitCode::kGenericUserError;
     return;
@@ -294,9 +457,20 @@ void RunTask(const std::shared_ptr<InitializationResultImpl>& result,
   // If package_json object doesn't have "scripts" field, throw an error.
   simdjson::ondemand::object scripts_object;
   if (main_object["scripts"].get_object().get(scripts_object)) {
-    fprintf(
-        stderr, "Can't find \"scripts\" field in %s\n", path.string().c_str());
+    fprintf(stderr,
+            "Can't find \"scripts\" field in %s\n",
+            ConvertPathToUTF8(path).c_str());
     result->exit_code_ = ExitCode::kGenericUserError;
+    return;
+  }
+
+  // With no command (e.g. bare `node --run`), list the available scripts but
+  // exit non-zero so a script invoking `node --run $CMD` with an unset
+  // variable still fails, as it did before bare `--run` was allowed.
+  if (command_id.empty()) {
+    fprintf(stderr, "Available scripts are:\n");
+    PrintScripts(stderr, scripts_object);
+    result->exit_code_ = ExitCode::kInvalidCommandLineArgument;
     return;
   }
 
@@ -309,31 +483,15 @@ void RunTask(const std::shared_ptr<InitializationResultImpl>& result,
               "Script \"%.*s\" is unexpectedly not a string for %s\n\n",
               static_cast<int>(command_id.size()),
               command_id.data(),
-              path.string().c_str());
+              ConvertPathToUTF8(path).c_str());
     } else {
       fprintf(stderr,
               "Missing script: \"%.*s\" for %s\n\n",
               static_cast<int>(command_id.size()),
               command_id.data(),
-              path.string().c_str());
+              ConvertPathToUTF8(path).c_str());
       fprintf(stderr, "Available scripts are:\n");
-
-      // Reset the object to iterate over it again
-      scripts_object.reset();
-      simdjson::ondemand::value value;
-      for (auto field : scripts_object) {
-        std::string_view key_str;
-        std::string_view value_str;
-        if (!field.unescaped_key().get(key_str) && !field.value().get(value) &&
-            !value.get_string().get(value_str)) {
-          fprintf(stderr,
-                  "  %.*s: %.*s\n",
-                  static_cast<int>(key_str.size()),
-                  key_str.data(),
-                  static_cast<int>(value_str.size()),
-                  value_str.data());
-        }
-      }
+      PrintScripts(stderr, scripts_object);
     }
     result->exit_code_ = ExitCode::kGenericUserError;
     return;

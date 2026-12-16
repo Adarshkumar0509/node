@@ -8,6 +8,8 @@
 #include <memory>
 #include <optional>
 
+#include "src/base/small-vector.h"
+#include "src/base/unique-array.h"
 #include "src/codegen/macro-assembler.h"
 #include "src/codegen/optimized-compilation-info.h"
 #include "src/codegen/safepoint-table.h"
@@ -19,6 +21,7 @@
 #include "src/deoptimizer/deoptimizer.h"
 #include "src/objects/code-kind.h"
 #include "src/objects/deoptimization-data.h"
+#include "src/wasm/effect-handler.h"
 
 #if V8_ENABLE_WEBASSEMBLY
 #include "src/trap-handler/trap-handler.h"
@@ -91,15 +94,20 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
   // produce the actual code object. If an error occurs during either phase,
   // FinalizeCode returns an empty MaybeHandle.
   void AssembleCode();  // Does not need to run on main thread.
+  void PrepareCodeOnBackground(LocalIsolate* local_isolate);
+  bool has_background_code() const { return !code_.is_null(); }
+  base::Vector<const IndirectHandle<Map>> retained_maps() const {
+    return base::VectorOf(retained_maps_);
+  }
   MaybeHandle<Code> FinalizeCode();
 
 #if V8_ENABLE_WEBASSEMBLY
-  base::OwnedVector<uint8_t> GenerateWasmDeoptimizationData();
-  base::OwnedVector<wasm::WasmCode::EffectHandler> GenerateWasmEffectHandler();
+  base::UniqueArray<uint8_t> GenerateWasmDeoptimizationData();
+  base::UniqueArray<uint8_t> GenerateWasmEffectHandlers();
 #endif
 
-  base::OwnedVector<uint8_t> GetSourcePositionTable();
-  base::OwnedVector<uint8_t> GetProtectedInstructionsData();
+  base::UniqueArray<uint8_t> GetSourcePositionTable();
+  base::UniqueArray<uint8_t> GetTrappingInstructionsData();
 
   InstructionSequence* instructions() const { return instructions_; }
   FrameAccessState* frame_access_state() const { return frame_access_state_; }
@@ -109,7 +117,7 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
 
   Label* GetLabel(RpoNumber rpo) { return &labels_[rpo.ToSize()]; }
 
-  void RecordProtectedInstruction(uint32_t instr_offset);
+  void RecordTrappingInstruction(uint32_t instr_offset);
 
   SourcePosition start_source_position() const {
     return start_source_position_;
@@ -122,6 +130,10 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
   // the current pc is used to define the safepoint. Otherwise the provided
   // pc_offset is used.
   void RecordSafepoint(ReferenceMap* references, int pc_offset = 0);
+  // In special cases (such as stack checks before initializing the frame),
+  // tagged slots are not yet initialized and hence not safe to visit, so any
+  // safepoints should not include them.
+  void RecordSafepointWithoutTaggedSlots();
 
   Zone* zone() const { return zone_; }
   MacroAssembler* masm() { return &masm_; }
@@ -154,6 +166,9 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
 
   CodeKind code_kind() const { return info_->code_kind(); }
 
+  enum CodeGenResult { kSuccess, kTooManyDeoptimizationBailouts };
+  CodeGenResult result() const { return result_; }
+
  private:
   GapResolver* resolver() { return &resolver_; }
   SafepointTableBuilder* safepoints() { return &safepoints_; }
@@ -175,8 +190,6 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
   // object constant.
   bool IsMaterializableFromRoot(Handle<HeapObject> object,
                                 RootIndex* index_return);
-
-  enum CodeGenResult { kSuccess, kTooManyDeoptimizationBailouts };
 
   // Assemble instructions for the specified block.
   CodeGenResult AssembleBlock(const InstructionBlock* block);
@@ -243,19 +256,11 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
   // contains the expected pointer to the start of the instruction stream.
   void AssembleCodeStartRegisterCheck();
 
-#ifdef V8_ENABLE_LEAPTIERING
   // Generates code to check whether the {kJavaScriptCallDispatchHandleRegister}
   // references a valid entry compatible with this code.
   void AssembleDispatchHandleRegisterCheck();
-#endif  // V8_ENABLE_LEAPTIERING
 
-  // When entering a code that is marked for deoptimization, rather continuing
-  // with its execution, we jump to a lazy compiled code. We need to do this
-  // because this code has already been deoptimized and needs to be unlinked
-  // from the JS functions referring it.
-  // TODO(olivf, 42204201) Rename this to AssertNotDeoptimized once
-  // non-leaptiering is removed from the codebase.
-  void BailoutIfDeoptimized();
+  void AssertNotDeoptimized();
 
   // Assemble NOP instruction for lazy deoptimization. This place will be
   // patched later as a jump instruction to deoptimization trampoline.
@@ -270,6 +275,10 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
   void AssembleReturn(InstructionOperand* pop);
 
   void AssembleDeconstructFrame();
+
+#ifdef V8_DUMPLING
+  void AssembleDumpFrame();
+#endif  // V8_DUMPLING
 
   // Generates code to manipulate the stack in preparation for a tail call.
   void AssemblePrepareTailCall();
@@ -369,7 +378,9 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
 
   void RecordCallPosition(Instruction* instr);
   void RecordDeoptInfo(Instruction* instr, int pc_offset);
-  Handle<DeoptimizationData> GenerateDeoptimizationData();
+  Handle<DeoptimizationData> GenerateDeoptimizationData(
+      LocalIsolate* local_isolate);
+  MaybeHandle<Code> BuildCodeObject(LocalIsolate* local_isolate);
   int DefineProtectedDeoptimizationLiteral(
       IndirectHandle<TrustedObject> object);
   int DefineDeoptimizationLiteral(DeoptimizationLiteral literal);
@@ -402,11 +413,23 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
     int pc_offset;
   };
 
+#if V8_ENABLE_WEBASSEMBLY
   struct EffectHandlerInfo {
-    int tag_index;
+    wasm::EffectHandlerTagIndex tag_and_kind;
     Label* handler;
     int pc_offset;
+    wasm::CanonicalTypeIndex sig;
+
+    bool is_switch() const { return tag_and_kind.is_switch(); }
+
+    EffectHandlerInfo(wasm::EffectHandlerTagIndex tag_index, Label* handler,
+                      int pc_offset, wasm::CanonicalTypeIndex sig)
+        : tag_and_kind(tag_index),
+          handler(handler),
+          pc_offset(pc_offset),
+          sig(sig) {}
   };
+#endif
 
   friend class OutOfLineCode;
   friend class CodeGeneratorTester;
@@ -427,7 +450,6 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
   GapResolver resolver_;
   SafepointTableBuilder safepoints_;
   ZoneVector<HandlerInfo> handlers_;
-  ZoneVector<EffectHandlerInfo> effect_handlers_;
   int next_deoptimization_id_ = 0;
   int deopt_exit_start_offset_ = 0;
   int eager_deopt_count_ = 0;
@@ -475,13 +497,16 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
   int osr_pc_offset_;
   SourcePositionTableBuilder source_position_table_builder_;
 #if V8_ENABLE_WEBASSEMBLY
-  ZoneVector<trap_handler::ProtectedInstructionData> protected_instructions_;
+  ZoneVector<trap_handler::TrappingInstructionData> trapping_instructions_;
+  ZoneVector<EffectHandlerInfo> effect_handlers_;
 #endif  // V8_ENABLE_WEBASSEMBLY
   CodeGenResult result_;
   ZoneVector<int> block_starts_;
   TurbolizerCodeOffsetsInfo offsets_info_;
   ZoneVector<TurbolizerInstructionStartInfo> instr_starts_;
   MoveCycleState move_cycle_;
+  MaybeIndirectHandle<Code> code_;
+  base::SmallVector<IndirectHandle<Map>, 8> retained_maps_;
 
   const char* debug_name_ = nullptr;
 };

@@ -27,6 +27,7 @@
 #include "env.h"
 #include "node.h"
 #include "node_binding.h"
+#include "node_file_utils.h"
 #include "node_mutex.h"
 #include "tracing/trace_event.h"
 #include "util.h"
@@ -36,6 +37,7 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -43,6 +45,10 @@
 struct sockaddr;
 
 namespace node {
+
+namespace diagnostics_channel {
+class Channel;
+}
 
 namespace builtins {
 class BuiltinLoader;
@@ -86,6 +92,18 @@ constexpr int kMaxFrameCountForLogging = 10;
 v8::MaybeLocal<v8::StackTrace> GetCurrentStackTrace(
     v8::Isolate* isolate, int frame_count = kMaxFrameCountForLogging);
 
+// Returns true if --hide-internal-stack-frames is in effect for the
+// Environment that is current on `isolate`.
+bool ShouldHideInternalStackFrames(v8::Isolate* isolate);
+// Returns true if `frame` belongs to a Node.js internal module (its script
+// name starts with "node:internal/") or to a generated "[eval]-wrapper"-style
+// script.
+bool IsInternalStackFrame(v8::Isolate* isolate,
+                          v8::Local<v8::StackFrame> frame);
+// The text that stands in for `count` consecutive hidden internal frames,
+// e.g. "<node:internal> (3 frames hidden)".
+std::string FormatHiddenStackFrames(int count);
+
 enum class StackTracePrefix {
   kAt,  // "    at "
   kNumber
@@ -106,7 +124,14 @@ std::string FormatErrorMessage(v8::Isolate* isolate,
                                const std::string& reason,
                                v8::Local<v8::Message> message,
                                bool add_source_line = true);
-void ResetStdio();  // Safe to call more than once and from signal handlers.
+// Restores the stdio file descriptors to their startup state. Safe to call
+// more than once and from signal handlers. The terminal attributes are only
+// restored when Node.js changed the terminal mode itself (see
+// SetTerminalModeChanged()) or when |force_terminal_restore| is true.
+void ResetStdio(bool force_terminal_restore = false);
+// Records that Node.js changed the terminal mode, e.g. through
+// tty.ReadStream.prototype.setRawMode(). Safe to call from any thread.
+void SetTerminalModeChanged();
 #ifdef __POSIX__
 void SignalExit(int signal, siginfo_t* info, void* ucontext);
 #endif
@@ -177,9 +202,9 @@ v8::MaybeLocal<v8::Object> New(Environment* env,
 v8::MaybeLocal<v8::Object> New(Environment* env,
                                char* data,
                                size_t length);
-// Creates a Buffer instance over an existing ArrayBuffer.
+// Creates a Buffer instance over an existing ArrayBuffer or SharedArrayBuffer.
 v8::MaybeLocal<v8::Uint8Array> New(Environment* env,
-                                   v8::Local<v8::ArrayBuffer> ab,
+                                   v8::Local<v8::ArrayBufferBase> ab,
                                    size_t byte_offset,
                                    size_t length);
 // Construct a Buffer from a MaybeStackBuffer (and also its subclasses like
@@ -228,6 +253,16 @@ v8::MaybeLocal<v8::Value> InternalMakeCallback(
     async_context asyncContext,
     v8::Local<v8::Value> context_frame);
 
+// The same, for a caller that already knows the Environment of `callback`.
+v8::MaybeLocal<v8::Value> MakeCallbackInEnvironment(
+    Environment* env,
+    v8::Local<v8::Object> recv,
+    const v8::Local<v8::Function> callback,
+    int argc,
+    v8::Local<v8::Value> argv[],
+    async_context asyncContext,
+    v8::Local<v8::Value> context_frame);
+
 v8::MaybeLocal<v8::Value> MakeSyncCallback(v8::Isolate* isolate,
                                            v8::Local<v8::Object> recv,
                                            v8::Local<v8::Function> callback,
@@ -268,6 +303,10 @@ class InternalCallbackScope {
   inline bool Failed() const { return failed_; }
   inline void MarkAsFailed() { failed_ = true; }
 
+  // For executionAsyncResource() inside a scope that skipped the id stack.
+  inline uint32_t lazy_depth() const { return lazy_depth_; }
+  v8::Local<v8::Object> lazy_resource(v8::Isolate* isolate) const;
+
  private:
   Environment* env_;
   async_context async_context_;
@@ -277,8 +316,21 @@ class InternalCallbackScope {
   bool failed_ = false;
   bool pushed_ids_ = false;
   bool closed_ = false;
+  bool lazy_ids_ = false;
+  uint32_t lazy_depth_ = 0;
+  double prior_async_id_ = 0;
+  double prior_trigger_async_id_ = 0;
+  InternalCallbackScope* lazy_prev_ = nullptr;
+  std::variant<v8::Local<v8::Object>*, v8::Global<v8::Object>*> lazy_resource_;
   v8::Global<v8::Value> prior_context_frame_;
+  std::optional<v8::Isolate::AllowJavascriptExecutionScope> allow_js_;
 };
+
+// Non-zero while an Environment on this thread is closing its handles with JS
+// disallowed isolate-wide; InternalCallbackScope re-allows it for the other
+// Environments whose callbacks run in those loop turns.
+// NOLINTNEXTLINE(runtime/thread_local)
+extern thread_local int handle_cleanup_depth;
 
 class DebugSealHandleScope {
  public:
@@ -296,8 +348,10 @@ class DebugSealHandleScope {
 
 class ThreadPoolWork {
  public:
-  explicit inline ThreadPoolWork(Environment* env, const char* type)
-      : env_(env), type_(type) {
+  explicit inline ThreadPoolWork(Environment* env, ThreadPoolWorkType type)
+      : env_(env),
+        type_(kThreadPoolWorkNames[static_cast<size_t>(type)].data()),
+        channel_(env->threadpool_work_channel(type)) {
     CHECK_NOT_NULL(env);
   }
   inline virtual ~ThreadPoolWork() = default;
@@ -311,19 +365,20 @@ class ThreadPoolWork {
   Environment* env() const { return env_; }
 
  private:
+  inline bool IsObserved() const { return enqueued_at_ != 0; }
+
+  inline void PublishDiagnostics(diagnostics_channel::Channel& channel);
+
   Environment* env_;
   uv_work_t work_req_;
   const char* type_;
-};
+  ThreadPoolWorkChannel* channel_ = nullptr;
 
-#define TRACING_CATEGORY_NODE "node"
-#define TRACING_CATEGORY_NODE1(one)                                           \
-    TRACING_CATEGORY_NODE ","                                                 \
-    TRACING_CATEGORY_NODE "." #one
-#define TRACING_CATEGORY_NODE2(one, two)                                      \
-    TRACING_CATEGORY_NODE ","                                                 \
-    TRACING_CATEGORY_NODE "." #one ","                                        \
-    TRACING_CATEGORY_NODE "." #one "." #two
+  // libuv synchronizes these marks between the loop and worker threads.
+  uint64_t enqueued_at_ = 0;
+  uint64_t work_start_ = 0;
+  uint64_t work_end_ = 0;
+};
 
 // Functions defined in node.cc that are exposed via the bootstrapper object
 
@@ -356,6 +411,8 @@ void DefineZlibConstants(v8::Local<v8::Object> target);
 // addresses, so this should be used with care.
 v8::IsolateGroup GetOrCreateIsolateGroup();
 
+// The blob every isolate is created from, see NewIsolate(). It is never freed.
+bool IsFirstSnapshotBlob(const char* data);
 v8::Isolate* NewIsolate(v8::Isolate::CreateParams* params,
                         uv_loop_t* event_loop,
                         MultiIsolatePlatform* platform,
@@ -363,8 +420,8 @@ v8::Isolate* NewIsolate(v8::Isolate::CreateParams* params,
                         const IsolateSettings& settings = {});
 // This overload automatically picks the right 'main_script_id' if no callback
 // was provided by the embedder.
-v8::MaybeLocal<v8::Value> StartExecution(Environment* env,
-                                         StartExecutionCallback cb = nullptr);
+v8::MaybeLocal<v8::Value> StartExecution(
+    Environment* env, StartExecutionCallbackWithModule cb = nullptr);
 v8::MaybeLocal<v8::Object> GetPerContextExports(
     v8::Local<v8::Context> context, IsolateData* isolate_data = nullptr);
 void MarkBootstrapComplete(const v8::FunctionCallbackInfo<v8::Value>& args);
@@ -388,7 +445,6 @@ class InitializationResultImpl final : public InitializationResult {
   MultiIsolatePlatform* platform_ = nullptr;
 };
 
-void SetIsolateErrorHandlers(v8::Isolate* isolate, const IsolateSettings& s);
 void SetIsolateMiscHandlers(v8::Isolate* isolate, const IsolateSettings& s);
 void SetIsolateCreateParamsForNode(v8::Isolate::CreateParams* params);
 
@@ -411,11 +467,6 @@ typedef struct tm TIME_TYPE;
 #endif
 
 double GetCurrentTimeInMicroseconds();
-int WriteFileSync(const char* path, uv_buf_t* bufs, size_t buf_count);
-int WriteFileSync(const char* path, uv_buf_t buf);
-int WriteFileSync(v8::Isolate* isolate,
-                  const char* path,
-                  v8::Local<v8::String> string);
 
 class DiagnosticFilename {
  public:

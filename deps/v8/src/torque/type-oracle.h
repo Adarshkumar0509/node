@@ -213,10 +213,6 @@ class TypeOracle : public base::ContextualClass<TypeOracle> {
     return Get().GetBuiltinType(PROTECTEDPTR_TYPE_STRING);
   }
 
-  static const Type* GetDispatchHandleType() {
-    return Get().GetBuiltinType(DISPATCH_HANDLE_TYPE_STRING);
-  }
-
   static const Type* GetMapType() {
     return Get().GetBuiltinType(MAP_TYPE_STRING);
   }
@@ -247,12 +243,6 @@ class TypeOracle : public base::ContextualClass<TypeOracle> {
 
   static const Type* GetStrongTaggedType() {
     return Get().GetBuiltinType(STRONG_TAGGED_TYPE_STRING);
-  }
-
-  static const Type* GetHoleType() { return Get().GetBuiltinType("Hole"); }
-
-  static const Type* GetTheHoleType() {
-    return Get().GetBuiltinType("TheHole");
   }
 
   static const Type* GetUninitializedHeapObjectType() {

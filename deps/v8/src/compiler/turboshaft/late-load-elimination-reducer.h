@@ -121,8 +121,9 @@ namespace v8::internal::compiler::turboshaft {
 //     5. Invalidate everything (for an indexed store into an arbitrary base)
 //
 // To have 1. in constant time, we maintain a global hashmap (`all_keys`) from
-// MemoryAddress (= {base, index, offset, element_size_log2, size}) to Keys, and
-// from these Keys, we have constant-time lookup in the SnapshotTable.
+// MemoryAddress (= {base, index, offset, element_size_log2,
+// MemoryRepresentation}) to Keys, and from these Keys, we have constant-time
+// lookup in the SnapshotTable.
 // To have 3. efficiently, we maintain a Map from offsets to lists of every
 // MemoryAddress at this offset (`offset_keys_`).
 // To have 4. efficiently, we have a similar map from bases to lists of every
@@ -184,7 +185,7 @@ inline MapMaskAndOr CombineMinMax(MapMaskAndOr a, MapMaskAndOr b) {
 }
 // Returns true if {a} and {b} could have a map in common.
 inline bool CouldHaveSameMap(MapMaskAndOr a, MapMaskAndOr b) {
-  return ((a.and_ & b.or_) == a.and_) || ((b.and_ & a.or_) == b.and_);
+  return ((a.and_ & b.or_) == a.and_) && ((b.and_ & a.or_) == b.and_);
 }
 
 struct MemoryAddress {
@@ -192,25 +193,51 @@ struct MemoryAddress {
   OptionalOpIndex index;
   int32_t offset;
   uint8_t element_size_log2;
-  uint8_t size;
+  MemoryRepresentation representation;
+
+  MemoryAddress(OpIndex base, OptionalOpIndex index, int32_t offset,
+                uint8_t element_size_log2, MemoryRepresentation representation)
+      : base(base),
+        index(index),
+        offset(offset),
+        element_size_log2(element_size_log2),
+        representation(Canonicalize(representation)) {}
 
   bool operator==(const MemoryAddress& other) const {
     return base == other.base && index == other.index &&
            offset == other.offset &&
-           element_size_log2 == other.element_size_log2 && size == other.size;
+           element_size_log2 == other.element_size_log2 &&
+           representation == other.representation;
   }
 
   template <typename H>
   friend H AbslHashValue(H h, const MemoryAddress& mem) {
     return H::combine(std::move(h), mem.base, mem.index, mem.offset,
-                      mem.element_size_log2, mem.size);
+                      mem.element_size_log2, mem.representation.value());
+  }
+
+ private:
+  // We want to be able to eliminate loads with different tagged/compressed
+  // representations. Therefore we canonicalize the representation before
+  // creating a MemoryAddress.
+  static MemoryRepresentation Canonicalize(MemoryRepresentation repr) {
+    switch (repr) {
+      case MemoryRepresentation::TaggedSigned():
+      case MemoryRepresentation::TaggedPointer():
+        return MemoryRepresentation::AnyTagged();
+      case MemoryRepresentation::UncompressedTaggedSigned():
+      case MemoryRepresentation::UncompressedTaggedPointer():
+        return MemoryRepresentation::AnyUncompressedTagged();
+      default:
+        return repr;
+    }
   }
 };
 std::ostream& operator<<(std::ostream& os, const MemoryAddress& mem);
 
 inline size_t hash_value(MemoryAddress const& mem) {
   return fast_hash_combine(mem.base, mem.index, mem.offset,
-                           mem.element_size_log2, mem.size);
+                           mem.element_size_log2, mem.representation.value());
 }
 
 struct KeyData {
@@ -385,7 +412,7 @@ class MemoryContentTable
       if (index.valid()) {
         // {index} could be anything, so we invalidate everything.
         TRACE(">> Invalidating everything because of valid index");
-        return InvalidateMaybeAliasing();
+        return InvalidateMaybeAliasing(base);
       }
 
       // Invalidating all of the values with valid Index.
@@ -411,15 +438,51 @@ class MemoryContentTable
   }
 
   // Invalidates all Keys that are not known as non-aliasing.
-  void InvalidateMaybeAliasing() {
+  void InvalidateMaybeAliasing(
+      OptionalOpIndex base = OptionalOpIndex::Nullopt()) {
     TRACE(">> InvalidateMaybeAliasing");
+    MapMaskAndOr base_maps =
+        base.has_value() ? object_maps_.Get(base.value()) : MapMaskAndOr{};
     // We find current active keys through {base_keys_} so that we can bail out
     // for whole buckets non-aliasing bases (if we had gone through
     // {offset_keys_} instead, then for each key we would've had to check
     // whether it was non-aliasing or not).
     for (auto& base_keys : base_keys_) {
-      OpIndex base = base_keys.first;
-      if (non_aliasing_objects_.Get(base)) continue;
+      OpIndex other_base = base_keys.first;
+      if (non_aliasing_objects_.Get(other_base)) {
+        TRACE(">>> Not invalidating at base " << other_base
+                                              << " because it's non-aliasing");
+        continue;
+      }
+      if (base.has_value() &&
+          !BasesCouldAlias(base.value(), base_maps, other_base)) {
+        TRACE(">>> Not invalidating at base "
+              << other_base << " because it can't alias with " << base
+              << " (based on its map)");
+        continue;
+      }
+      for (auto it = base_keys.second.with_offsets.begin();
+           it != base_keys.second.with_offsets.end();) {
+        Key key = *it;
+        // It's important to remove with RemoveAt before Setting the key to
+        // invalid, otherwise OnKeyChange will remove {key} from {base_keys},
+        // which will invalidate {it}.
+        it = base_keys.second.with_offsets.RemoveAt(it);
+        TRACE(">>> Invalidating " << key.data().mem);
+        Set(key, OpIndex::Invalid());
+      }
+      for (auto it = base_keys.second.with_indices.begin();
+           it != base_keys.second.with_indices.end();) {
+        Key key = *it;
+        it = base_keys.second.with_indices.RemoveAt(it);
+        TRACE(">>> Invalidating " << key.data().mem);
+        Set(key, OpIndex::Invalid());
+      }
+    }
+  }
+
+  void InvalidateEverything() {
+    for (auto& base_keys : base_keys_) {
       for (auto it = base_keys.second.with_offsets.begin();
            it != base_keys.second.with_offsets.end();) {
         Key key = *it;
@@ -445,26 +508,31 @@ class MemoryContentTable
     OptionalOpIndex index = load.index();
     int32_t offset = load.offset;
     uint8_t element_size_log2 = index.valid() ? load.element_size_log2 : 0;
-    uint8_t size = load.loaded_rep.SizeInBytes();
 
-    MemoryAddress mem{base, index, offset, element_size_log2, size};
+    MemoryAddress mem(base, index, offset, element_size_log2, load.loaded_rep);
     auto key = all_keys_.find(mem);
     if (key == all_keys_.end()) return OpIndex::Invalid();
     return Get(key->second);
   }
 
   void Insert(const StoreOp& store) {
+    if (store.stored_rep == MemoryRepresentation::TrustedPointer()) {
+      // We do not track stores of trusted pointers in MemoryContentTable
+      // because LoadTrustedPointerOp expects any entry with
+      // MemoryRepresentation::TrustedPointer() to be a LoadTrustedPointerOp.
+      return;
+    }
     OpIndex base = ResolveBase(store.base());
     OptionalOpIndex index = store.index();
     int32_t offset = store.offset;
     uint8_t element_size_log2 = index.valid() ? store.element_size_log2 : 0;
     OpIndex value = store.value();
-    uint8_t size = store.stored_rep.SizeInBytes();
 
     if (store.kind.is_immutable) {
-      InsertImmutable(base, index, offset, element_size_log2, size, value);
+      InsertImmutable(base, index, offset, element_size_log2, store.stored_rep,
+                      value);
     } else {
-      Insert(base, index, offset, element_size_log2, size, value);
+      Insert(base, index, offset, element_size_log2, store.stored_rep, value);
     }
   }
 
@@ -473,14 +541,42 @@ class MemoryContentTable
     OptionalOpIndex index = load.index();
     int32_t offset = load.offset;
     uint8_t element_size_log2 = index.valid() ? load.element_size_log2 : 0;
-    uint8_t size = load.loaded_rep.SizeInBytes();
 
     if (load.kind.is_immutable) {
-      InsertImmutable(base, index, offset, element_size_log2, size, load_idx);
+      InsertImmutable(base, index, offset, element_size_log2, load.loaded_rep,
+                      load_idx);
     } else {
-      Insert(base, index, offset, element_size_log2, size, load_idx);
+      Insert(base, index, offset, element_size_log2, load.loaded_rep, load_idx);
     }
   }
+
+#if V8_ENABLE_SANDBOX
+  OpIndex Find(const LoadTrustedPointerOp& load) {
+    OpIndex base = ResolveBase(load.base());
+    int32_t offset = load.offset;
+    constexpr uint8_t kElementSizeLog2 = 0;  // Unused;
+
+    MemoryAddress mem(base, OpIndex::Invalid(), offset, kElementSizeLog2,
+                      MemoryRepresentation::TrustedPointer());
+    auto key = all_keys_.find(mem);
+    if (key == all_keys_.end()) return OpIndex::Invalid();
+    return Get(key->second);
+  }
+
+  void Insert(const LoadTrustedPointerOp& load, OpIndex load_idx) {
+    OpIndex base = ResolveBase(load.base());
+    int32_t offset = load.offset;
+    constexpr uint8_t kElementSizeLog2 = 0;  // Unused;
+
+    if (load.kind.is_immutable) {
+      InsertImmutable(base, OpIndex::Invalid(), offset, kElementSizeLog2,
+                      MemoryRepresentation::TrustedPointer(), load_idx);
+    } else {
+      Insert(base, OpIndex::Invalid(), offset, kElementSizeLog2,
+             MemoryRepresentation::TrustedPointer(), load_idx);
+    }
+  }
+#endif
 
 #ifdef DEBUG
   void Print() {
@@ -502,6 +598,22 @@ class MemoryContentTable
   }
 #endif
 
+  void InvalidatePotentialLoadedStringMaps() {
+    constexpr int kMapOffset = offsetof(HeapObject, map_);
+    auto offset_keys = offset_keys_.find(kMapOffset);
+    if (offset_keys == offset_keys_.end()) return;
+    for (auto it = offset_keys->second.begin();
+         it != offset_keys->second.end();) {
+      Key key = *it;
+      DCHECK_EQ(kMapOffset, key.data().mem.offset);
+      // TODO(dmercadier): check known maps for key.data().mem.base and don't
+      // invalidate if maps cannot be string maps.
+      it = offset_keys->second.RemoveAt(it);
+      TRACE(">>>> InvalidateAtOffset: invalidating " << key.data().mem);
+      Set(key, OpIndex::Invalid());
+    }
+  }
+
  private:
   // To avoid pathological execution times, we cap the maximum number of
   // keys we track. This is safe, because *not* tracking objects (even
@@ -512,10 +624,11 @@ class MemoryContentTable
   static constexpr size_t kMaxKeys = 10000;
 
   void Insert(OpIndex base, OptionalOpIndex index, int32_t offset,
-              uint8_t element_size_log2, uint8_t size, OpIndex value) {
+              uint8_t element_size_log2, MemoryRepresentation representation,
+              OpIndex value) {
     DCHECK_EQ(base, ResolveBase(base));
 
-    MemoryAddress mem{base, index, offset, element_size_log2, size};
+    MemoryAddress mem(base, index, offset, element_size_log2, representation);
     TRACE("> MemoryContentTable: will insert " << mem
                                                << " with value=" << value);
     auto existing_key = all_keys_.find(mem);
@@ -541,10 +654,11 @@ class MemoryContentTable
   }
 
   void InsertImmutable(OpIndex base, OptionalOpIndex index, int32_t offset,
-                       uint8_t element_size_log2, uint8_t size, OpIndex value) {
+                       uint8_t element_size_log2,
+                       MemoryRepresentation representation, OpIndex value) {
     DCHECK_EQ(base, ResolveBase(base));
 
-    MemoryAddress mem{base, index, offset, element_size_log2, size};
+    MemoryAddress mem(base, index, offset, element_size_log2, representation);
     TRACE("> MemoryContentTable: will insert immutable "
           << mem << " with value=" << value);
     auto existing_key = all_keys_.find(mem);
@@ -584,11 +698,7 @@ class MemoryContentTable
         ++it;
         continue;
       }
-      MapMaskAndOr this_maps = key.data().mem.base == base
-                                   ? base_maps
-                                   : object_maps_.Get(key.data().mem.base);
-      if (!is_empty(base_maps) && !is_empty(this_maps) &&
-          !CouldHaveSameMap(base_maps, this_maps)) {
+      if (!BasesCouldAlias(base, base_maps, key)) {
         TRACE(">>>> InvalidateAtOffset: not invalidating thanks for maps: "
               << key.data().mem);
         ++it;
@@ -598,6 +708,20 @@ class MemoryContentTable
       TRACE(">>>> InvalidateAtOffset: invalidating " << key.data().mem);
       Set(key, OpIndex::Invalid());
     }
+  }
+
+  bool BasesCouldAlias(OpIndex base, MapMaskAndOr base_maps, Key other) {
+    return BasesCouldAlias(base, base_maps, other.data().mem.base);
+  }
+
+  bool BasesCouldAlias(OpIndex base, MapMaskAndOr base_maps, OpIndex other) {
+    if (is_empty(base_maps)) return true;
+
+    MapMaskAndOr other_maps =
+        other == base ? base_maps : object_maps_.Get(other);
+    if (is_empty(other_maps)) return true;
+
+    return CouldHaveSameMap(base_maps, other_maps);
   }
 
   OpIndex ResolveBase(OpIndex base) {
@@ -713,6 +837,9 @@ class V8_EXPORT_PRIVATE LateLoadEliminationAnalyzer {
  private:
   void ProcessBlock(const Block& block, bool compute_start_snapshot);
   void ProcessLoad(OpIndex op_idx, const LoadOp& op);
+#if V8_ENABLE_SANDBOX
+  void ProcessTrustedLoad(OpIndex op_idx, const LoadTrustedPointerOp& op);
+#endif
   void ProcessStore(OpIndex op_idx, const StoreOp& op);
   void ProcessAtomicRMW(OpIndex op_idx, const AtomicRMWOp& op);
   void ProcessAllocate(OpIndex op_idx, const AllocateOp& op);
@@ -721,6 +848,8 @@ class V8_EXPORT_PRIVATE LateLoadEliminationAnalyzer {
   void ProcessChange(OpIndex op_idx, const ChangeOp& change);
 
   void DcheckWordBinop(OpIndex op_idx, const WordBinopOp& binop);
+
+  void WipeAllMaps();
 
   // BeginBlock initializes the various SnapshotTables for {block}, and returns
   // true if {block} is a loop that should be revisited.
@@ -793,6 +922,27 @@ class V8_EXPORT_PRIVATE LateLoadEliminationReducer : public Next {
     Next::Analyze();
   }
 
+#if DEBUG
+  void EmitReportLoadEliminationError() {
+    CHECK(v8_flags.turboshaft_verify_load_elimination);
+#if V8_ENABLE_WEBASSEMBLY
+    if (__ data()->pipeline_kind() == TurboshaftPipelineKind::kWasm) {
+      __ WasmCallRuntime(__ phase_zone(), Runtime::kAbort,
+                         {__ TagSmi(static_cast<int>(
+                             AbortReason::kTurboshaftLoadEliminationError))},
+                         __ NoContextConstant());
+      __ Unreachable();
+      return;
+    }
+#endif
+    __ template CallRuntime<runtime::Abort>(
+        __ NoContextConstant(),
+        {.messageOrMessageId = __ SmiConstant(
+             Smi::FromEnum(AbortReason::kTurboshaftLoadEliminationError))});
+    __ Unreachable();
+  }
+#endif  // DEBUG
+
   OpIndex REDUCE_INPUT_GRAPH(Load)(OpIndex ig_index, const LoadOp& load) {
     if (v8_flags.turboshaft_load_elimination) {
       Replacement replacement = analyzer_.GetReplacement(ig_index);
@@ -811,16 +961,15 @@ class V8_EXPORT_PRIVATE LateLoadEliminationReducer : public Next {
                      .outputs_rep()[0]
                      .AllowImplicitRepresentationChangeTo(
                          load.outputs_rep()[0],
-                         Asm().output_graph().IsCreatedFromTurbofan()));
+                         Asm().output_graph().IsCreatedFromTurbofan(),
+                         Asm().output_graph().IsTurbolev()));
         }
-#if DEBUG_BOOL && V8_STATIC_ROOTS_BOOL
-        // Note that this verification is only enabled on builds with static
-        // roots enabled, because this simplifies the comparison of string maps:
-        // with static roots we can know easily if a tagged value is a string
-        // map, while without static roots, we'd have to load the instance type,
-        // which requires to first check if it's actually a map or not.
-
-        if (v8_flags.turboshaft_verify_load_elimination) {
+#if DEBUG
+        // We cannot verify loads with a shared base: Although it is valid to
+        // eliminate them if there is no intervening atomic operation, another
+        // thread could still modify the loaded value between two loads.
+        if (v8_flags.turboshaft_verify_load_elimination &&
+            !load.kind.shared_base) {
           // When the debug flag {turboshaft_verify_load_elimination} is used,
           // we perform the original load and assert that it's indeed equal to
           // the replacement that we are using.
@@ -857,26 +1006,6 @@ class V8_EXPORT_PRIVATE LateLoadEliminationReducer : public Next {
             }
           }
 
-          auto abort = [&]() {
-#if V8_ENABLE_WEBASSEMBLY
-            if (__ data()->pipeline_kind() == TurboshaftPipelineKind::kWasm) {
-              __ WasmCallRuntime(
-                  __ phase_zone(), Runtime::kAbort,
-                  {__ TagSmi(static_cast<int>(
-                      AbortReason::kTurboshaftLoadEliminationError))},
-                  __ NoContextConstant());
-            } else {
-#endif
-              __ template CallRuntime<runtime::Abort>(
-                  __ NoContextConstant(),
-                  {.messageOrMessageId = __ SmiConstant(Smi::FromEnum(
-                       AbortReason::kTurboshaftLoadEliminationError))});
-#if V8_ENABLE_WEBASSEMBLY
-            }
-#endif
-            __ Unreachable();
-          };
-
           IF_NOT (__ Equal(actual_idx, replacement_idx, compare_rep)) {
             if (actual_rep == any_of(RegisterRepresentation::Float32(),
                                      RegisterRepresentation::Float64())) {
@@ -887,60 +1016,16 @@ class V8_EXPORT_PRIVATE LateLoadEliminationReducer : public Next {
                       __ Equal(actual_idx, actual_idx, actual_rep),
                       __ Equal(replacement_idx, replacement_idx,
                                replacement_rep))) {
-                // At least one of {actual_idx} and {reaplcement_idx} is not
+                // At least one of {actual_idx} and {replacement_idx} is not
                 // NaN.
-                abort();
+                EmitReportLoadEliminationError();
               }
-            } else if (compare_rep == RegisterRepresentation::Tagged()) {
-              // We are trying to replace a Tagged value by a different Tagged
-              // value. This is generally wrong, but there is one exception: we
-              // are allowed to replace a string map by a different string map
-              // that has the same 1/2-byte encoding. The reason why this is
-              // fine is because we never rely on the exact shape of a string,
-              // as the only operations that look at string maps are:
-              //
-              //  - CheckString (in Turboshaft, this is ObjectIs(kString)): this
-              //  doesn't care about shapes, only about the fact that something
-              //  is a string or not.
-              //
-              //  - StringAt: loading the map is done in a loop that contains a
-              //  runtime call, which is annotated as AnySideEffects, which will
-              //  prevent LoadElimination from ever eliminating the map load.
-              //
-              //  - NewConsString: this only cares about the encoding of the
-              //  input, in order to determine the encoding of the outputs.
-
-              IF_NOT (__ IsStringMap(actual_idx)) {
-                abort();
-              }
-
-              IF_NOT (__ IsStringMap(replacement_idx)) {
-                abort();
-              }
-
-              // Both actual and replacement are strings.
-
-              // Checking that the encoding (1 or 2-byte) remained the same.
-              V<Word32> actual_instance_type =
-                  __ LoadInstanceTypeField(actual_idx);
-              V<Word32> replacement_instance_type =
-                  __ LoadInstanceTypeField(replacement_idx);
-              V<Word32> actual_encoding = __ Word32BitwiseAnd(
-                  actual_instance_type, kStringEncodingMask);
-              V<Word32> replacement_encoding = __ Word32BitwiseAnd(
-                  replacement_instance_type, kStringEncodingMask);
-              IF_NOT (__ Word32Equal(actual_encoding, replacement_encoding)) {
-                abort();
-              }
-
-              // NOT aborting: we replaced a string map with a different string
-              // map, but they have the same encoding.
             } else {
-              abort();
+              EmitReportLoadEliminationError();
             }
           }
         }
-#endif  // DEBUG_BOOL && V8_STATIC_ROOTS_BOOL
+#endif  // DEBUG
         return replacement_idx;
       } else if (replacement.IsTaggedLoadToInt32Load()) {
         auto loaded_rep = load.loaded_rep;
@@ -987,6 +1072,30 @@ class V8_EXPORT_PRIVATE LateLoadEliminationReducer : public Next {
     // Instruction Selector.
     return {};
   }
+
+#if V8_ENABLE_SANDBOX
+  V<Object> REDUCE_INPUT_GRAPH(LoadTrustedPointer)(
+      V<Object> ig_index, const LoadTrustedPointerOp& load) {
+    if (v8_flags.turboshaft_trusted_load_elimination) {
+      Replacement replacement = analyzer_.GetReplacement(ig_index);
+      if (replacement.IsLoadElimination()) {
+        OpIndex replacement_ig_index = replacement.replacement();
+        OpIndex replacement_idx = Asm().MapToNewGraph(replacement_ig_index);
+#if DEBUG
+        if (v8_flags.turboshaft_verify_load_elimination) {
+          OpIndex actual_idx =
+              Next::ReduceInputGraphLoadTrustedPointer(ig_index, load);
+          IF_NOT (__ TaggedEqual(actual_idx, replacement_idx)) {
+            EmitReportLoadEliminationError();
+          }
+        }
+#endif  // DEBUG
+        return replacement_idx;
+      }
+    }
+    return Next::ReduceInputGraphLoadTrustedPointer(ig_index, load);
+  }
+#endif
 
  private:
   using RawBaseAssumption = LateLoadEliminationAnalyzer::RawBaseAssumption;

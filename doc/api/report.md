@@ -4,8 +4,6 @@
 
 <!-- type=misc -->
 
-> Stability: 2 - Stable
-
 <!-- name=report -->
 
 <!-- YAML
@@ -21,6 +19,8 @@ changes:
     pr-url: https://github.com/nodejs/node/pull/51645
     description: Added `--report-exclude-network` option for excluding networking operations that can slow down report generation in some cases.
 -->
+
+> Stability: 2 - Stable
 
 Delivers a JSON-formatted diagnostic summary, written to a file.
 
@@ -474,6 +474,10 @@ meaning of `SIGUSR2` for the said purposes.
   that leads to termination of the application. Useful to inspect various
   diagnostic data elements such as heap, stack, event loop state, resource
   consumption etc. to reason about the fatal error.
+
+* `--report-on-process-timeout` Enables the report to be triggered when the
+  duration set with `--process-timeout` elapses before the process exits.
+  Useful to reason about why the process did not exit.
 
 * `--report-compact` Write reports in a compact format, single-line JSON, more
   easily consumable by log processing systems than the default multi-line format

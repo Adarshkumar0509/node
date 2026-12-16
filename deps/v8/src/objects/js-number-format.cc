@@ -11,11 +11,13 @@
 #include <set>
 #include <string>
 
+#include "src/base/logging.h"
 #include "src/execution/isolate.h"
 #include "src/numbers/conversions.h"
 #include "src/objects/intl-objects.h"
 #include "src/objects/js-number-format-inl.h"
 #include "src/objects/managed-inl.h"
+#include "src/objects/object-conversions-inl.h"
 #include "src/objects/objects-inl.h"
 #include "src/objects/option-utils.h"
 #include "src/strings/char-predicates-inl.h"
@@ -104,6 +106,7 @@ UNumberUnitWidth ToUNumberUnitWidth(CurrencyDisplay currency_display) {
     case CurrencyDisplay::NARROW_SYMBOL:
       return UNumberUnitWidth::UNUM_UNIT_WIDTH_NARROW;
   }
+  UNREACHABLE();
 }
 
 UNumberUnitWidth ToUNumberUnitWidth(UnitDisplay unit_display) {
@@ -115,6 +118,7 @@ UNumberUnitWidth ToUNumberUnitWidth(UnitDisplay unit_display) {
     case UnitDisplay::NARROW:
       return UNumberUnitWidth::UNUM_UNIT_WIDTH_NARROW;
   }
+  UNREACHABLE();
 }
 
 UNumberSignDisplay ToUNumberSignDisplay(SignDisplay sign_display,
@@ -147,6 +151,7 @@ UNumberSignDisplay ToUNumberSignDisplay(SignDisplay sign_display,
       DCHECK(currency_sign == CurrencySign::STANDARD);
       return UNumberSignDisplay::UNUM_SIGN_NEGATIVE;
   }
+  UNREACHABLE();
 }
 
 }  // namespace
@@ -169,6 +174,7 @@ icu::number::Notation Intl::ToICUNotation(
       DCHECK(compact_display == Intl::CompactDisplay::LONG);
       return icu::number::Notation::compactLong();
   }
+  UNREACHABLE();
 }
 
 namespace {
@@ -195,6 +201,7 @@ UNumberFormatRoundingMode ToUNumberFormatRoundingMode(
     case Intl::RoundingMode::kHalfEven:
       return UNumberFormatRoundingMode::UNUM_ROUND_HALFEVEN;
   }
+  UNREACHABLE();
 }
 
 UNumberGroupingStrategy ToUNumberGroupingStrategy(UseGrouping use_grouping) {
@@ -208,6 +215,7 @@ UNumberGroupingStrategy ToUNumberGroupingStrategy(UseGrouping use_grouping) {
     case UseGrouping::ALWAYS:
       return UNumberGroupingStrategy::UNUM_GROUPING_ON_ALIGNED;
   }
+  UNREACHABLE();
 }
 
 std::map<const std::string, icu::MeasureUnit, std::less<>> CreateUnitMap() {
@@ -235,7 +243,7 @@ class UnitFactory {
   UnitFactory() : map_(CreateUnitMap()) {}
   virtual ~UnitFactory() = default;
 
-  // ecma402 #sec-issanctionedsimpleunitidentifier
+  // https://tc39.es/ecma402/#sec-issanctionedsimpleunitidentifier
   icu::MeasureUnit create(const std::string_view unitIdentifier) {
     // 1. If unitIdentifier is in the following list, return true.
     auto found = map_.find(unitIdentifier);
@@ -252,14 +260,14 @@ class UnitFactory {
   std::map<const std::string, icu::MeasureUnit, std::less<>> map_;
 };
 
-// ecma402 #sec-issanctionedsimpleunitidentifier
+// https://tc39.es/ecma402/#sec-issanctionedsimpleunitidentifier
 icu::MeasureUnit IsSanctionedUnitIdentifier(const std::string_view unit) {
   static base::LazyInstance<UnitFactory>::type factory =
       LAZY_INSTANCE_INITIALIZER;
   return factory.Pointer()->create(unit);
 }
 
-// ecma402 #sec-iswellformedunitidentifier
+// https://tc39.es/ecma402/#sec-iswellformedunitidentifier
 Maybe<std::pair<icu::MeasureUnit, icu::MeasureUnit>> IsWellFormedUnitIdentifier(
     Isolate* isolate, const std::string_view unit) {
   icu::MeasureUnit result = IsSanctionedUnitIdentifier(unit);
@@ -318,10 +326,10 @@ bool IsAToZ(char ch) {
   return base::IsInRange(AsciiAlphaToLower(ch), 'a', 'z');
 }
 
-// ecma402/#sec-iswellformedcurrencycode
+// https://tc39.es/ecma402/#sec-iswellformedcurrencycode
 bool IsWellFormedCurrencyCode(const std::string& currency) {
   // Verifies that the input is a well-formed ISO 4217 currency code.
-  // ecma402/#sec-currency-codes
+  // https://tc39.es/ecma402/#sec-currency-codes
   // 2. If the number of elements in normalized is not 3, return false.
   if (currency.length() != 3) return false;
   // 1. Let normalized be the result of mapping currency to upper case as
@@ -417,13 +425,12 @@ const icu::UnicodeString CurrencyFromSkeleton(
 const icu::UnicodeString JSNumberFormat::NumberingSystemFromSkeleton(
     const icu::UnicodeString& skeleton) {
   const char numbering_system[] = "numbering-system/";
-  int32_t index = skeleton.indexOf(numbering_system);
-  if (index < 0) return "latn";
-  index += static_cast<int32_t>(std::strlen(numbering_system));
-  const icu::UnicodeString res = skeleton.tempSubString(index);
-  index = res.indexOf(" ");
-  if (index < 0) return res;
-  return res.tempSubString(0, index);
+  int32_t begin = skeleton.indexOf(numbering_system);
+  if (begin < 0) return "latn";
+  begin += static_cast<int32_t>(std::strlen(numbering_system));
+  int32_t end = skeleton.indexOf(" ", begin);
+  return end <= begin ? skeleton.tempSubString(begin)
+                      : skeleton.tempSubStringBetween(begin, end);
 }
 
 namespace {
@@ -756,8 +763,8 @@ namespace {
 std::string UnitFromSkeleton(const icu::UnicodeString& skeleton) {
   std::string str;
   str = skeleton.toUTF8String<std::string>(str);
-  std::string search("unit/");
-  size_t begin = str.find(search);
+  static constexpr std::string_view kSearch = "unit/";
+  size_t begin = str.find(kSearch);
   if (begin == str.npos) {
     // Special case for "percent".
     if (str.find("percent") != str.npos) {
@@ -771,7 +778,7 @@ std::string UnitFromSkeleton(const icu::UnicodeString& skeleton) {
   // Ex:
   // "unit/milliliter-per-acre .### rounding-mode-half-up"
   //       b
-  begin += search.size();
+  begin += kSearch.size();
   if (begin == str.npos) {
     return "";
   }
@@ -863,14 +870,14 @@ JSNumberFormat::SetDigitOptionsToFormatter(
 }
 
 // static
-// ecma402 #sec-intl.numberformat.prototype.resolvedoptions
+// https://tc39.es/ecma402/#sec-intl.numberformat.prototype.resolvedoptions
 DirectHandle<JSObject> JSNumberFormat::ResolvedOptions(
     Isolate* isolate, DirectHandle<JSNumberFormat> number_format) {
   Factory* factory = isolate->factory();
 
   UErrorCode status = U_ZERO_ERROR;
-  icu::number::LocalizedNumberFormatter* fmt =
-      number_format->icu_number_formatter()->raw();
+  Managed<icu::number::LocalizedNumberFormatter>::Ptr fmt =
+      number_format->icu_number_formatter()->ptr();
   icu::UnicodeString skeleton = fmt->toSkeleton(status);
   DCHECK(U_SUCCESS(status));
 
@@ -1026,7 +1033,7 @@ DirectHandle<JSObject> JSNumberFormat::ResolvedOptions(
   return options;
 }
 
-// ecma402/#sec-unwrapnumberformat
+// https://tc39.es/ecma402/#sec-unwrapnumberformat
 MaybeDirectHandle<JSNumberFormat> JSNumberFormat::UnwrapNumberFormat(
     Isolate* isolate, DirectHandle<JSReceiver> format_holder) {
   // old code copy from NumberFormat::Unwrap that has no spec comment and
@@ -1047,7 +1054,8 @@ MaybeDirectHandle<JSNumberFormat> JSNumberFormat::UnwrapNumberFormat(
     THROW_NEW_ERROR(isolate,
                     NewTypeError(MessageTemplate::kIncompatibleMethodReceiver,
                                  isolate->factory()->NewStringFromAsciiChecked(
-                                     "UnwrapNumberFormat")));
+                                     "UnwrapNumberFormat"),
+                                 format_holder));
   }
   // 5. Return nf.
   return Cast<JSNumberFormat>(object);
@@ -1107,7 +1115,8 @@ MaybeDirectHandle<JSNumberFormat> JSNumberFormat::New(
   if (maybe_numberingSystem.FromJust()) {
     auto nu_extension_it = r.extensions.find("nu");
     if (nu_extension_it != r.extensions.end() &&
-        nu_extension_it->second != numbering_system_str) {
+        nu_extension_it->second != numbering_system_str &&
+        Intl::IsValidNumberingSystem(numbering_system_str)) {
       icu_locale.setUnicodeKeywordValue("nu", nullptr, status);
       DCHECK(U_SUCCESS(status));
     }
@@ -1400,16 +1409,6 @@ MaybeDirectHandle<JSNumberFormat> JSNumberFormat::New(
     default_use_grouping = UseGrouping::MIN2;
   }
 
-  if (v8_flags.icu_default_italian_number_grouping_always) {
-    // Before ICU 76 1234 is formatted as "1.234" in Italian by default, and
-    // starting in ICU 76 it is "1234". There were bug reports against Firefox
-    // and iOS due to this. Setting the default grouping to "always" restores
-    // the old behavior.
-    if (strcmp(icu_locale.getLanguage(), "it") == 0) {
-      default_use_grouping = UseGrouping::ALWAYS;
-    }
-  }
-
   // 30. Let useGrouping be ? GetStringOrBooleanOption(options, "useGrouping",
   // « "min2", "auto", "always" », "always", false, defaultUseGrouping).
   Maybe<UseGrouping> maybe_use_grouping = GetStringOrBooleanOption<UseGrouping>(
@@ -1485,6 +1484,13 @@ MaybeDirectHandle<JSNumberFormat> JSNumberFormat::New(
 
 namespace {
 
+// TODO(567827593): Remove once fixed in ICU.
+constexpr uint32_t kMaxIcuFormattedDigits = 999'000;
+
+bool ExceedsMaxIcuFormattedDigits(DirectHandle<String> string) {
+  return string->length() > kMaxIcuFormattedDigits;
+}
+
 template <typename StringHandle>
 int32_t SignedStringLength(StringHandle string) {
   uint32_t unsigned_length = string->length();
@@ -1494,20 +1500,23 @@ int32_t SignedStringLength(StringHandle string) {
 }
 
 icu::number::FormattedNumber FormatDecimalString(
-    Isolate* isolate,
-    const icu::number::LocalizedNumberFormatter& number_format,
+    Isolate* isolate, const icu::number::LocalizedNumberFormatter* lfmt,
     Handle<String> string, UErrorCode& status) {
   string = String::Flatten(isolate, string);
+  if (ExceedsMaxIcuFormattedDigits(string)) {
+    status = U_ILLEGAL_ARGUMENT_ERROR;
+    return {};
+  }
   DisallowGarbageCollection no_gc;
   const String::FlatContent& flat = string->GetFlatContent(no_gc);
   int32_t length = SignedStringLength(string);
   if (flat.IsOneByte()) {
     const char* char_buffer =
         reinterpret_cast<const char*>(flat.ToOneByteVector().begin());
-    return number_format.formatDecimal({char_buffer, length}, status);
+    return lfmt->formatDecimal({char_buffer, length}, status);
   }
   auto converted = string->ToStdString();
-  return number_format.formatDecimal(converted, status);
+  return lfmt->formatDecimal(converted, status);
 }
 
 }  // namespace
@@ -1528,8 +1537,7 @@ MaybeHandle<String> IntlMathematicalValue::ToString(Isolate* isolate) const {
 
 namespace {
 Maybe<icu::number::FormattedNumber> IcuFormatNumber(
-    Isolate* isolate,
-    const icu::number::LocalizedNumberFormatter& number_format,
+    Isolate* isolate, const icu::number::LocalizedNumberFormatter* lfmt,
     Handle<Object> numeric_obj) {
   icu::number::FormattedNumber formatted;
   // If it is BigInt, handle it differently.
@@ -1539,6 +1547,9 @@ Maybe<icu::number::FormattedNumber> IcuFormatNumber(
     Handle<String> big_int_string;
     ASSIGN_RETURN_ON_EXCEPTION(isolate, big_int_string,
                                BigInt::ToString(isolate, big_int));
+    if (ExceedsMaxIcuFormattedDigits(big_int_string)) {
+      THROW_NEW_ERROR(isolate, NewTypeError(MessageTemplate::kIcuError));
+    }
     big_int_string = String::Flatten(isolate, big_int_string);
     DisallowGarbageCollection no_gc;
     const String::FlatContent& flat = big_int_string->GetFlatContent(no_gc);
@@ -1546,20 +1557,23 @@ Maybe<icu::number::FormattedNumber> IcuFormatNumber(
     DCHECK(flat.IsOneByte());
     const char* char_buffer =
         reinterpret_cast<const char*>(flat.ToOneByteVector().begin());
-    formatted = number_format.formatDecimal({char_buffer, length}, status);
+    formatted = lfmt->formatDecimal({char_buffer, length}, status);
   } else {
     if (IsString(*numeric_obj)) {
       // TODO(ftang) Correct the handling of string after the resolution of
       // https://github.com/tc39/proposal-intl-numberformat-v3/pull/82
       DirectHandle<String> string =
           String::Flatten(isolate, Cast<String>(numeric_obj));
+      if (ExceedsMaxIcuFormattedDigits(string)) {
+        THROW_NEW_ERROR(isolate, NewTypeError(MessageTemplate::kIcuError));
+      }
       DisallowGarbageCollection no_gc;
       const String::FlatContent& flat = string->GetFlatContent(no_gc);
       int32_t length = SignedStringLength(string);
       if (flat.IsOneByte()) {
         const char* char_buffer =
             reinterpret_cast<const char*>(flat.ToOneByteVector().begin());
-        formatted = number_format.formatDecimal({char_buffer, length}, status);
+        formatted = lfmt->formatDecimal({char_buffer, length}, status);
       } else {
         // We may have two bytes string such as "漢 123456789".substring(2)
         // The value will be "123456789" only in ASCII range, but encoded
@@ -1567,13 +1581,13 @@ Maybe<icu::number::FormattedNumber> IcuFormatNumber(
         // ICU accepts UTF8 string, so if the source is two-byte encoded,
         // copy into a UTF8 string via ToStdString.
         auto std_string = string->ToStdString();
-        formatted = number_format.formatDecimal(std_string, status);
+        formatted = lfmt->formatDecimal(std_string, status);
       }
     } else {
       double number = IsNaN(*numeric_obj)
                           ? std::numeric_limits<double>::quiet_NaN()
                           : Object::NumberValue(*numeric_obj);
-      formatted = number_format.formatDouble(number, status);
+      formatted = lfmt->formatDouble(number, status);
     }
   }
   if (U_FAILURE(status)) {
@@ -1587,22 +1601,21 @@ Maybe<icu::number::FormattedNumber> IcuFormatNumber(
 }  // namespace
 
 Maybe<icu::number::FormattedNumber> IntlMathematicalValue::FormatNumeric(
-    Isolate* isolate,
-    const icu::number::LocalizedNumberFormatter& number_format,
+    Isolate* isolate, const icu::number::LocalizedNumberFormatter* lfmt,
     const IntlMathematicalValue& x) {
   if (IsString(*x.value_)) {
     Handle<String> string;
     ASSIGN_RETURN_ON_EXCEPTION(isolate, string, x.ToString(isolate));
     UErrorCode status = U_ZERO_ERROR;
     icu::number::FormattedNumber result =
-        FormatDecimalString(isolate, number_format, string, status);
+        FormatDecimalString(isolate, lfmt, string, status);
     if (U_FAILURE(status)) {
       THROW_NEW_ERROR(isolate, NewTypeError(MessageTemplate::kIcuError));
     }
     return Just(std::move(result));
   }
   CHECK(IsNumber(*x.value_) || IsBigInt(*x.value_));
-  return IcuFormatNumber(isolate, number_format, x.value_);
+  return IcuFormatNumber(isolate, lfmt, x.value_);
 }
 
 Maybe<icu::number::FormattedNumberRange> IntlMathematicalValue::FormatRange(
@@ -1675,7 +1688,7 @@ Handle<String> TrimWhiteSpaceOrLineTerminator(Isolate* isolate,
 
 }  // namespace
 
-// #sec-tointlmathematicalvalue
+// https://tc39.es/ecma262/#sec-tointlmathematicalvalue
 Maybe<IntlMathematicalValue> IntlMathematicalValue::From(Isolate* isolate,
                                                          Handle<Object> value) {
   Factory* factory = isolate->factory();
@@ -1774,6 +1787,9 @@ Maybe<icu::Formattable> IntlMathematicalValue::ToFormattable(
   }
   DirectHandle<String> string;
   ASSIGN_RETURN_ON_EXCEPTION(isolate, string, ToString(isolate));
+  if (ExceedsMaxIcuFormattedDigits(string)) {
+    THROW_NEW_ERROR(isolate, NewTypeError(MessageTemplate::kIcuError));
+  }
   UErrorCode status = U_ZERO_ERROR;
   {
     DisallowGarbageCollection no_gc;
@@ -1993,10 +2009,10 @@ Maybe<int> Intl::AddNumberElements(Isolate* isolate,
 
 namespace {
 
-// #sec-partitionnumberrangepattern
+// https://tc39.es/ecma262/#sec-partitionnumberrangepattern
 template <typename T, MaybeDirectHandle<T> (*F)(
                           Isolate*, const icu::FormattedValue&,
-                          const icu::number::LocalizedNumberFormatter&, bool)>
+                          const icu::number::LocalizedNumberFormatter*, bool)>
 MaybeDirectHandle<T> PartitionNumberRangePattern(
     Isolate* isolate, DirectHandle<JSNumberFormat> number_format,
     Handle<Object> start, Handle<Object> end, const char* func_name) {
@@ -2024,10 +2040,12 @@ MaybeDirectHandle<T> PartitionNumberRangePattern(
                                factory->NewStringFromStaticChars("end"), end));
   }
 
+  Managed<icu::number::LocalizedNumberFormatter>::Ptr icu_number_formatter =
+      number_format->icu_number_formatter()->ptr();
+
   Maybe<icu::number::LocalizedNumberRangeFormatter> maybe_range_formatter =
-      JSNumberFormat::GetRangeFormatter(
-          isolate, number_format->locale(),
-          *number_format->icu_number_formatter()->raw());
+      JSNumberFormat::GetRangeFormatter(isolate, number_format->locale(),
+                                        *icu_number_formatter);
   MAYBE_RETURN(maybe_range_formatter, MaybeDirectHandle<T>());
 
   icu::number::LocalizedNumberRangeFormatter nrfmt =
@@ -2039,13 +2057,11 @@ MaybeDirectHandle<T> PartitionNumberRangePattern(
   icu::number::FormattedNumberRange formatted =
       std::move(maybe_formatted).FromJust();
 
-  return F(isolate, formatted, *(number_format->icu_number_formatter()->raw()),
-           false /* is_nan */);
+  return F(isolate, formatted, icu_number_formatter.raw(), false /* is_nan */);
 }
 
-MaybeDirectHandle<String> FormatToString(
-    Isolate* isolate, const icu::FormattedValue& formatted,
-    const icu::number::LocalizedNumberFormatter&, bool) {
+MaybeDirectHandle<String> FormatToString(Isolate* isolate,
+                                         const icu::FormattedValue& formatted) {
   UErrorCode status = U_ZERO_ERROR;
   icu::UnicodeString result = formatted.toString(status);
   if (U_FAILURE(status)) {
@@ -2053,13 +2069,18 @@ MaybeDirectHandle<String> FormatToString(
   }
   return Intl::ToString(isolate, result);
 }
+MaybeDirectHandle<String> FormatToString(
+    Isolate* isolate, const icu::FormattedValue& formatted,
+    const icu::number::LocalizedNumberFormatter*, bool) {
+  return FormatToString(isolate, formatted);
+}
 
 MaybeDirectHandle<JSArray> FormatToJSArray(
     Isolate* isolate, const icu::FormattedValue& formatted,
-    const icu::number::LocalizedNumberFormatter& nfmt, bool is_nan,
+    const icu::number::LocalizedNumberFormatter* lfmt, bool is_nan,
     bool output_source) {
   UErrorCode status = U_ZERO_ERROR;
-  bool is_unit = Style::UNIT == StyleFromSkeleton(nfmt.toSkeleton(status));
+  bool is_unit = Style::UNIT == StyleFromSkeleton(lfmt->toSkeleton(status));
   CHECK(U_SUCCESS(status));
 
   Factory* factory = isolate->factory();
@@ -2077,8 +2098,8 @@ MaybeDirectHandle<JSArray> FormatToJSArray(
 
 MaybeDirectHandle<JSArray> FormatRangeToJSArray(
     Isolate* isolate, const icu::FormattedValue& formatted,
-    const icu::number::LocalizedNumberFormatter& nfmt, bool is_nan) {
-  return FormatToJSArray(isolate, formatted, nfmt, is_nan, true);
+    const icu::number::LocalizedNumberFormatter* lfmt, bool is_nan) {
+  return FormatToJSArray(isolate, formatted, lfmt, is_nan, true);
 }
 
 }  // namespace
@@ -2102,59 +2123,55 @@ JSNumberFormat::GetRangeFormatter(
 }
 
 MaybeDirectHandle<String> JSNumberFormat::FormatNumeric(
-    Isolate* isolate,
-    const icu::number::LocalizedNumberFormatter& number_format,
+    Isolate* isolate, const icu::number::LocalizedNumberFormatter* lfmt,
     Handle<Object> numeric_obj) {
   Maybe<icu::number::FormattedNumber> maybe_format =
-      IcuFormatNumber(isolate, number_format, numeric_obj);
+      IcuFormatNumber(isolate, lfmt, numeric_obj);
   MAYBE_RETURN(maybe_format, DirectHandle<String>());
   icu::number::FormattedNumber formatted = std::move(maybe_format).FromJust();
 
-  return FormatToString(isolate, formatted, number_format, IsNaN(*numeric_obj));
+  return FormatToString(isolate, formatted);
 }
 
 MaybeDirectHandle<String> JSNumberFormat::NumberFormatFunction(
     Isolate* isolate, DirectHandle<JSNumberFormat> number_format,
     Handle<Object> value) {
-  icu::number::LocalizedNumberFormatter* fmt =
-      number_format->icu_number_formatter()->raw();
-  CHECK_NOT_NULL(fmt);
-
   // 4. Let x be ? ToIntlMathematicalValue(value).
   IntlMathematicalValue x;
   ASSIGN_RETURN_ON_EXCEPTION(isolate, x,
                              IntlMathematicalValue::From(isolate, value));
 
   // 5. Return FormatNumeric(nf, x).
+  Managed<icu::number::LocalizedNumberFormatter>::Ptr lfmt =
+      number_format->icu_number_formatter()->ptr();
   Maybe<icu::number::FormattedNumber> maybe_formatted =
-      IntlMathematicalValue::FormatNumeric(isolate, *fmt, x);
+      IntlMathematicalValue::FormatNumeric(isolate, lfmt.raw(), x);
   MAYBE_RETURN(maybe_formatted, DirectHandle<String>());
   icu::number::FormattedNumber formatted =
       std::move(maybe_formatted).FromJust();
 
-  return FormatToString(isolate, formatted, *fmt, x.IsNaN());
+  return FormatToString(isolate, formatted);
 }
 
 MaybeDirectHandle<JSArray> JSNumberFormat::FormatToParts(
     Isolate* isolate, DirectHandle<JSNumberFormat> number_format,
     Handle<Object> numeric_obj) {
-  icu::number::LocalizedNumberFormatter* fmt =
-      number_format->icu_number_formatter()->raw();
-  DCHECK_NOT_NULL(fmt);
   IntlMathematicalValue value;
   ASSIGN_RETURN_ON_EXCEPTION(isolate, value,
                              IntlMathematicalValue::From(isolate, numeric_obj));
 
+  Managed<icu::number::LocalizedNumberFormatter>::Ptr lfmt =
+      number_format->icu_number_formatter()->ptr();
   Maybe<icu::number::FormattedNumber> maybe_formatted =
-      IntlMathematicalValue::FormatNumeric(isolate, *fmt, value);
+      IntlMathematicalValue::FormatNumeric(isolate, lfmt.raw(), value);
   MAYBE_RETURN(maybe_formatted, DirectHandle<JSArray>());
   icu::number::FormattedNumber formatted =
       std::move(maybe_formatted).FromJust();
 
-  return FormatToJSArray(isolate, formatted, *fmt, value.IsNaN(), false);
+  return FormatToJSArray(isolate, formatted, lfmt.raw(), value.IsNaN(), false);
 }
 
-// #sec-number-format-functions
+// https://tc39.es/ecma262/#sec-number-format-functions
 
 MaybeDirectHandle<String> JSNumberFormat::FormatNumericRange(
     Isolate* isolate, DirectHandle<JSNumberFormat> number_format,

@@ -9,6 +9,8 @@
 #error This header should only be included if WebAssembly is enabled.
 #endif  // !V8_ENABLE_WEBASSEMBLY
 
+#include <array>
+
 #include "src/base/platform/wrappers.h"
 #include "src/strings/unicode.h"
 #include "src/utils/ostreams.h"
@@ -27,24 +29,6 @@ namespace v8::internal::wasm {
     if (v8_flags.trace_wasm_decoder) PrintF(__VA_ARGS__); \
   } while (false)
 
-constexpr char kNameString[] = "name";
-constexpr char kSourceMappingURLString[] = "sourceMappingURL";
-constexpr char kInstTraceString[] = "metadata.code.trace_inst";
-constexpr char kBranchHintsString[] = "metadata.code.branch_hint";
-#if V8_CC_GNU
-// TODO(miladfarca): remove once switched to using Clang.
-__attribute__((used))
-#endif
-constexpr char kCompilationPriorityString[] =
-    "metadata.code.compilation_priority";
-constexpr char kInstructionFrequenciesString[] = "metadata.code.instr_freq";
-constexpr char kCallTargetsString[] = "metadata.code.call_targets";
-constexpr char kDebugInfoString[] = ".debug_info";
-constexpr char kExternalDebugInfoString[] = "external_debug_info";
-constexpr char kBuildIdString[] = "build_id";
-// TODO(403372470): Rename to "descriptors" when finalized.
-constexpr char kDescriptorsString[] = "experimental-descriptors";
-
 inline const char* ExternalKindName(ImportExportKindCode kind) {
   switch (kind) {
     case kExternalFunction:
@@ -57,11 +41,15 @@ inline const char* ExternalKindName(ImportExportKindCode kind) {
       return "global";
     case kExternalTag:
       return "tag";
+    case kExternalExactFunction:
+      return "exact function";
   }
   return "unknown";
 }
 
 inline bool validate_utf8(Decoder* decoder, WireBytesRef string) {
+  // All callers call `consume_string()` first, which checks the length.
+  DCHECK_LE(string.length(), kV8MaxWasmStringLength);
   return unibrow::Utf8::ValidateEncoding(
       decoder->start() + decoder->GetBufferRelativeOffset(string.offset()),
       string.length());
@@ -76,11 +64,17 @@ inline WireBytesRef consume_string(Decoder* decoder,
     tracer->Description(name);
     tracer->Description(" ");
   }
+  const uint8_t* length_start = decoder->pc();
   uint32_t length = decoder->consume_u32v("length", tracer);
   if (tracer) {
     tracer->Description(": ");
     tracer->Description(length);
     tracer->NextLine();
+  }
+  if (V8_UNLIKELY(length > kV8MaxWasmStringLength)) {
+    decoder->errorf(length_start,
+                    "Invalid string length %d, must be less than %d\n", length,
+                    kV8MaxWasmStringLength);
   }
   uint32_t offset = decoder->pc_offset();
   const uint8_t* string_start = decoder->pc();
@@ -99,12 +93,14 @@ inline WireBytesRef consume_string(Decoder* decoder,
         case unibrow::Utf8Variant::kLossyUtf8:
           break;
         case unibrow::Utf8Variant::kUtf8:
-          if (!unibrow::Utf8::ValidateEncoding(string_start, length)) {
+          if (V8_UNLIKELY(
+                  !unibrow::Utf8::ValidateEncoding(string_start, length))) {
             decoder->errorf(string_start, "%s: no valid UTF-8 string", name);
           }
           break;
         case unibrow::Utf8Variant::kWtf8:
-          if (!unibrow::Wtf8::ValidateEncoding(string_start, length)) {
+          if (V8_UNLIKELY(
+                  !unibrow::Wtf8::ValidateEncoding(string_start, length))) {
             decoder->errorf(string_start, "%s: no valid WTF-8 string", name);
           }
           break;
@@ -130,7 +126,7 @@ inline WireBytesRef consume_utf8_string(Decoder* decoder, const char* name,
 inline SectionCode IdentifyUnknownSectionInternal(Decoder* decoder,
                                                   ITracer* tracer) {
   WireBytesRef string = consume_utf8_string(decoder, "section name", tracer);
-  if (decoder->failed()) {
+  if (V8_UNLIKELY(decoder->failed())) {
     return kUnknownSectionCode;
   }
   const uint8_t* section_name_start =
@@ -140,26 +136,21 @@ inline SectionCode IdentifyUnknownSectionInternal(Decoder* decoder,
         static_cast<int>(section_name_start - decoder->start()),
         string.length() < 20 ? string.length() : 20, section_name_start);
 
-  using SpecialSectionPair = std::pair<base::Vector<const char>, SectionCode>;
+  using SpecialSectionPair = std::pair<std::string_view, SectionCode>;
   static constexpr SpecialSectionPair kSpecialSections[]{
-      {base::StaticCharVector(kNameString), kNameSectionCode},
-      {base::StaticCharVector(kSourceMappingURLString),
-       kSourceMappingURLSectionCode},
-      {base::StaticCharVector(kInstTraceString), kInstTraceSectionCode},
-      {base::StaticCharVector(kBranchHintsString), kBranchHintsSectionCode},
-      {base::StaticCharVector(kCompilationPriorityString),
-       kCompilationPrioritySectionCode},
-      {base::StaticCharVector(kInstructionFrequenciesString),
-       kInstFrequenciesSectionCode},
-      {base::StaticCharVector(kCallTargetsString), kCallTargetsSectionCode},
-      {base::StaticCharVector(kDebugInfoString), kDebugInfoSectionCode},
-      {base::StaticCharVector(kExternalDebugInfoString),
-       kExternalDebugInfoSectionCode},
-      {base::StaticCharVector(kBuildIdString), kBuildIdSectionCode},
-      {base::StaticCharVector(kDescriptorsString), kDescriptorsSectionCode}};
+      {kNameString, kNameSectionCode},
+      {kSourceMappingURLString, kSourceMappingURLSectionCode},
+      {kInstTraceString, kInstTraceSectionCode},
+      {kBranchHintsString, kBranchHintsSectionCode},
+      {kCompilationPriorityString, kCompilationPrioritySectionCode},
+      {kInstructionFrequenciesString, kInstFrequenciesSectionCode},
+      {kCallTargetsString, kCallTargetsSectionCode},
+      {kDebugInfoString, kDebugInfoSectionCode},
+      {kExternalDebugInfoString, kExternalDebugInfoSectionCode},
+      {kBuildIdString, kBuildIdSectionCode}};
 
-  auto name_vec = base::Vector<const char>::cast(
-      base::VectorOf(section_name_start, string.length()));
+  std::string_view name_vec(reinterpret_cast<const char*>(section_name_start),
+                            string.length());
   for (auto& special_section : kSpecialSections) {
     if (name_vec == special_section.first) return special_section.second;
   }
@@ -200,8 +191,6 @@ class WasmSectionIterator {
     return static_cast<uint32_t>(section_end_ - payload_start_);
   }
 
-  const uint8_t* section_end() const { return section_end_; }
-
   // Advances to the next section, checking that decoding the current section
   // stopped at {section_end_}.
   void advance(bool move_to_section_end = false) {
@@ -209,7 +198,7 @@ class WasmSectionIterator {
       decoder_->consume_bytes(
           static_cast<uint32_t>(section_end_ - decoder_->pc()));
     }
-    if (decoder_->pc() != section_end_) {
+    if (V8_UNLIKELY(decoder_->pc() != section_end_)) {
       const char* msg = decoder_->pc() < section_end_ ? "shorter" : "longer";
       decoder_->errorf(decoder_->pc(),
                        "section was %s than expected size "
@@ -252,7 +241,7 @@ class WasmSectionIterator {
     }
     payload_start_ = decoder_->pc();
     section_end_ = payload_start_ + section_length;
-    if (section_length > decoder_->available_bytes()) {
+    if (V8_UNLIKELY(section_length > decoder_->available_bytes())) {
       decoder_->errorf(
           section_start_,
           "section (code %u, \"%s\") extends past end of the module "
@@ -274,7 +263,7 @@ class WasmSectionIterator {
       // As a side effect, the above function will forward the decoder to after
       // the identifier string.
       payload_start_ = decoder_->pc();
-    } else if (!IsValidSectionCode(section_code)) {
+    } else if (V8_UNLIKELY(!IsValidSectionCode(section_code))) {
       decoder_->errorf(decoder_->pc(), "unknown section code #0x%02x",
                        section_code);
     }
@@ -301,12 +290,12 @@ inline void DumpModule(const base::Vector<const uint8_t> module_bytes,
   // File are named `<hash>.{ok,failed}.wasm`.
   // Limit the hash to 8 characters (32 bits).
   uint32_t hash = static_cast<uint32_t>(GetWireBytesHash(module_bytes));
-  base::EmbeddedVector<char, 32> buf;
-  SNPrintF(buf, "%08x.%s.wasm", hash, ok ? "ok" : "failed");
-  path += buf.begin();
+  std::array<char, 32> buf;
+  base::SNPrintF(buf, "%08x.%s.wasm", hash, ok ? "ok" : "failed");
+  path += buf.data();
   size_t rv = 0;
   if (FILE* file = base::OS::FOpen(path.c_str(), "wb")) {
-    rv = fwrite(module_bytes.begin(), module_bytes.length(), 1, file);
+    rv = fwrite(module_bytes.begin(), module_bytes.size(), 1, file);
     base::Fclose(file);
   }
   if (rv != 1) {
@@ -319,13 +308,13 @@ inline void DumpModule(const base::Vector<const uint8_t> module_bytes,
 class ModuleDecoderImpl : public Decoder {
  public:
   ModuleDecoderImpl(WasmEnabledFeatures enabled_features,
-                    base::Vector<const uint8_t> wire_bytes, ModuleOrigin origin,
+                    base::Vector<const uint8_t> wire_bytes,
                     WasmDetectedFeatures* detected_features,
                     ITracer* tracer = ITracer::NoTrace)
       : Decoder(wire_bytes),
         enabled_features_(enabled_features),
         detected_features_(detected_features),
-        module_(std::make_shared<WasmModule>(origin)),
+        module_(std::make_shared<WasmModule>()),
         module_start_(wire_bytes.begin()),
         module_end_(wire_bytes.end()),
         tracer_(tracer) {}
@@ -335,14 +324,14 @@ class ModuleDecoderImpl : public Decoder {
   }
 
   void DecodeModuleHeader(base::Vector<const uint8_t> bytes) {
-    if (failed()) return;
+    if (V8_UNLIKELY(failed())) return;
     Reset(bytes);
 
     const uint8_t* pos = pc_;
     uint32_t magic_word = consume_u32("wasm magic", tracer_);
     if (tracer_) tracer_->NextLine();
 #define BYTES(x) (x & 0xFF), (x >> 8) & 0xFF, (x >> 16) & 0xFF, (x >> 24) & 0xFF
-    if (magic_word != kWasmMagic) {
+    if (V8_UNLIKELY(magic_word != kWasmMagic)) {
       errorf(pos,
              "expected magic word %02x %02x %02x %02x, "
              "found %02x %02x %02x %02x",
@@ -353,7 +342,7 @@ class ModuleDecoderImpl : public Decoder {
     {
       uint32_t magic_version = consume_u32("wasm version", tracer_);
       if (tracer_) tracer_->NextLine();
-      if (magic_version != kWasmVersion) {
+      if (V8_UNLIKELY(magic_version != kWasmVersion)) {
         errorf(pos,
                "expected version %02x %02x %02x %02x, "
                "found %02x %02x %02x %02x",
@@ -367,7 +356,7 @@ class ModuleDecoderImpl : public Decoder {
     // Check the order of ordered sections.
     if (section_code >= kFirstSectionInModule &&
         section_code < kFirstUnorderedSection) {
-      if (section_code < next_ordered_section_) {
+      if (V8_UNLIKELY(section_code < next_ordered_section_)) {
         errorf(pc(), "unexpected section <%s>", SectionName(section_code));
         return false;
       }
@@ -387,7 +376,7 @@ class ModuleDecoderImpl : public Decoder {
     DCHECK_GE(kLastKnownModuleSection, section_code);
 
     // Check that unordered sections don't appear multiple times.
-    if (has_seen_unordered_section(section_code)) {
+    if (V8_UNLIKELY(has_seen_unordered_section(section_code))) {
       errorf(pc(), "Multiple %s sections not allowed",
              SectionName(section_code));
       return false;
@@ -399,7 +388,7 @@ class ModuleDecoderImpl : public Decoder {
     auto check_order = [this, section_code](SectionCode before,
                                             SectionCode after) -> bool {
       DCHECK_LT(before, after);
-      if (next_ordered_section_ > after) {
+      if (V8_UNLIKELY(next_ordered_section_ > after)) {
         errorf(pc(), "The %s section must appear before the %s section",
                SectionName(section_code), SectionName(after));
         return false;
@@ -418,13 +407,6 @@ class ModuleDecoderImpl : public Decoder {
         // TODO(12868): If there's a tag section, assert that we're after the
         // tag section.
         return check_order(kMemorySectionCode, kGlobalSectionCode);
-      case kInstTraceSectionCode:
-        // Custom section following code.metadata tool convention containing
-        // offsets specifying where trace marks should be emitted.
-        // Be lenient with placement of instruction trace section. All except
-        // first occurrence after function section and before code section are
-        // ignored.
-        return true;
       default:
         return true;
     }
@@ -432,7 +414,7 @@ class ModuleDecoderImpl : public Decoder {
 
   void DecodeSection(SectionCode section_code,
                      base::Vector<const uint8_t> bytes, uint32_t offset) {
-    if (failed()) return;
+    if (V8_UNLIKELY(failed())) return;
     Reset(bytes, offset);
     TRACE("Section: %s\n", SectionName(section_code));
     TRACE("Decode Section %p - %p\n", bytes.begin(), bytes.end());
@@ -502,13 +484,7 @@ class ModuleDecoderImpl : public Decoder {
         }
         break;
       case kBranchHintsSectionCode:
-        if (enabled_features_.has_branch_hinting()) {
-          DecodeBranchHintsSection();
-        } else {
-          // Ignore this section when feature was disabled. It is an optional
-          // custom section anyways.
-          consume_bytes(static_cast<uint32_t>(end_ - start_), nullptr);
-        }
+        DecodeBranchHintsSection();
         break;
       case kCompilationPrioritySectionCode:
         if (enabled_features_.has_compilation_hints()) {
@@ -537,9 +513,6 @@ class ModuleDecoderImpl : public Decoder {
           consume_bytes(static_cast<uint32_t>(end_ - start_), nullptr);
         }
         break;
-      case kDescriptorsSectionCode:
-        DecodeDescriptorsSection();
-        break;
       case kDataCountSectionCode:
         DecodeDataCountSection();
         break;
@@ -550,9 +523,7 @@ class ModuleDecoderImpl : public Decoder {
         if (enabled_features_.has_stringref()) {
           DecodeStringRefSection();
         } else {
-          errorf(pc(),
-                 "unexpected section <%s> (enable with "
-                 "--experimental-wasm-stringref)",
+          errorf(pc(), "unexpected section <%s> (enable with --wasm-stringref)",
                  SectionName(section_code));
         }
         break;
@@ -561,7 +532,7 @@ class ModuleDecoderImpl : public Decoder {
         return;
     }
 
-    if (pc() != bytes.end()) {
+    if (V8_UNLIKELY(pc() != bytes.end())) {
       const char* msg = pc() < bytes.end() ? "shorter" : "longer";
       errorf(pc(),
              "section was %s than expected size "
@@ -583,7 +554,7 @@ class ModuleDecoderImpl : public Decoder {
   }
 
   TypeDefinition consume_base_type_definition(bool is_descriptor,
-                                              bool is_shared) {
+                                              SharedFlag is_shared) {
     const bool is_final = true;
     uint8_t kind = consume_u8(" kind", tracer_);
     if (tracer_) {
@@ -592,8 +563,8 @@ class ModuleDecoderImpl : public Decoder {
     }
     switch (kind) {
       case kWasmFunctionTypeCode: {
-        const FunctionSig* sig = consume_sig(&module_->signature_zone);
-        if (sig == nullptr) {
+        const FunctionSig* sig = consume_sig();
+        if (V8_UNLIKELY(sig == nullptr)) {
           CHECK(!ok());
           return {};
         }
@@ -602,9 +573,8 @@ class ModuleDecoderImpl : public Decoder {
       }
       case kWasmStructTypeCode: {
         module_->is_wasm_gc = true;
-        const StructType* type =
-            consume_struct(&module_->signature_zone, is_descriptor, is_shared);
-        if (type == nullptr) {
+        const StructType* type = consume_struct(is_descriptor, is_shared);
+        if (V8_UNLIKELY(type == nullptr)) {
           CHECK(!ok());
           return {};
         }
@@ -612,30 +582,33 @@ class ModuleDecoderImpl : public Decoder {
       }
       case kWasmArrayTypeCode: {
         module_->is_wasm_gc = true;
-        const ArrayType* type = consume_array(&module_->signature_zone);
-        if (type == nullptr) {
+        const ArrayType* type = consume_array(is_shared);
+        if (V8_UNLIKELY(type == nullptr)) {
           CHECK(!ok());
           return {};
         }
         return {type, kNoSuperType, is_final, is_shared};
       }
       case kWasmContTypeCode: {
-        if (!enabled_features_.has_wasmfx()) {
+        if (V8_UNLIKELY(!enabled_features_.has_wasmfx())) {
           error(pc() - 1,
-                "core stack switching not enabled (enable with "
-                "--experimental-wasm-wasmfx)");
+                "core stack switching not enabled (enable with --wasm-wasmfx)");
           return {};
         }
 
+        // TODO(clemensb): Clarify whether cont types take a heaptype (s33) or a
+        // typeidx (u32v); see
+        // https://github.com/WebAssembly/stack-switching/issues/157.
         const uint8_t* pos = pc();
         HeapType hp = consume_heap_type();
 
-        if (!hp.is_index()) {
+        if (V8_UNLIKELY(!hp.has_index() || hp.is_exact())) {
           error(pos, "cont type must refer to a signature index");
           return {};
         }
 
-        ContType* type = module_->signature_zone.New<ContType>(hp.ref_index());
+        ContType* type =
+            module_->signature_storage.New<ContType>(hp.ref_index());
         return {type, kNoSuperType, is_final, is_shared};
       }
       default:
@@ -645,19 +618,19 @@ class ModuleDecoderImpl : public Decoder {
     }
   }
 
-  TypeDefinition consume_described_type(bool is_descriptor, bool is_shared) {
+  TypeDefinition consume_described_type(bool is_descriptor,
+                                        SharedFlag is_shared) {
     uint8_t kind = read_u8<Decoder::FullValidationTag>(pc(), "type kind");
     if (kind == kWasmDescriptorCode) {
-      if (!enabled_features_.has_custom_descriptors()) {
-        error(pc(),
-              "descriptor types need --experimental-wasm-custom-descriptors");
+      if (V8_UNLIKELY(!enabled_features_.has_custom_descriptors())) {
+        error(pc(), "descriptor types need --wasm-custom-descriptors");
         return {};
       }
       detected_features_->add_custom_descriptors();
       consume_bytes(1, "", tracer_);
       const uint8_t* pos = pc();
       uint32_t descriptor = consume_u32v(" descriptor", tracer_);
-      if (descriptor >= module_->types.size()) {
+      if (V8_UNLIKELY(descriptor >= module_->types.size())) {
         errorf(pos, "descriptor type index %u is out of bounds", descriptor);
         return {};
       }
@@ -665,7 +638,7 @@ class ModuleDecoderImpl : public Decoder {
       if (tracer_) tracer_->NextLine();
       TypeDefinition type =
           consume_base_type_definition(is_descriptor, is_shared);
-      if (type.kind != TypeDefinition::kStruct) {
+      if (V8_UNLIKELY(type.kind != TypeDefinition::kStruct)) {
         error(pos - 1, "'descriptor' may only be used with structs");
         return {};
       }
@@ -677,26 +650,25 @@ class ModuleDecoderImpl : public Decoder {
   }
 
   TypeDefinition consume_describing_type(size_t current_type_index,
-                                         bool is_shared) {
+                                         SharedFlag is_shared) {
     uint8_t kind = read_u8<Decoder::FullValidationTag>(pc(), "type kind");
     if (kind == kWasmDescribesCode) {
-      if (!enabled_features_.has_custom_descriptors()) {
-        error(pc(),
-              "descriptor types need --experimental-wasm-custom-descriptors");
+      if (V8_UNLIKELY(!enabled_features_.has_custom_descriptors())) {
+        error(pc(), "descriptor types need --wasm-custom-descriptors");
         return {};
       }
       detected_features_->add_custom_descriptors();
       consume_bytes(1, "", tracer_);
       const uint8_t* pos = pc();
       uint32_t describes = consume_u32v(" describes", tracer_);
-      if (describes >= current_type_index) {
+      if (V8_UNLIKELY(describes >= current_type_index)) {
         error(pos, "types can only describe previously-declared types");
         return {};
       }
       if (tracer_) tracer_->Description(describes);
       if (tracer_) tracer_->NextLine();
       TypeDefinition type = consume_described_type(true, is_shared);
-      if (type.kind != TypeDefinition::kStruct) {
+      if (V8_UNLIKELY(type.kind != TypeDefinition::kStruct)) {
         error(pos - 1, "'describes' may only be used with structs");
         return {};
       }
@@ -710,25 +682,25 @@ class ModuleDecoderImpl : public Decoder {
   TypeDefinition consume_shared_type(size_t current_type_index) {
     uint8_t kind = read_u8<Decoder::FullValidationTag>(pc(), "type kind");
     if (kind == kSharedFlagCode) {
-      if (!enabled_features_.has_shared()) {
-        errorf(pc() - 1,
-               "unknown type form: %d, enable with --experimental-wasm-shared",
+      if (V8_UNLIKELY(!enabled_features_.has_shared())) {
+        errorf(pc() - 1, "unknown type form: %d, enable with --wasm-shared",
                kind);
         return {};
       }
       module_->has_shared_part = true;
       consume_bytes(1, " shared", tracer_);
-      TypeDefinition type = consume_describing_type(current_type_index, true);
-      DCHECK(type.is_shared);
-      if (type.kind == TypeDefinition::kFunction ||
-          type.kind == TypeDefinition::kCont) {
+      TypeDefinition type =
+          consume_describing_type(current_type_index, SharedFlag{true});
+      DCHECK(type.is_shared || failed());
+      if (V8_UNLIKELY(type.kind == TypeDefinition::kFunction ||
+                      type.kind == TypeDefinition::kCont)) {
         // TODO(42204563): Support shared functions/continuations.
         error(pc() - 1, "shared functions/continuations are not supported yet");
         return {};
       }
       return type;
     } else {
-      return consume_describing_type(current_type_index, false);
+      return consume_describing_type(current_type_index, SharedFlag{false});
     }
   }
 
@@ -747,7 +719,7 @@ class ModuleDecoderImpl : public Decoder {
       uint32_t supertype = kNoSuperType.index;
       if (supertype_count == 1) {
         supertype = consume_u32v("supertype", tracer_);
-        if (supertype >= current_type_index) {
+        if (V8_UNLIKELY(supertype >= current_type_index)) {
           errorf("type %u: invalid supertype %u", current_type_index,
                  supertype);
           return {};
@@ -783,7 +755,7 @@ class ModuleDecoderImpl : public Decoder {
         group_size = consume_count("recursive group size", kV8MaxWasmTypes);
         if (tracer_) tracer_->RecGroupOffset(rec_group_offset, group_size);
       }
-      if (initial_size + group_size > kV8MaxWasmTypes) {
+      if (V8_UNLIKELY(initial_size + group_size > kV8MaxWasmTypes)) {
         errorf(pc(), "Type definition count exceeds maximum %zu",
                kV8MaxWasmTypes);
         return;
@@ -794,7 +766,7 @@ class ModuleDecoderImpl : public Decoder {
       for (uint32_t j = 0; j < group_size; j++) {
         if (tracer_) tracer_->TypeOffset(pc_offset());
         TypeDefinition type = consume_subtype_definition(initial_size + j);
-        if (failed()) return;
+        if (V8_UNLIKELY(failed())) return;
         module_->types[initial_size + j] = type;
       }
       FinalizeRecgroup(group_size, type_canon);
@@ -816,7 +788,7 @@ class ModuleDecoderImpl : public Decoder {
     uint32_t start_index = end_index - group_size;
     for (uint32_t i = start_index; ok() && i < end_index; ++i) {
       TypeDefinition& type_def = module_->types[i];
-      bool is_shared = type_def.is_shared;
+      SharedFlag is_shared = type_def.is_shared;
       switch (type_def.kind) {
         case TypeDefinition::kFunction: {
           base::Vector<const ValueType> all = type_def.function_sig->all();
@@ -825,7 +797,7 @@ class ModuleDecoderImpl : public Decoder {
           for (uint32_t j = 0; j < count; j++) {
             value_type_reader::Populate(&storage[j], module);
             ValueType type = storage[j];
-            if (is_shared && !type.is_shared()) {
+            if (V8_UNLIKELY(is_shared && !type.is_shared())) {
               DCHECK(enabled_features_.has_shared());
               uint32_t retcount =
                   static_cast<uint32_t>(type_def.function_sig->return_count());
@@ -851,7 +823,7 @@ class ModuleDecoderImpl : public Decoder {
           for (uint32_t j = 0; j < count; j++) {
             value_type_reader::Populate(&storage[j], module);
             ValueType type = storage[j];
-            if (is_shared && !type.is_shared()) {
+            if (V8_UNLIKELY(is_shared && !type.is_shared())) {
               errorf(pc_,
                      "Type %u: shared struct must have shared field types, "
                      "actual type for field %d is %s",
@@ -862,22 +834,29 @@ class ModuleDecoderImpl : public Decoder {
           if (type_def.descriptor.valid()) {
             const TypeDefinition& descriptor =
                 module->type(type_def.descriptor);
-            if (descriptor.describes.index != i) {
+            if (V8_UNLIKELY(descriptor.describes.index != i)) {
               uint32_t d = type_def.descriptor.index;
               errorf(pc_,
                      "Type %u has descriptor %u but %u doesn't describe %u", i,
                      d, d, i);
               return;
             }
-            if (descriptor.is_shared != type_def.is_shared) {
+            if (V8_UNLIKELY(descriptor.is_shared != type_def.is_shared)) {
               errorf(pc_,
                      "Type %u and its descriptor %u must have same sharedness",
                      i, type_def.descriptor.index);
               return;
             }
+            if (V8_UNLIKELY(descriptor.is_final != type_def.is_final)) {
+              errorf(pc_,
+                     "Type %u and its descriptor %u must have same finality", i,
+                     type_def.descriptor.index);
+              return;
+            }
           }
           if (type_def.describes.valid()) {
-            if (module->type(type_def.describes).descriptor.index != i) {
+            if (V8_UNLIKELY(module->type(type_def.describes).descriptor.index !=
+                            i)) {
               uint32_t d = type_def.describes.index;
               errorf(pc_,
                      "Type %u describes %u but %u isn't a descriptor for %u", i,
@@ -893,7 +872,7 @@ class ModuleDecoderImpl : public Decoder {
                   ->element_type_writable_ptr(),
               module);
           ValueType type = type_def.array_type->element_type();
-          if (is_shared && !type.is_shared()) {
+          if (V8_UNLIKELY(is_shared && !type.is_shared())) {
             errorf(pc_,
                    "Type %u: shared array must have shared element type, "
                    "actual element type is %s",
@@ -907,14 +886,14 @@ class ModuleDecoderImpl : public Decoder {
               type_def.cont_type->contfun_typeindex();
           const TypeDefinition contfun_type =
               module_->types[contfun_typeid.index];
-          if (contfun_type.kind != TypeDefinition::kFunction) {
+          if (V8_UNLIKELY(contfun_type.kind != TypeDefinition::kFunction)) {
             errorf(pc_,
                    "Type %u: cont type must refer to a signature index, "
                    "actual type is %s",
                    i, module_->heap_type(contfun_typeid).name().c_str());
             return;
           }
-          if (is_shared && !contfun_type.is_shared) {
+          if (V8_UNLIKELY(is_shared && !contfun_type.is_shared)) {
             errorf(pc_,
                    "Type %u: shared cont type must refer to a shared signature,"
                    " actual type is %s",
@@ -935,17 +914,18 @@ class ModuleDecoderImpl : public Decoder {
       uint32_t depth = module->type(explicit_super).subtyping_depth + 1;
       type_def.subtyping_depth = depth;
       DCHECK_GE(depth, 0);
-      if (depth > kV8MaxRttSubtypingDepth) {
+      if (V8_UNLIKELY(depth > kV8MaxRttSubtypingDepth)) {
         errorf("type %u: subtyping depth is greater than allowed", i);
         return;
       }
       // This check is technically redundant; we include for the improved error
       // message.
-      if (module->type(explicit_super).is_final) {
+      if (V8_UNLIKELY(module->type(explicit_super).is_final)) {
         errorf("type %u extends final type %u", i, explicit_super.index);
         return;
       }
-      if (!ValidSubtypeDefinition(ModuleTypeIndex{i}, explicit_super, module)) {
+      if (V8_UNLIKELY(!ValidSubtypeDefinition(ModuleTypeIndex{i},
+                                              explicit_super, module))) {
         errorf("type %u has invalid explicit supertype %u", i,
                explicit_super.index);
         return;
@@ -953,150 +933,285 @@ class ModuleDecoderImpl : public Decoder {
     }
   }
 
+  uint32_t GetImportGroupCount(bool is_compact_encoding_by_type) {
+    uint32_t count = is_compact_encoding_by_type
+                         ? consume_count("count", kV8MaxWasmImports)
+                         : 1;
+
+    if (V8_UNLIKELY(module_->import_table.size() + count > kV8MaxWasmImports)) {
+      errorf(pc_, "Exceeding maximum number of imports (%u)",
+             kV8MaxWasmImports);
+      return 0;
+    }
+    // We don't know the cumulative size of import groups up front. Usually,
+    // a std::vector's exponential growth behavior should do a good job;
+    // in case of very large import groups we can help it with an explicit
+    // reservation.
+    std::vector<WasmImport>& table = module_->import_table;
+    if (count > table.capacity()) {
+      table.reserve(table.capacity() + count);
+    }
+    return count;
+  }
+
+  WasmImport* AddImport(WireBytesRef module_name, WireBytesRef field_name,
+                        ImportExportKindCode kind,
+                        bool is_compact_encoding_by_type) {
+    if (tracer_ && is_compact_encoding_by_type) {
+      tracer_->ImportOffset(pc_offset());
+    }
+    WireBytesRef name = is_compact_encoding_by_type
+                            ? consume_utf8_string(this, "field name", tracer_)
+                            : field_name;
+    module_->import_table.push_back(WasmImport{
+        .module_name = module_name, .field_name = name, .kind = kind});
+
+    return &module_->import_table.back();
+  }
+
+  void DecodeSingleOrGroupImport(WireBytesRef module_name,
+                                 WireBytesRef field_name,
+                                 ImportExportKindCode kind,
+                                 bool is_compact_encoding_by_type) {
+    if (tracer_) {
+      tracer_->Description(": ");
+      tracer_->Description(ExternalKindName(kind));
+    }
+    switch (kind) {
+      case kExternalFunction:
+      case kExternalExactFunction: {
+        // ===== Imported function ===========================================
+        if (V8_UNLIKELY(kind == kExternalExactFunction &&
+                        !enabled_features_.has_custom_descriptors())) {
+          errorf(
+              pc_ - 1,
+              "Invalid import kind %d, enable with --wasm-custom-descriptors",
+              kind);
+          break;
+        }
+
+        const FunctionSig* sig;
+        ModuleTypeIndex sig_index = consume_sig_index(module_.get(), &sig);
+
+        uint32_t count = GetImportGroupCount(is_compact_encoding_by_type);
+        for (uint32_t i = 0; ok() && i < count; ++i) {
+          WasmImport* import = AddImport(module_name, field_name, kind,
+                                         is_compact_encoding_by_type);
+
+          import->index = static_cast<uint32_t>(module_->functions.size());
+          module_->num_imported_functions++;
+          module_->functions.push_back(WasmFunction{
+              .sig = sig,
+              .func_index = import->index,
+              .sig_index = sig_index,
+              .imported = true,
+          });
+
+          if (kind == kExternalExactFunction) {
+            module_->functions.back().exact = true;
+            detected_features_->add_custom_descriptors();
+          }
+        }
+        break;
+      }
+
+      case kExternalTable: {
+        // ===== Imported table ==============================================
+        const uint8_t* type_position = pc();
+        ValueType type = consume_value_type(module_.get());
+        if (V8_UNLIKELY(!type.is_ref())) {
+          errorf(type_position, "Invalid table type %s", type.name().c_str());
+          break;
+        }
+
+        WasmTable table_template{.type = type, .imported = true};
+        const uint32_t start_table_import_index =
+            static_cast<uint32_t>(module_->tables.size());
+        consume_table_flags(&table_template);
+        DCHECK_IMPLIES(table_template.shared,
+                       enabled_features_.has_shared() || !ok());
+        if (table_template.shared && enabled_features_.has_shared()) {
+          module_->has_shared_part = true;
+          if (V8_UNLIKELY(!type.is_shared())) {
+            errorf(type_position,
+                   "Shared table %i must have shared element type, actual "
+                   "type %s",
+                   start_table_import_index, type.name().c_str());
+            return;
+          }
+        }
+
+        uint64_t kNoMaximum = kMaxUInt64;
+        consume_resizable_limits(
+            "table", "elements", wasm::max_table_size(),
+            &table_template.initial_size, table_template.has_maximum_size,
+            kNoMaximum, &table_template.maximum_size,
+            table_template.is_table64() ? k64BitLimits : k32BitLimits);
+
+        uint32_t count = GetImportGroupCount(is_compact_encoding_by_type);
+        for (uint32_t i = 0; ok() && i < count; ++i) {
+          WasmImport* import = AddImport(module_name, field_name, kind,
+                                         is_compact_encoding_by_type);
+
+          import->index = static_cast<uint32_t>(module_->tables.size());
+          module_->num_imported_tables++;
+          module_->tables.push_back(table_template);
+        }
+        break;
+      }
+
+      case kExternalMemory: {
+        // ===== Imported memory =============================================
+        WasmMemory memory_template;
+        consume_memory_flags(&memory_template);
+        uint32_t max_pages = memory_template.is_memory64()
+                                 ? kSpecMaxMemory64Pages
+                                 : kSpecMaxMemory32Pages;
+        consume_resizable_limits(
+            "memory", "pages", max_pages, &memory_template.initial_pages,
+            memory_template.has_maximum_pages, max_pages,
+            &memory_template.maximum_pages,
+            memory_template.is_memory64() ? k64BitLimits : k32BitLimits);
+
+        uint32_t count = GetImportGroupCount(is_compact_encoding_by_type);
+
+        static_assert(kV8MaxWasmMemories <= kMaxUInt32);
+        if (V8_UNLIKELY(module_->memories.size() + count >
+                        kV8MaxWasmMemories)) {
+          errorf(pc_, "At most %u imported memories are supported",
+                 kV8MaxWasmMemories);
+          break;
+        }
+
+        for (uint32_t i = 0; ok() && i < count; ++i) {
+          WasmImport* import = AddImport(module_name, field_name, kind,
+                                         is_compact_encoding_by_type);
+
+          uint32_t mem_index = static_cast<uint32_t>(module_->memories.size());
+          import->index = mem_index;
+          module_->memories.push_back(memory_template);
+          WasmMemory* memory = &module_->memories.back();
+          memory->index = mem_index;
+          memory->imported = true;
+        }
+        break;
+      }
+
+      case kExternalGlobal: {
+        // ===== Imported global =============================================
+        ValueType type = consume_value_type(module_.get());
+        auto [mutability, shared] = consume_global_flags();
+        if (V8_UNLIKELY(failed())) break;
+        if (V8_UNLIKELY(shared && !type.is_shared())) {
+          error("shared imported global must have shared type");
+          break;
+        }
+
+        uint32_t count = GetImportGroupCount(is_compact_encoding_by_type);
+        for (uint32_t i = 0; ok() && i < count; ++i) {
+          WasmImport* import = AddImport(module_name, field_name, kind,
+                                         is_compact_encoding_by_type);
+
+          import->index = static_cast<uint32_t>(module_->globals.size());
+          module_->globals.push_back(WasmGlobal{
+              .type = type,
+              .mutability = mutability,
+              .index_in_buffer = 0,  // set later in CalculateGlobalOffsets
+              .shared = shared,
+              .imported = true});
+          module_->num_imported_globals++;
+
+          if (shared) module_->has_shared_part = true;
+          if (mutability) module_->num_imported_mutable_globals++;
+          if (tracer_) tracer_->NextLine();
+        }
+        break;
+      }
+
+      case kExternalTag: {
+        // ===== Imported tag ================================================
+        const WasmTagSig* tag_sig = nullptr;
+        consume_exception_attribute();  // Attribute ignored for now.
+        ModuleTypeIndex sig_index =
+            consume_tag_sig_index(module_.get(), &tag_sig);
+
+        uint32_t count = GetImportGroupCount(is_compact_encoding_by_type);
+        for (uint32_t i = 0; ok() && i < count; ++i) {
+          WasmImport* import = AddImport(module_name, field_name, kind,
+                                         is_compact_encoding_by_type);
+
+          import->index = static_cast<uint32_t>(module_->tags.size());
+          module_->num_imported_tags++;
+          module_->tags.emplace_back(tag_sig, sig_index);
+        }
+        break;
+      }
+
+      default:
+        errorf(pc_, "unknown import kind 0x%02x", kind);
+        break;
+    }
+  }
+
   void DecodeImportSection() {
     uint32_t import_table_count =
         consume_count("imports count", kV8MaxWasmImports);
-    module_->import_table.reserve(import_table_count);
     for (uint32_t i = 0; ok() && i < import_table_count; ++i) {
       TRACE("DecodeImportTable[%d] module+%d\n", i,
             static_cast<int>(pc_ - start_));
-      if (tracer_) tracer_->ImportOffset(pc_offset());
-
-      const uint8_t* pos = pc_;
+      const uint32_t start_offset = pc_offset();
       WireBytesRef module_name =
           consume_utf8_string(this, "module name", tracer_);
       WireBytesRef field_name =
           consume_utf8_string(this, "field name", tracer_);
-      ImportExportKindCode kind =
-          static_cast<ImportExportKindCode>(consume_u8("kind", tracer_));
-      if (tracer_) {
-        tracer_->Description(": ");
-        tracer_->Description(ExternalKindName(kind));
-      }
-      module_->import_table.push_back(WasmImport{
-          .module_name = module_name, .field_name = field_name, .kind = kind});
-      WasmImport* import = &module_->import_table.back();
-      switch (kind) {
-        case kExternalFunction: {
-          // ===== Imported function ===========================================
-          import->index = static_cast<uint32_t>(module_->functions.size());
-          module_->num_imported_functions++;
-          module_->functions.push_back(WasmFunction{
-              .func_index = import->index,
-              .imported = true,
-          });
-          WasmFunction* function = &module_->functions.back();
-          function->sig_index =
-              consume_sig_index(module_.get(), &function->sig);
-          break;
-        }
-        case kExternalTable: {
-          // ===== Imported table ==============================================
-          import->index = static_cast<uint32_t>(module_->tables.size());
-          const uint8_t* type_position = pc();
-          ValueType type = consume_value_type(module_.get());
-          if (!type.is_object_reference()) {
-            errorf(type_position, "Invalid table type %s", type.name().c_str());
-            break;
-          }
-          module_->num_imported_tables++;
-          module_->tables.push_back(WasmTable{
-              .type = type,
-              .imported = true,
-          });
-          WasmTable* table = &module_->tables.back();
-          consume_table_flags(table);
-          DCHECK_IMPLIES(table->shared,
-                         enabled_features_.has_shared() || !ok());
-          if (table->shared && enabled_features_.has_shared()) {
-            module_->has_shared_part = true;
-            if (!type.is_shared()) {
-              errorf(type_position,
-                     "Shared table %i must have shared element type, actual "
-                     "type %s",
-                     i, type.name().c_str());
-              break;
-            }
-          }
-          // Note that we should not throw an error if the declared maximum size
-          // is oob. We will instead fail when growing at runtime.
-          uint64_t kNoMaximum = kMaxUInt64;
-          consume_resizable_limits(
-              "table", "elements", wasm::max_table_size(), &table->initial_size,
-              table->has_maximum_size, kNoMaximum, &table->maximum_size,
-              table->is_table64() ? k64BitLimits : k32BitLimits);
-          break;
-        }
-        case kExternalMemory: {
-          // ===== Imported memory =============================================
-          static_assert(kV8MaxWasmMemories <= kMaxUInt32);
-          if (module_->memories.size() >= kV8MaxWasmMemories - 1) {
-            errorf("At most %u imported memories are supported",
-                   kV8MaxWasmMemories);
-            break;
-          }
-          uint32_t mem_index = static_cast<uint32_t>(module_->memories.size());
-          import->index = mem_index;
-          module_->memories.emplace_back();
-          WasmMemory* external_memory = &module_->memories.back();
-          external_memory->imported = true;
-          external_memory->index = mem_index;
+      uint8_t kind = consume_u8("kind or compact flag", tracer_);
 
-          consume_memory_flags(external_memory);
-          uint32_t max_pages = external_memory->is_memory64()
-                                   ? kSpecMaxMemory64Pages
-                                   : kSpecMaxMemory32Pages;
-          consume_resizable_limits(
-              "memory", "pages", max_pages, &external_memory->initial_pages,
-              external_memory->has_maximum_pages, max_pages,
-              &external_memory->maximum_pages,
-              external_memory->is_memory64() ? k64BitLimits : k32BitLimits);
+      if (kind == kCompactImportByModule && field_name.length() == 0) {
+        if (V8_UNLIKELY(!enabled_features_.has_compact_imports())) {
+          errorf(pc_ - 1,
+                 "Invalid import kind %d, enable with --wasm-compact-imports",
+                 kind);
           break;
         }
-        case kExternalGlobal: {
-          // ===== Imported global =============================================
-          import->index = static_cast<uint32_t>(module_->globals.size());
-          ValueType type = consume_value_type(module_.get());
-          auto [mutability, shared] = consume_global_flags();
-          if (V8_UNLIKELY(failed())) break;
-          if (V8_UNLIKELY(shared && !type.is_shared())) {
-            error("shared imported global must have shared type");
-            break;
-          }
-          module_->globals.push_back(
-              WasmGlobal{.type = type,
-                         .mutability = mutability,
-                         .index = 0,  // set later in CalculateGlobalOffsets
-                         .shared = shared,
-                         .imported = true});
-          module_->num_imported_globals++;
-          DCHECK_EQ(module_->globals.size(), module_->num_imported_globals);
-          if (shared) module_->has_shared_part = true;
-          if (mutability) module_->num_imported_mutable_globals++;
-          if (tracer_) tracer_->NextLine();
+        uint32_t compact_import_table_count =
+            consume_count("compact_imports_1 count", kV8MaxWasmImports);
+        for (uint32_t ic = 0; ok() && ic < compact_import_table_count; ++ic) {
+          if (tracer_) tracer_->ImportOffset(pc_offset());
+          WireBytesRef field_name_compact =
+              consume_utf8_string(this, "field name", tracer_);
+          ImportExportKindCode kind_compact =
+              static_cast<ImportExportKindCode>(consume_u8("kind", tracer_));
+          DecodeSingleOrGroupImport(module_name, field_name_compact,
+                                    kind_compact, false);
+        }
+      } else if (kind == kCompactImportByModuleAndType &&
+                 field_name.length() == 0) {
+        if (V8_UNLIKELY(!enabled_features_.has_compact_imports())) {
+          errorf(pc_ - 1,
+                 "Invalid import kind %d, enable with --wasm-compact-imports",
+                 kind);
           break;
         }
-        case kExternalTag: {
-          // ===== Imported tag ================================================
-          import->index = static_cast<uint32_t>(module_->tags.size());
-          module_->num_imported_tags++;
-          const WasmTagSig* tag_sig = nullptr;
-          consume_exception_attribute();  // Attribute ignored for now.
-          ModuleTypeIndex sig_index =
-              consume_tag_sig_index(module_.get(), &tag_sig);
-          module_->tags.emplace_back(tag_sig, sig_index);
-          break;
+        ImportExportKindCode kind_compact =
+            static_cast<ImportExportKindCode>(consume_u8("kind", tracer_));
+        DecodeSingleOrGroupImport(module_name, WireBytesRef(), kind_compact,
+                                  true);
+      } else {
+        // Process uncompacted import format
+        DecodeSingleOrGroupImport(module_name, field_name,
+                                  static_cast<ImportExportKindCode>(kind),
+                                  false);
+
+        if (tracer_) {
+          // TODO(491514514) this is still not really correct in the hexdump
+          // output. Will print "Import #" at the end of the import,
+          // not at the start.
+          tracer_->ImportOffset(start_offset);
         }
-        default:
-          errorf(pos, "unknown import kind 0x%02x", kind);
-          break;
       }
     }
     if (module_->memories.size() > 1) {
       detected_features_->add_multi_memory();
-      if (v8_flags.wasm_jitless) {
-        error("Multiple memories not supported in Wasm jitless mode");
-      }
     }
     if (module_->num_imported_mutable_globals > 0) {
       detected_features_->add_mutable_globals();
@@ -1115,17 +1230,6 @@ class ModuleDecoderImpl : public Decoder {
         module_->num_imported_functions + functions_count;
     module_->functions.resize(total_function_count);
     module_->num_declared_functions = functions_count;
-    // Also initialize the {validated_functions} bitset here, now that we know
-    // the number of declared functions.
-    DCHECK_NULL(module_->validated_functions);
-    module_->validated_functions =
-        std::make_unique<std::atomic<uint8_t>[]>((functions_count + 7) / 8);
-    if (is_asmjs_module(module_.get())) {
-      // Mark all asm.js functions as valid by design (it's faster to do this
-      // here than to check this in {WasmModule::function_was_validated}).
-      std::fill_n(module_->validated_functions.get(), (functions_count + 7) / 8,
-                  0xff);
-    }
 
     for (uint32_t func_index = module_->num_imported_functions;
          func_index < total_function_count; ++func_index) {
@@ -1133,7 +1237,7 @@ class ModuleDecoderImpl : public Decoder {
       function->func_index = func_index;
       if (tracer_) tracer_->FunctionName(func_index);
       function->sig_index = consume_sig_index(module_.get(), &function->sig);
-      if (!ok()) return;
+      if (V8_UNLIKELY(!ok())) return;
     }
   }
 
@@ -1154,7 +1258,7 @@ class ModuleDecoderImpl : public Decoder {
         has_initializer = true;
         type_position++;
         uint8_t reserved = consume_u8("reserved-byte", tracer_);
-        if (reserved != 0) {
+        if (V8_UNLIKELY(reserved != 0)) {
           error(type_position, "Reserved byte must be 0x00");
           break;
         }
@@ -1162,11 +1266,11 @@ class ModuleDecoderImpl : public Decoder {
       }
 
       ValueType table_type = consume_value_type(module_.get());
-      if (!table_type.is_object_reference()) {
+      if (V8_UNLIKELY(!table_type.is_ref())) {
         error(type_position, "Only reference types can be used as table types");
         break;
       }
-      if (!has_initializer && !table_type.is_defaultable()) {
+      if (V8_UNLIKELY(!has_initializer && !table_type.is_defaultable())) {
         errorf(type_position,
                "Table of non-defaultable table %s needs initial value",
                table_type.name().c_str());
@@ -1178,7 +1282,7 @@ class ModuleDecoderImpl : public Decoder {
       DCHECK_IMPLIES(table->shared, enabled_features_.has_shared() || !ok());
       if (table->shared && enabled_features_.has_shared()) {
         module_->has_shared_part = true;
-        if (!table_type.is_shared()) {
+        if (V8_UNLIKELY(!table_type.is_shared())) {
           errorf(
               type_position,
               "Shared table %i must have shared element type, actual type %s",
@@ -1195,8 +1299,7 @@ class ModuleDecoderImpl : public Decoder {
           table->is_table64() ? k64BitLimits : k32BitLimits);
 
       if (has_initializer) {
-        table->initial_value =
-            consume_init_expr(module_.get(), table_type, table->shared);
+        table->initial_value = consume_init_expr(module_.get(), table_type);
       }
     }
   }
@@ -1210,7 +1313,7 @@ class ModuleDecoderImpl : public Decoder {
     uint32_t memory_count = consume_count("memory count", kV8MaxWasmMemories);
     size_t imported_memories = module_->memories.size();
     DCHECK_GE(kV8MaxWasmMemories, imported_memories);
-    if (memory_count > kV8MaxWasmMemories - imported_memories) {
+    if (V8_UNLIKELY(memory_count > kV8MaxWasmMemories - imported_memories)) {
       errorf(mem_count_pc,
              "Exceeding maximum number of memories (%u; declared %u, "
              "imported %zu)",
@@ -1232,16 +1335,13 @@ class ModuleDecoderImpl : public Decoder {
     }
     if (module_->memories.size() > 1) {
       detected_features_->add_multi_memory();
-      if (v8_flags.wasm_jitless) {
-        error("Multiple memories not supported in Wasm jitless mode");
-      }
     }
     UpdateComputedMemoryInformation();
   }
 
   void UpdateComputedMemoryInformation() {
     for (WasmMemory& memory : module_->memories) {
-      UpdateComputedInformation(&memory, module_->origin);
+      UpdateComputedInformation(&memory);
     }
   }
 
@@ -1257,8 +1357,8 @@ class ModuleDecoderImpl : public Decoder {
       const uint8_t* pos = pc_;
       ValueType type = consume_value_type(module_.get());
       auto [mutability, shared] = consume_global_flags();
-      if (failed()) return;
-      if (shared && !type.is_shared()) {
+      if (V8_UNLIKELY(failed())) return;
+      if (V8_UNLIKELY(shared && !type.is_shared())) {
         CHECK(enabled_features_.has_shared());
         errorf(pos, "Shared global %i must have shared type, actual type %s",
                i + imported_globals, type.name().c_str());
@@ -1268,14 +1368,14 @@ class ModuleDecoderImpl : public Decoder {
       // {consume_init_expr}.
       bool ends_with_struct_new = false;
       ConstantExpression init =
-          consume_init_expr(module_.get(), type, shared, &ends_with_struct_new);
-      module_->globals.push_back(
-          WasmGlobal{.type = type,
-                     .mutability = mutability,
-                     .init = init,
-                     .index = 0,  // set later in CalculateGlobalOffsets
-                     .shared = shared,
-                     .initializer_ends_with_struct_new = ends_with_struct_new});
+          consume_init_expr(module_.get(), type, &ends_with_struct_new);
+      module_->globals.push_back(WasmGlobal{
+          .type = type,
+          .mutability = mutability,
+          .init = init,
+          .index_in_buffer = 0,  // set later in CalculateGlobalOffsets
+          .shared = shared,
+          .initializer_ends_with_struct_new = ends_with_struct_new});
       if (shared) module_->has_shared_part = true;
     }
   }
@@ -1312,7 +1412,7 @@ class ModuleDecoderImpl : public Decoder {
           WasmFunction* func = nullptr;
           exp->index = consume_func_index(module_.get(), &func);
 
-          if (failed()) break;
+          if (V8_UNLIKELY(failed())) break;
           DCHECK_NOT_NULL(func);
 
           module_->num_exported_functions++;
@@ -1331,7 +1431,7 @@ class ModuleDecoderImpl : public Decoder {
           const uint8_t* index_pos = pc();
           exp->index = consume_u32v("memory index", tracer_);
           size_t num_memories = module_->memories.size();
-          if (exp->index >= module_->memories.size()) {
+          if (V8_UNLIKELY(exp->index >= module_->memories.size())) {
             errorf(index_pos,
                    "invalid exported memory index %u (having %zu memor%s)",
                    exp->index, num_memories, num_memories == 1 ? "y" : "ies");
@@ -1353,15 +1453,15 @@ class ModuleDecoderImpl : public Decoder {
           exp->index = consume_tag_index(module_.get(), &tag);
           break;
         }
+        case kExternalExactFunction:
         default:
           errorf(kind_pos, "invalid export kind 0x%02x", exp->kind);
           break;
       }
       if (tracer_) tracer_->NextLine();
     }
-    // Check for duplicate exports (except for asm.js).
-    if (ok() && module_->origin == kWasmOrigin &&
-        module_->export_table.size() > 1) {
+    // Check for duplicate exports.
+    if (ok() && module_->export_table.size() > 1) {
       std::vector<WasmExport> sorted_exports(module_->export_table);
 
       auto cmp_less = [this](const WasmExport& a, const WasmExport& b) {
@@ -1381,7 +1481,7 @@ class ModuleDecoderImpl : public Decoder {
       WasmExport* last = &*it++;
       for (auto end = sorted_exports.end(); it != end; last = &*it++) {
         DCHECK(!cmp_less(*it, *last));  // Vector must be sorted.
-        if (!cmp_less(*last, *it)) {
+        if (V8_UNLIKELY(!cmp_less(*last, *it))) {
           const uint8_t* pc =
               start() + GetBufferRelativeOffset(it->name.offset());
           TruncatedUserString<> name(pc, it->name.length());
@@ -1400,8 +1500,8 @@ class ModuleDecoderImpl : public Decoder {
     const uint8_t* pos = pc_;
     module_->start_function_index = consume_func_index(module_.get(), &func);
     if (tracer_) tracer_->NextLine();
-    if (func &&
-        (func->sig->parameter_count() > 0 || func->sig->return_count() > 0)) {
+    if (V8_UNLIKELY(func && (func->sig->parameter_count() > 0 ||
+                             func->sig->return_count() > 0))) {
       error(pos, "invalid start function: non-zero parameter or return count");
     }
   }
@@ -1414,14 +1514,14 @@ class ModuleDecoderImpl : public Decoder {
       if (tracer_) tracer_->ElementOffset(pc_offset());
       WasmElemSegment segment = consume_element_segment_header();
       if (tracer_) tracer_->NextLineIfNonEmpty();
-      if (failed()) return;
+      if (V8_UNLIKELY(failed())) return;
       DCHECK_NE(segment.type, kWasmBottom);
 
       for (uint32_t j = 0; j < segment.element_count; j++) {
         // Just run validation on elements; do not store them anywhere. We will
         // decode them again from wire bytes as needed.
         consume_element_segment_entry(module_.get(), segment);
-        if (failed()) return;
+        if (V8_UNLIKELY(failed())) return;
       }
       module_->elem_segments.push_back(std::move(segment));
     }
@@ -1455,14 +1555,14 @@ class ModuleDecoderImpl : public Decoder {
         tracer_->Description(size);
         tracer_->NextLine();
       }
-      if (size > kV8MaxWasmFunctionSize) {
+      if (V8_UNLIKELY(size > kV8MaxWasmFunctionSize)) {
         errorf(pos, "size %u > maximum function size %zu", size,
                kV8MaxWasmFunctionSize);
         return;
       }
       uint32_t offset = pc_offset();
       consume_bytes(size, "function body");
-      if (failed()) break;
+      if (V8_UNLIKELY(failed())) break;
       DecodeFunctionBody(function_index, size, offset);
 
       // Now that the function has been decoded, we can compute module offsets.
@@ -1498,7 +1598,7 @@ class ModuleDecoderImpl : public Decoder {
   }
 
   bool CheckFunctionsCount(uint32_t functions_count, uint32_t error_offset) {
-    if (functions_count != module_->num_declared_functions) {
+    if (V8_UNLIKELY(functions_count != module_->num_declared_functions)) {
       errorf(error_offset, "function body count %u mismatch (%u expected)",
              functions_count, module_->num_declared_functions);
       return false;
@@ -1520,8 +1620,9 @@ class ModuleDecoderImpl : public Decoder {
   }
 
   bool CheckDataSegmentsCount(uint32_t data_segments_count) {
-    if (has_seen_unordered_section(kDataCountSectionCode) &&
-        data_segments_count != module_->num_declared_data_segments) {
+    if (V8_UNLIKELY(has_seen_unordered_section(kDataCountSectionCode) &&
+                    data_segments_count !=
+                        module_->num_declared_data_segments)) {
       errorf(pc(), "data segments count %u mismatch (%u expected)",
              data_segments_count, module_->num_declared_data_segments);
       return false;
@@ -1531,7 +1632,7 @@ class ModuleDecoderImpl : public Decoder {
 
   struct DataSegmentHeader {
     bool is_active;
-    bool is_shared;
+    SharedFlag is_shared;
     uint32_t memory_index;
     ConstantExpression dest_addr;
   };
@@ -1563,7 +1664,7 @@ class ModuleDecoderImpl : public Decoder {
       }
       consume_bytes(source_length, "segment data");
 
-      if (failed()) break;
+      if (V8_UNLIKELY(failed())) break;
       module_->data_segments.emplace_back(
           header.is_active, header.is_shared, header.memory_index,
           header.dest_addr, WireBytesRef{source_offset, source_length});
@@ -1607,16 +1708,6 @@ class ModuleDecoderImpl : public Decoder {
       }
     }
     // Skip the whole names section in the outer decoder.
-    consume_bytes(static_cast<uint32_t>(end_ - start_), nullptr);
-  }
-
-  void DecodeDescriptorsSection() {
-    if (enabled_features_.has_custom_descriptors() &&
-        !has_seen_unordered_section(kDescriptorsSectionCode)) {
-      set_seen_unordered_section(kDescriptorsSectionCode);
-      module_->descriptors_section = {buffer_offset_,
-                                      static_cast<uint32_t>(end_ - start_)};
-    }
     consume_bytes(static_cast<uint32_t>(end_ - start_), nullptr);
   }
 
@@ -1672,7 +1763,7 @@ class ModuleDecoderImpl : public Decoder {
       int64_t last_func_idx = -1;
       for (uint32_t i = 0; i < func_count; i++) {
         uint32_t func_idx = inner.consume_u32v("function index");
-        if (int64_t{func_idx} <= last_func_idx) {
+        if (V8_UNLIKELY(int64_t{func_idx} <= last_func_idx)) {
           inner.errorf("Invalid function index: %d", func_idx);
           break;
         }
@@ -1692,7 +1783,7 @@ class ModuleDecoderImpl : public Decoder {
           for (uint32_t k = 0; k < mark_size; k++) {
             trace_mark_id |= inner.consume_u8("trace mark id") << k * 8;
           }
-          if (int64_t{func_off} <= last_func_off) {
+          if (V8_UNLIKELY(int64_t{func_off} <= last_func_off)) {
             inner.errorf("Invalid branch offset: %d", func_off);
             break;
           }
@@ -1708,7 +1799,7 @@ class ModuleDecoderImpl : public Decoder {
         }
       }
       // Extra unexpected bytes are an error.
-      if (inner.more()) {
+      if (V8_UNLIKELY(inner.more())) {
         inner.errorf("Unexpected extra bytes: %d\n",
                      static_cast<int>(inner.pc() - inner.start()));
       }
@@ -1736,7 +1827,7 @@ class ModuleDecoderImpl : public Decoder {
       int64_t last_func_idx = -1;
       for (uint32_t i = 0; i < func_count; i++) {
         uint32_t func_idx = inner.consume_u32v("function index");
-        if (int64_t{func_idx} <= last_func_idx) {
+        if (V8_UNLIKELY(int64_t{func_idx} <= last_func_idx)) {
           inner.errorf("Invalid function index: %d", func_idx);
           break;
         }
@@ -1749,13 +1840,13 @@ class ModuleDecoderImpl : public Decoder {
         int64_t last_br_off = -1;
         for (uint32_t j = 0; j < num_hints; ++j) {
           uint32_t br_off = inner.consume_u32v("branch instruction offset");
-          if (int64_t{br_off} <= last_br_off) {
+          if (V8_UNLIKELY(int64_t{br_off} <= last_br_off)) {
             inner.errorf("Invalid branch offset: %d", br_off);
             break;
           }
           last_br_off = br_off;
           uint32_t data_size = inner.consume_u32v("data size");
-          if (data_size != 1) {
+          if (V8_UNLIKELY(data_size != 1)) {
             inner.errorf("Invalid data size: %#x. Expected 1.", data_size);
             break;
           }
@@ -1775,18 +1866,18 @@ class ModuleDecoderImpl : public Decoder {
               inner.errorf(inner.pc(), "Invalid branch hint %#x", br_dir);
               break;
           }
-          if (!inner.ok()) {
+          if (V8_UNLIKELY(!inner.ok())) {
             break;
           }
           func_branch_hints.insert(br_off, hint);
         }
-        if (!inner.ok()) {
+        if (V8_UNLIKELY(!inner.ok())) {
           break;
         }
         branch_hints.emplace(func_idx, std::move(func_branch_hints));
       }
       // Extra unexpected bytes are an error.
-      if (inner.more()) {
+      if (V8_UNLIKELY(inner.more())) {
         inner.errorf("Unexpected extra bytes: %d\n",
                      static_cast<int>(inner.pc() - inner.start()));
       }
@@ -1817,13 +1908,13 @@ class ModuleDecoderImpl : public Decoder {
 
       for (uint32_t i = 0; i < func_count; i++) {
         uint32_t func_index = inner.consume_u32v("function index");
-        if (static_cast<int64_t>(func_index) <= last_func_index) {
+        if (V8_UNLIKELY(static_cast<int64_t>(func_index) <= last_func_index)) {
           inner.error("out of order functions");
           break;
         }
         last_func_index = func_index;
         uint32_t byte_offset = inner.consume_u32v("byte offset");
-        if (byte_offset != 0) {
+        if (V8_UNLIKELY(byte_offset != 0)) {
           inner.error("byte offset has to be 0 (function level only)");
           break;
         }
@@ -1831,8 +1922,8 @@ class ModuleDecoderImpl : public Decoder {
         const uint8_t* pc_after_hint_length = inner.pc();
         uint32_t compilation_priority =
             inner.consume_u32v("compilation priority");
-        if (static_cast<int64_t>(hint_length) <
-            inner.pc() - pc_after_hint_length) {
+        if (V8_UNLIKELY(static_cast<int64_t>(hint_length) <
+                        inner.pc() - pc_after_hint_length)) {
           inner.error("Compilation priority longer than declared hint length");
           break;
         }
@@ -1844,14 +1935,14 @@ class ModuleDecoderImpl : public Decoder {
             inner.pc() - pc_after_hint_length) {
           uint32_t parsed_priority =
               inner.consume_u32v("optimization priority");
-          if (static_cast<int>(parsed_priority) >
-              kOptimizationPriorityExecutedOnceSentinel) {
+          if (V8_UNLIKELY(static_cast<int>(parsed_priority) >
+                          kOptimizationPriorityExecutedOnceSentinel)) {
             inner.error("Optimization priority too large");
             break;
           }
           optimization_priority = static_cast<int>(parsed_priority);
-          if (static_cast<int64_t>(hint_length) <
-              inner.pc() - pc_after_hint_length) {
+          if (V8_UNLIKELY(static_cast<int64_t>(hint_length) <
+                          inner.pc() - pc_after_hint_length)) {
             inner.error("Optimization priority overflows declared hint length");
             break;
           }
@@ -1870,7 +1961,7 @@ class ModuleDecoderImpl : public Decoder {
       }
 
       // Extra unexpected bytes are an error.
-      if (inner.more()) {
+      if (V8_UNLIKELY(inner.more())) {
         inner.errorf("Unexpected extra bytes: %d\n",
                      static_cast<int>(inner.pc() - inner.start()));
       }
@@ -1878,9 +1969,10 @@ class ModuleDecoderImpl : public Decoder {
       // module.
       if (inner.ok()) {
         module_->compilation_priorities = std::move(compilation_priorities);
-      } else {
-        TRACE("DecodeCompilationPriority error: %s",
-              inner.error().message().c_str());
+      } else if (v8_flags.trace_wasm_decoder ||
+                 v8_flags.trace_wasm_compilation_hints) {
+        PrintF("DecodeCompilationPriority error, offset %d: %s\n",
+               inner.error().offset(), inner.error().message().c_str());
       }
     }
     // Skip the whole compilation priority section in the outer decoder.
@@ -1904,7 +1996,7 @@ class ModuleDecoderImpl : public Decoder {
 
       for (uint32_t i = 0; i < func_count; i++) {
         uint32_t func_index = inner.consume_u32v("function index");
-        if (static_cast<int64_t>(func_index) <= last_func_index) {
+        if (V8_UNLIKELY(static_cast<int64_t>(func_index) <= last_func_index)) {
           inner.error("out of order functions");
           break;
         }
@@ -1915,31 +2007,37 @@ class ModuleDecoderImpl : public Decoder {
 
         for (uint32_t hint = 0; hint < hints_count; hint++) {
           uint32_t byte_offset = inner.consume_u32v("byte offset");
-          if (static_cast<int64_t>(byte_offset) <= last_byte_offset) {
+          if (V8_UNLIKELY(static_cast<int64_t>(byte_offset) <=
+                          last_byte_offset)) {
             inner.error("out of order hints");
             break;
           }
           last_byte_offset = byte_offset;
 
           uint32_t hint_length = inner.consume_u32v("hint length");
-          if (hint_length == 0) {
+          if (V8_UNLIKELY(hint_length == 0)) {
             inner.error("hint length must be larger than 0");
             break;
           }
 
           uint8_t frequency = inner.consume_u8("frequency");
 
+          if (V8_UNLIKELY(!(frequency <= 64 || frequency == 127))) {
+            inner.error("invalid frequency");
+            break;
+          }
+
           // Skip remaining hint bytes.
           if (hint_length > 1) {
             inner.consume_bytes(hint_length - 1);
           }
 
-          frequencies.emplace(std::pair{func_index, byte_offset}, frequency);
+          frequencies[func_index].emplace_back(byte_offset, frequency);
         }
       }
 
       // Extra unexpected bytes are an error.
-      if (inner.more()) {
+      if (V8_UNLIKELY(inner.more())) {
         inner.errorf("Unexpected extra bytes: %d\n",
                      static_cast<int>(inner.pc() - inner.start()));
       }
@@ -1947,9 +2045,10 @@ class ModuleDecoderImpl : public Decoder {
       // module.
       if (inner.ok()) {
         module_->instruction_frequencies = std::move(frequencies);
-      } else {
-        TRACE("DecodeInstructionFrequencies error: %s",
-              inner.error().message().c_str());
+      } else if (v8_flags.trace_wasm_decoder ||
+                 v8_flags.trace_wasm_compilation_hints) {
+        PrintF("DecodeInstructionFrequencies error, offset %d: %s\n",
+               inner.error().offset(), inner.error().message().c_str());
       }
     }
     // Skip the whole instruction frequencies section in the outer decoder.
@@ -1972,7 +2071,7 @@ class ModuleDecoderImpl : public Decoder {
 
       for (uint32_t i = 0; i < func_count; i++) {
         uint32_t func_index = inner.consume_u32v("function index");
-        if (static_cast<int64_t>(func_index) <= last_func_index) {
+        if (V8_UNLIKELY(static_cast<int64_t>(func_index) <= last_func_index)) {
           inner.error("out of order functions");
           break;
         }
@@ -1983,13 +2082,14 @@ class ModuleDecoderImpl : public Decoder {
 
         for (uint32_t hint = 0; hint < hints_count; hint++) {
           uint32_t byte_offset = inner.consume_u32v("byte offset");
-          if (static_cast<int64_t>(byte_offset) <= last_byte_offset) {
+          if (V8_UNLIKELY(static_cast<int64_t>(byte_offset) <=
+                          last_byte_offset)) {
             inner.error("out of order hints");
             break;
           }
           last_byte_offset = byte_offset;
           uint32_t hint_length = inner.consume_u32v("hint length");
-          if (hint_length == 0) {
+          if (V8_UNLIKELY(hint_length == 0)) {
             inner.error("hint length must be greater than 0");
             break;
           }
@@ -1998,8 +2098,8 @@ class ModuleDecoderImpl : public Decoder {
             auto [function_index, function_index_length] =
                 inner.read_u32v<FullValidationTag>(inner.pc(),
                                                    "function index");
-            if (inner.failed()) break;
-            if (function_index_length > hint_length) {
+            if (V8_UNLIKELY(inner.failed())) break;
+            if (V8_UNLIKELY(function_index_length > hint_length)) {
               inner.error("function length overflows declared hint length");
               break;
             }
@@ -2009,12 +2109,12 @@ class ModuleDecoderImpl : public Decoder {
             auto [call_frequency, call_frequency_length] =
                 inner.read_u32v<FullValidationTag>(inner.pc(),
                                                    "call frequency");
-            if (inner.failed()) break;
-            if (call_frequency_length > hint_length) {
+            if (V8_UNLIKELY(inner.failed())) break;
+            if (V8_UNLIKELY(call_frequency_length > hint_length)) {
               inner.error("call frequency overflows declared hint length");
               break;
             }
-            if (call_frequency > 100U) {
+            if (V8_UNLIKELY(call_frequency > 100U)) {
               inner.error("invalid call frequency percentage");
               break;
             }
@@ -2024,7 +2124,7 @@ class ModuleDecoderImpl : public Decoder {
             call_targets_for_offset.emplace_back(function_index,
                                                  call_frequency);
           }
-          if (inner.failed()) break;
+          if (V8_UNLIKELY(inner.failed())) break;
 
           DCHECK_EQ(hint_length, 0);
 
@@ -2033,27 +2133,29 @@ class ModuleDecoderImpl : public Decoder {
             sum_of_percentages += call_target.call_frequency_percent;
           }
 
-          if (sum_of_percentages > 100U) {
+          if (V8_UNLIKELY(sum_of_percentages > 100U)) {
             inner.error("percentages must sum to at most 100");
             break;
           }
 
-          call_targets.emplace(std::pair{func_index, byte_offset},
-                               call_targets_for_offset);
+          call_targets[func_index].emplace_back(byte_offset,
+                                                call_targets_for_offset);
         }
-        if (inner.failed()) break;
+        if (V8_UNLIKELY(inner.failed())) break;
       }
 
       // Extra unexpected bytes are an error.
-      if (inner.more()) {
+      if (V8_UNLIKELY(inner.more())) {
         inner.errorf("Unexpected extra bytes: %d\n",
                      static_cast<int>(inner.pc() - inner.start()));
       }
       // If everything went well, accept the call-target hints for the module.
       if (inner.ok()) {
         module_->call_targets = std::move(call_targets);
-      } else {
-        TRACE("DecodeCallTargets error: %s", inner.error().message().c_str());
+      } else if (v8_flags.trace_wasm_decoder ||
+                 v8_flags.trace_wasm_compilation_hints) {
+        PrintF("DecodeCallTargets error, offset %d: %s\n",
+               inner.error().offset(), inner.error().message().c_str());
       }
     }
     // Skip the whole call-targets section in the outer decoder.
@@ -2082,7 +2184,7 @@ class ModuleDecoderImpl : public Decoder {
   void DecodeStringRefSection() {
     uint32_t deferred = consume_count("deferred string literal count",
                                       kV8MaxWasmStringLiterals);
-    if (deferred) {
+    if (V8_UNLIKELY(deferred)) {
       errorf(pc(), "Invalid deferred string literal count %u (expected 0)",
              deferred);
     }
@@ -2107,7 +2209,8 @@ class ModuleDecoderImpl : public Decoder {
       DCHECK_LT(module_->num_imported_functions, module_->functions.size());
       // We know that the code section has been decoded if the first
       // non-imported function has its code set.
-      if (!module_->functions[module_->num_imported_functions].code.is_set()) {
+      if (V8_UNLIKELY(!module_->functions[module_->num_imported_functions]
+                           .code.is_set())) {
         errorf(pc(), "function count is %u, but code section is absent",
                module_->num_declared_functions);
         return false;
@@ -2115,8 +2218,8 @@ class ModuleDecoderImpl : public Decoder {
     }
     // Perform a similar check for the DataCount and Data sections, where data
     // segments are declared but the Data section is absent.
-    if (!CheckDataSegmentsCount(
-            static_cast<uint32_t>(module_->data_segments.size()))) {
+    if (V8_UNLIKELY(!CheckDataSegmentsCount(
+            static_cast<uint32_t>(module_->data_segments.size())))) {
       return false;
     }
     return true;
@@ -2142,13 +2245,13 @@ class ModuleDecoderImpl : public Decoder {
     // error.
     base::Vector<const uint8_t> wire_bytes(start_, end_ - start_);
     size_t max_size = max_module_size();
-    if (wire_bytes.size() > max_size) {
+    if (V8_UNLIKELY(wire_bytes.size() > max_size)) {
       return ModuleResult{WasmError{0, "size > maximum module size (%zu): %zu",
                                     max_size, wire_bytes.size()}};
     }
 
     DecodeModuleHeader(wire_bytes);
-    if (failed()) return toResult(nullptr);
+    if (V8_UNLIKELY(failed())) return toResult(nullptr);
 
     static constexpr uint32_t kWasmHeaderSize = 8;
     Decoder section_iterator_decoder(start_ + kWasmHeaderSize, end_,
@@ -2161,7 +2264,7 @@ class ModuleDecoderImpl : public Decoder {
                                                 wire_bytes.begin());
         DecodeSection(section_iter.section_code(), section_iter.payload(),
                       offset);
-        if (!ok()) break;
+        if (V8_UNLIKELY(!ok())) break;
       }
       if (!section_iter.more()) break;
       section_iter.advance(true);
@@ -2170,16 +2273,15 @@ class ModuleDecoderImpl : public Decoder {
     // Check for module structure errors before validating function bodies, to
     // produce consistent error message independent of whether validation
     // happens here or later.
-    if (section_iterator_decoder.failed()) {
+    if (V8_UNLIKELY(section_iterator_decoder.failed())) {
       return section_iterator_decoder.toResult(nullptr);
     }
 
     ModuleResult result = FinishDecoding();
     if (!result.failed() && validate_functions) {
-      std::function<bool(int)> kNoFilter;
       if (WasmError validation_error =
               ValidateFunctions(module_.get(), enabled_features_, wire_bytes,
-                                kNoFilter, detected_features_)) {
+                                detected_features_)) {
         result = ModuleResult{validation_error};
       }
     }
@@ -2189,43 +2291,14 @@ class ModuleDecoderImpl : public Decoder {
     return result;
   }
 
-  // Decodes a single anonymous function starting at {start_}.
-  FunctionResult DecodeSingleFunctionForTesting(Zone* zone,
-                                                ModuleWireBytes wire_bytes,
-                                                const WasmModule* module) {
-    DCHECK(ok());
-    pc_ = start_;
-    expect_u8("type form", kWasmFunctionTypeCode);
-    WasmFunction function;
-    function.sig = consume_sig(zone);
-    function.code = {off(pc_), static_cast<uint32_t>(end_ - pc_)};
-
-    if (!ok()) return FunctionResult{std::move(error_)};
-
-    constexpr bool kShared = false;
-    FunctionBody body{function.sig, off(pc_), pc_, end_, kShared};
-
-    WasmDetectedFeatures unused_detected_features;
-    DecodeResult result = ValidateFunctionBody(zone, enabled_features_, module,
-                                               &unused_detected_features, body);
-
-    if (result.failed()) return FunctionResult{std::move(result).error()};
-
-    return FunctionResult{std::make_unique<WasmFunction>(function)};
-  }
-
   // Decodes a single function signature at {start}.
-  const FunctionSig* DecodeFunctionSignatureForTesting(Zone* zone,
-                                                       const uint8_t* start) {
+  const FunctionSig* DecodeFunctionSignatureForTesting(const uint8_t* start) {
     pc_ = start;
-    if (!expect_u8("type form", kWasmFunctionTypeCode)) return nullptr;
-    const FunctionSig* result = consume_sig(zone);
+    if (V8_UNLIKELY(!expect_u8("type form", kWasmFunctionTypeCode))) {
+      return nullptr;
+    }
+    const FunctionSig* result = consume_sig();
     return ok() ? result : nullptr;
-  }
-
-  ConstantExpression DecodeInitExprForTesting(ValueType expected) {
-    constexpr bool kIsShared = false;  // TODO(14616): Extend this.
-    return consume_init_expr(module_.get(), expected, kIsShared);
   }
 
   // Takes a module as parameter so that wasm-disassembler.cc can pass its own
@@ -2233,7 +2306,7 @@ class ModuleDecoderImpl : public Decoder {
   ConstantExpression consume_element_segment_entry(
       WasmModule* module, const WasmElemSegment& segment) {
     if (segment.element_type == WasmElemSegment::kExpressionElements) {
-      return consume_init_expr(module, segment.type, segment.shared);
+      return consume_init_expr(module, segment.type);
     } else {
       return ConstantExpression::RefFunc(
           consume_element_func_index(module, segment.type));
@@ -2268,25 +2341,25 @@ class ModuleDecoderImpl : public Decoder {
       // execute it again.
       return;
     }
-    uint32_t untagged_offset = 0;
-    uint32_t tagged_offset = 0;
+    uint32_t untagged_index = 0;
+    uint32_t tagged_index = 0;
     uint32_t num_imported_mutable_globals = 0;
     for (WasmGlobal& global : module->globals) {
       if (global.mutability && global.imported) {
-        global.index = num_imported_mutable_globals++;
-      } else if (global.type.is_reference()) {
-        global.offset = tagged_offset;
+        global.mutable_imported_global_index = num_imported_mutable_globals++;
+      } else if (global.type.is_ref()) {
+        global.index_in_buffer = tagged_index;
         // All entries in the tagged_globals_buffer have size 1.
-        tagged_offset++;
+        tagged_index++;
       } else {
         int size = global.type.value_kind_size();
-        untagged_offset = (untagged_offset + size - 1) & ~(size - 1);  // align
-        global.offset = untagged_offset;
-        untagged_offset += size;
+        untagged_index = (untagged_index + size - 1) & ~(size - 1);  // align
+        global.index_in_buffer = untagged_index;
+        untagged_index += size;
       }
     }
-    module->untagged_globals_buffer_size = untagged_offset;
-    module->tagged_globals_buffer_size = tagged_offset;
+    module->untagged_globals_buffer_size = untagged_index;
+    module->tagged_globals_buffer_size = tagged_index;
   }
 
   ModuleTypeIndex consume_sig_index(WasmModule* module,
@@ -2294,7 +2367,7 @@ class ModuleDecoderImpl : public Decoder {
     const uint8_t* pos = pc_;
     ModuleTypeIndex sig_index{consume_u32v("signature index")};
     if (tracer_) tracer_->Bytes(pos, static_cast<uint32_t>(pc_ - pos));
-    if (!module->has_signature(sig_index)) {
+    if (V8_UNLIKELY(!module->has_signature(sig_index))) {
       errorf(pos, "no signature at index %u (%d types)", sig_index.index,
              static_cast<int>(module->types.size()));
       *sig = nullptr;
@@ -2313,8 +2386,8 @@ class ModuleDecoderImpl : public Decoder {
     const uint8_t* pos = pc_;
     ModuleTypeIndex sig_index = consume_sig_index(module, sig);
 
-    if (!enabled_features_.has_wasmfx() && *sig &&
-        (*sig)->return_count() != 0) {
+    if (V8_UNLIKELY(!enabled_features_.has_wasmfx() && *sig &&
+                    (*sig)->return_count() != 0)) {
       errorf(pos, "tag signature %u has non-void return", sig_index);
       *sig = nullptr;
       return {};
@@ -2333,7 +2406,7 @@ class ModuleDecoderImpl : public Decoder {
         tracer_->NextLine();
       }
     }
-    if (count > maximum) {
+    if (V8_UNLIKELY(count > maximum)) {
       errorf(p, "%s of %u exceeds internal limit of %zu", name, count, maximum);
       return 0;
     }
@@ -2364,7 +2437,7 @@ class ModuleDecoderImpl : public Decoder {
       tracer_->Description(": ");
       tracer_->Description(index);
     }
-    if (index >= vector->size()) {
+    if (V8_UNLIKELY(index >= vector->size())) {
       errorf(pos, "%s index %u out of bounds (%d entr%s)", name, index,
              static_cast<int>(vector->size()),
              vector->size() == 1 ? "y" : "ies");
@@ -2382,7 +2455,9 @@ class ModuleDecoderImpl : public Decoder {
     // Flags 0..7 are valid (3 bits).
     bool is_valid() const { return (flags & ~0x7) == 0; }
     bool has_maximum() const { return flags & 0x1; }
-    bool is_shared() const { return flags & 0x2; }
+    SharedFlag is_shared() const {
+      return (flags & 0x2) ? SharedFlag{true} : SharedFlag{false};
+    }
     bool is_64bit() const { return flags & 0x4; }
     AddressType address_type() const {
       return is_64bit() ? AddressType::kI64 : AddressType::kI32;
@@ -2396,7 +2471,7 @@ class ModuleDecoderImpl : public Decoder {
     if (tracer_) tracer_->Bytes(pc_, 1);
     LimitsByte limits{consume_u8(
         limits_type == kMemory ? "memory limits flags" : "table limits flags")};
-    if (!limits.is_valid()) {
+    if (V8_UNLIKELY(!limits.is_valid())) {
       errorf(pc() - 1, "invalid %s limits flags 0x%x",
              limits_type == kMemory ? "memory" : "table", limits.flags);
     }
@@ -2404,12 +2479,12 @@ class ModuleDecoderImpl : public Decoder {
     if (limits.is_shared()) {
       if constexpr (limits_type == kMemory) {
         // V8 does not support shared memory without a maximum.
-        if (!limits.has_maximum()) {
+        if (V8_UNLIKELY(!limits.has_maximum())) {
           error(pc() - 1, "shared memory must have a maximum defined");
         }
         // TODO(42204563): Implement proper handling of shared memories when
         // Shared Everything is enabled.
-      } else if (!enabled_features_.has_shared()) {  // table
+      } else if (V8_UNLIKELY(!enabled_features_.has_shared())) {  // table
         error(pc() - 1, "invalid table limits flags");
       } else {
         // TODO(42204563): Support shared tables.
@@ -2418,7 +2493,9 @@ class ModuleDecoderImpl : public Decoder {
     }
 
     if (tracer_) {
-      if (limits.is_shared()) tracer_->Description(" shared");
+      if (limits.is_shared()) {
+        tracer_->Description(" shared");
+      }
       if (limits.is_64bit()) {
         tracer_->Description(limits_type == kMemory ? " mem64" : " table64");
       }
@@ -2445,15 +2522,17 @@ class ModuleDecoderImpl : public Decoder {
     memory->is_shared = limits.is_shared();
     memory->address_type = limits.address_type();
 
-    if (memory->is_shared) detected_features_->add_shared_memory();
+    if (memory->is_shared) {
+      detected_features_->add_shared_memory();
+    }
     if (memory->is_memory64()) detected_features_->add_memory64();
   }
 
-  std::pair<bool, bool> consume_global_flags() {
+  std::pair<bool, SharedFlag> consume_global_flags() {
     uint8_t flags = consume_u8("global flags");
-    if (flags & ~0b11) {
+    if (V8_UNLIKELY(flags & ~0b11)) {
       errorf(pc() - 1, "invalid global flags 0x%x", flags);
-      return {false, false};
+      return {false, SharedFlag{false}};
     }
     bool mutability = flags & 0b1;
     bool shared = flags & 0b10;
@@ -2462,16 +2541,16 @@ class ModuleDecoderImpl : public Decoder {
       if (shared) tracer_->Description(" shared");
       tracer_->Description(mutability ? " mutable" : " immutable");
     }
-    if (shared && !enabled_features_.has_shared()) {
+    if (V8_UNLIKELY(shared && !enabled_features_.has_shared())) {
       errorf(pc() - 1, "invalid global flags 0x%x", flags);
-      return {false, false};
+      return {false, SharedFlag{false}};
     }
     if (shared) {
       // TODO(42204563): Support shared globals.
       error(pc() - 1, "shared globals are not supported yet");
-      return {false, false};
+      return {false, SharedFlag{false}};
     }
-    return {mutability, shared};
+    return {mutability, SharedFlag(shared)};
   }
 
   enum ResizableLimitsType : bool { k32BitLimits, k64BitLimits };
@@ -2486,7 +2565,7 @@ class ModuleDecoderImpl : public Decoder {
     uint64_t initial_64 = type == k64BitLimits
                               ? consume_u64v("initial size", tracer_)
                               : consume_u32v("initial size", tracer_);
-    if (initial_64 > max_initial) {
+    if (V8_UNLIKELY(initial_64 > max_initial)) {
       errorf(pos,
              "initial %s size (%" PRIu64
              " %s) is larger than implementation limit (%u %s)",
@@ -2502,13 +2581,13 @@ class ModuleDecoderImpl : public Decoder {
       uint64_t maximum_64 = type == k64BitLimits
                                 ? consume_u64v("maximum size", tracer_)
                                 : consume_u32v("maximum size", tracer_);
-      if (maximum_64 > max_maximum) {
+      if (V8_UNLIKELY(maximum_64 > max_maximum)) {
         errorf(pos,
                "maximum %s size (%" PRIu64
                " %s) is larger than implementation limit (%" PRIu64 " %s)",
                name, maximum_64, units, max_maximum, units);
       }
-      if (maximum_64 < *initial) {
+      if (V8_UNLIKELY(maximum_64 < *initial)) {
         errorf(pos,
                "maximum %s size (%" PRIu64 " %s) is less than initial (%u %s)",
                name, maximum_64, units, *initial, units);
@@ -2527,7 +2606,7 @@ class ModuleDecoderImpl : public Decoder {
   bool expect_u8(const char* name, uint8_t expected) {
     const uint8_t* pos = pc();
     uint8_t value = consume_u8(name);
-    if (value != expected) {
+    if (V8_UNLIKELY(value != expected)) {
       errorf(pos, "expected %s 0x%02x, got 0x%02x", name, expected, value);
       return false;
     }
@@ -2535,7 +2614,6 @@ class ModuleDecoderImpl : public Decoder {
   }
 
   ConstantExpression consume_init_expr(WasmModule* module, ValueType expected,
-                                       bool is_shared,
                                        bool* ends_with_struct_new = nullptr) {
     // The error message mimics the one generated by the {WasmFullDecoder}.
 #define TYPE_CHECK(found)                                                \
@@ -2553,7 +2631,7 @@ class ModuleDecoderImpl : public Decoder {
     // We need to make sure to check that the expression ends in {kExprEnd};
     // otherwise, it is just the first operand of a composite expression, and we
     // fall back to the default case.
-    if (!more()) {
+    if (V8_UNLIKELY(!more())) {
       error("Beyond end of code");
       return {};
     }
@@ -2582,18 +2660,15 @@ class ModuleDecoderImpl : public Decoder {
             return {};
           }
           ModuleTypeIndex functype{module->functions[index].sig_index};
-          bool functype_is_shared = module->type(functype).is_shared;
+          SharedFlag functype_is_shared = module->type(functype).is_shared;
           ValueType type = ValueType::Ref(functype, functype_is_shared,
                                           RefTypeKind::kFunction);
           if (enabled_features_.has_custom_descriptors() &&
-              index >= module->num_imported_functions) {
+              (index >= module->num_imported_functions ||
+               module->functions[index].exact)) {
             type = type.AsExact();
           }
           TYPE_CHECK(type)
-          if (V8_UNLIKELY(is_shared && !type.is_shared())) {
-            error(pc(), "ref.func does not have a shared type");
-            return {};
-          }
           module->functions[index].declared = true;
           if (tracer_) {
             tracer_->InitializerExpression(pc_, pc_ + length + 2, type);
@@ -2613,10 +2688,6 @@ class ModuleDecoderImpl : public Decoder {
         value_type_reader::Populate(&type, module);
         if (V8_LIKELY(lookahead(1 + length, kExprEnd))) {
           TYPE_CHECK(ValueType::RefNull(type))
-          if (V8_UNLIKELY(is_shared && !type.is_shared())) {
-            error(pc(), "ref.null does not have a shared type");
-            return {};
-          }
           if (tracer_) {
             tracer_->InitializerExpression(pc_, pc_ + length + 2,
                                            ValueType::RefNull(type));
@@ -2632,7 +2703,7 @@ class ModuleDecoderImpl : public Decoder {
 #undef TYPE_CHECK
 
     auto sig = FixedSizeSignature<ValueType>::Returns(expected);
-    FunctionBody body(&sig, this->pc_offset(), pc_, end_, is_shared);
+    FunctionBody body(&sig, this->pc_offset(), pc_, end_);
     WasmDetectedFeatures detected;
     ConstantExpression result;
     {
@@ -2661,12 +2732,12 @@ class ModuleDecoderImpl : public Decoder {
       }
       this->pc_ = decoder.end();
 
-      if (decoder.failed()) {
+      if (V8_UNLIKELY(decoder.failed())) {
         error(decoder.error().offset(), decoder.error().message().c_str());
         return {};
       }
 
-      if (!decoder.interface().end_found()) {
+      if (V8_UNLIKELY(!decoder.interface().end_found())) {
         error("constant expression is missing 'end'");
         return {};
       }
@@ -2695,7 +2766,7 @@ class ModuleDecoderImpl : public Decoder {
                            : val == 1 ? " mutable"
                                       : " invalid");
     }
-    if (val > 1) error(pc_ - 1, "invalid mutability");
+    if (V8_UNLIKELY(val > 1)) error(pc_ - 1, "invalid mutability");
     return val != 0;
   }
 
@@ -2704,10 +2775,7 @@ class ModuleDecoderImpl : public Decoder {
   ValueType consume_value_type(const WasmModule* module = nullptr) {
     auto [result, length] =
         value_type_reader::read_value_type<FullValidationTag>(
-            this, pc_,
-            module_->origin == kWasmOrigin ? enabled_features_
-                                           : WasmEnabledFeatures::None(),
-            detected_features_);
+            this, pc_, enabled_features_, detected_features_);
     value_type_reader::ValidateValueType<FullValidationTag>(
         this, pc_, module_.get(), result);
     if (ok() && module) value_type_reader::Populate(&result, module);
@@ -2722,10 +2790,7 @@ class ModuleDecoderImpl : public Decoder {
   HeapType consume_heap_type() {
     auto [heap_type, length] =
         value_type_reader::read_heap_type<FullValidationTag>(
-            this, pc_,
-            module_->origin == kWasmOrigin ? enabled_features_
-                                           : WasmEnabledFeatures::None(),
-            detected_features_);
+            this, pc_, enabled_features_, detected_features_);
 
     value_type_reader::ValidateHeapType<FullValidationTag>(
         this, pc_, module_.get(), heap_type);
@@ -2752,7 +2817,7 @@ class ModuleDecoderImpl : public Decoder {
     }
   }
 
-  const FunctionSig* consume_sig(Zone* zone) {
+  const FunctionSig* consume_sig() {
     if (tracer_) tracer_->NextLine();
     // Parse parameter types.
     uint32_t param_count =
@@ -2775,45 +2840,47 @@ class ModuleDecoderImpl : public Decoder {
     }
     // Now that we know the param count and the return count, we can allocate
     // the permanent storage.
-    ValueType* sig_storage =
-        zone->AllocateArray<ValueType>(param_count + return_count);
-    // Note: Returns come first in the signature storage.
-    std::copy_n(params.begin(), param_count, sig_storage + return_count);
+    FunctionSig::Builder sig_builder{&module_->signature_storage, return_count,
+                                     param_count};
+    for (ValueType t : params) sig_builder.AddParam(t);
     for (uint32_t i = 0; i < return_count; ++i) {
-      sig_storage[i] = consume_value_type();
+      sig_builder.AddReturn(consume_value_type());
       if (tracer_) tracer_->NextLineIfFull();
     }
     if (tracer_) tracer_->NextLineIfNonEmpty();
 
-    return zone->New<FunctionSig>(return_count, param_count, sig_storage);
+    return sig_builder.Get();
   }
 
-  const StructType* consume_struct(Zone* zone, bool is_descriptor,
-                                   bool is_shared) {
+  const StructType* consume_struct(bool is_descriptor, SharedFlag is_shared) {
     uint32_t field_count =
         consume_count(", field count", kV8MaxWasmStructFields);
-    if (failed()) return nullptr;
-    ValueType* fields = zone->AllocateArray<ValueType>(field_count);
-    bool* mutabilities = zone->AllocateArray<bool>(field_count);
+    if (V8_UNLIKELY(failed())) return nullptr;
+    ValueType* fields =
+        module_->signature_storage.AllocateArray<ValueType>(field_count);
+    bool* mutabilities =
+        module_->signature_storage.AllocateArray<bool>(field_count);
     for (uint32_t i = 0; ok() && i < field_count; ++i) {
       fields[i] = consume_storage_type();
       mutabilities[i] = consume_mutability();
       if (tracer_) tracer_->NextLine();
     }
-    if (failed()) return nullptr;
-    uint32_t* offsets = zone->AllocateArray<uint32_t>(field_count);
-    StructType* result = zone->New<StructType>(
+    if (V8_UNLIKELY(failed())) return nullptr;
+    uint32_t* offsets =
+        module_->signature_storage.AllocateArray<uint32_t>(field_count);
+    StructType* result = module_->signature_storage.New<StructType>(
         field_count, offsets, fields, mutabilities, is_descriptor, is_shared);
     result->InitializeOffsets();
     return result;
   }
 
-  const ArrayType* consume_array(Zone* zone) {
+  const ArrayType* consume_array(SharedFlag is_shared) {
     ValueType element_type = consume_storage_type();
     bool mutability = consume_mutability();
     if (tracer_) tracer_->NextLine();
-    if (failed()) return nullptr;
-    return zone->New<ArrayType>(element_type, mutability);
+    if (V8_UNLIKELY(failed())) return nullptr;
+    return module_->signature_storage.New<ArrayType>(element_type, mutability,
+                                                     is_shared);
   }
 
   // Consume the attribute field of an exception.
@@ -2821,7 +2888,7 @@ class ModuleDecoderImpl : public Decoder {
     const uint8_t* pos = pc_;
     uint32_t attribute = consume_u32v("exception attribute");
     if (tracer_) tracer_->Bytes(pos, static_cast<uint32_t>(pc_ - pos));
-    if (attribute != kExceptionAttribute) {
+    if (V8_UNLIKELY(attribute != kExceptionAttribute)) {
       errorf(pos, "exception attribute %u not supported", attribute);
       return 0;
     }
@@ -2848,17 +2915,17 @@ class ModuleDecoderImpl : public Decoder {
                                   kExpressionsAsElementsMask | kSharedFlag;
 
     uint32_t flag = consume_u32v("flag", tracer_);
-    if ((flag & kFullMask) != flag) {
+    if (V8_UNLIKELY((flag & kFullMask) != flag)) {
       errorf(pos, "illegal flag value %u", flag);
       return {};
     }
 
-    bool is_shared = flag & kSharedFlag;
-    if (is_shared && !enabled_features_.has_shared()) {
+    SharedFlag is_shared = SharedFlag(flag & kSharedFlag);
+    if (V8_UNLIKELY(is_shared && !enabled_features_.has_shared())) {
       errorf(pos, "illegal flag value %u", flag);
       return {};
     }
-    if (is_shared) {
+    if (V8_UNLIKELY(is_shared)) {
       // TODO(42204563): Support shared element segments.
       error(pos, "shared element segments are not supported yet.");
       return {};
@@ -2911,10 +2978,9 @@ class ModuleDecoderImpl : public Decoder {
       }
       offset = consume_init_expr(
           module_.get(),
-          module_->tables[table_index].is_table64() ? kWasmI64 : kWasmI32,
-          is_shared);
+          module_->tables[table_index].is_table64() ? kWasmI64 : kWasmI32);
       // Failed to parse offset initializer, return early.
-      if (failed()) return {};
+      if (V8_UNLIKELY(failed())) return {};
     }
 
     // Denotes an active segment without table index, type, or element kind.
@@ -2927,7 +2993,7 @@ class ModuleDecoderImpl : public Decoder {
       } else {
         if (tracer_) tracer_->Description(" element type:");
         type = consume_value_type(module_.get());
-        if (failed()) return {};
+        if (V8_UNLIKELY(failed())) return {};
       }
     } else {
       if (!backwards_compatible_mode) {
@@ -2978,7 +3044,7 @@ class ModuleDecoderImpl : public Decoder {
     const uint8_t* pos = pc();
     uint32_t flag = consume_u32v("flag", tracer_);
 
-    if (flag & ~0b1011) {
+    if (V8_UNLIKELY(flag & ~0b1011)) {
       errorf(pos, "illegal flag value %u", flag);
       return {};
     }
@@ -2994,14 +3060,14 @@ class ModuleDecoderImpl : public Decoder {
                                                           : "unknown");
     }
 
-    if (status_flag != SegmentFlags::kActiveNoIndex &&
-        status_flag != SegmentFlags::kPassive &&
-        status_flag != SegmentFlags::kActiveWithIndex) {
+    if (V8_UNLIKELY(status_flag != SegmentFlags::kActiveNoIndex &&
+                    status_flag != SegmentFlags::kPassive &&
+                    status_flag != SegmentFlags::kActiveWithIndex)) {
       errorf(pos, "illegal flag value %u", flag);
       return {};
     }
 
-    bool is_shared = flag & 0b1000;
+    SharedFlag is_shared = SharedFlag(flag & 0b1000);
 
     if (V8_UNLIKELY(is_shared && !enabled_features_.has_shared())) {
       errorf(pos, "illegal flag value %u.", flag);
@@ -3029,7 +3095,7 @@ class ModuleDecoderImpl : public Decoder {
 
     if (is_active) {
       size_t num_memories = module_->memories.size();
-      if (mem_index >= num_memories) {
+      if (V8_UNLIKELY(mem_index >= num_memories)) {
         errorf(pos,
                "invalid memory index %u for data section (having %zu memor%s)",
                mem_index, num_memories, num_memories == 1 ? "y" : "ies");
@@ -3037,7 +3103,7 @@ class ModuleDecoderImpl : public Decoder {
       }
       ValueType expected_type =
           module_->memories[mem_index].is_memory64() ? kWasmI64 : kWasmI32;
-      offset = consume_init_expr(module_.get(), expected_type, is_shared);
+      offset = consume_init_expr(module_.get(), expected_type);
     }
 
     return {is_active, is_shared, mem_index, offset};
@@ -3048,7 +3114,7 @@ class ModuleDecoderImpl : public Decoder {
     const uint8_t* initial_pc = pc();
     uint32_t index = consume_func_index(module, &func);
     if (tracer_) tracer_->NextLine();
-    if (failed()) return index;
+    if (V8_UNLIKELY(failed())) return index;
     DCHECK_NOT_NULL(func);
     DCHECK_EQ(index, func->func_index);
     ValueType entry_type =

@@ -208,7 +208,7 @@ struct ValueTypePair {
     {kStringViewIterCode, kWasmStringViewIter},    // --
 };
 
-class WasmModuleVerifyTest : public TestWithIsolateAndZone {
+class WasmModuleVerifyTest : public TestWithPlatform {
  public:
   WasmEnabledFeatures enabled_features_ = WasmEnabledFeatures::None();
 
@@ -225,13 +225,13 @@ class WasmModuleVerifyTest : public TestWithIsolateAndZone {
     WasmDetectedFeatures unused_detected_features;
     ModuleResult result =
         DecodeWasmModule(enabled_features_, base::VectorOf(temp, total), false,
-                         kWasmOrigin, &unused_detected_features);
+                         &unused_detected_features);
     delete[] temp;
     return result;
   }
   ModuleResult DecodeModuleNoHeader(base::Vector<const uint8_t> bytes) {
     WasmDetectedFeatures unused_detected_features;
-    return DecodeWasmModule(enabled_features_, bytes, false, kWasmOrigin,
+    return DecodeWasmModule(enabled_features_, bytes, false,
                             &unused_detected_features);
   }
 };
@@ -284,7 +284,7 @@ TEST_F(WasmModuleVerifyTest, OneGlobal) {
     const WasmGlobal* global = &result.value()->globals.back();
 
     EXPECT_EQ(kWasmI32, global->type);
-    EXPECT_EQ(0u, global->offset);
+    EXPECT_EQ(0u, global->index_in_buffer);
     EXPECT_FALSE(global->mutability);
   }
 
@@ -307,7 +307,7 @@ TEST_F(WasmModuleVerifyTest, S128Global) {
     EXPECT_OK(result);
     const WasmGlobal* global = &result.value()->globals.back();
     EXPECT_EQ(kWasmS128, global->type);
-    EXPECT_EQ(0u, global->offset);
+    EXPECT_EQ(0u, global->index_in_buffer);
     EXPECT_FALSE(global->mutability);
   }
 }
@@ -441,9 +441,11 @@ TEST_F(WasmModuleVerifyTest, ExactFuncRefGlobal) {
 
     ModuleTypeIndex index{0};
     ValueType null_type =
-        ValueType::RefNull(index, false, RefTypeKind::kFunction).AsExact();
+        ValueType::RefNull(index, SharedFlag{false}, RefTypeKind::kFunction)
+            .AsExact();
     ValueType non_null_type =
-        ValueType::Ref(index, false, RefTypeKind::kFunction).AsExact();
+        ValueType::Ref(index, SharedFlag{false}, RefTypeKind::kFunction)
+            .AsExact();
 
     const WasmGlobal* global = &result.value()->globals[0];
     EXPECT_EQ(null_type, global->type);
@@ -799,13 +801,13 @@ TEST_F(WasmModuleVerifyTest, TwoGlobals) {
     const WasmGlobal* g0 = &result.value()->globals[0];
 
     EXPECT_EQ(kWasmF32, g0->type);
-    EXPECT_EQ(0u, g0->offset);
+    EXPECT_EQ(0u, g0->index_in_buffer);
     EXPECT_FALSE(g0->mutability);
 
     const WasmGlobal* g1 = &result.value()->globals[1];
 
     EXPECT_EQ(kWasmF64, g1->type);
-    EXPECT_EQ(8u, g1->offset);
+    EXPECT_EQ(8u, g1->index_in_buffer);
     EXPECT_TRUE(g1->mutability);
   }
 
@@ -2118,8 +2120,9 @@ TEST_F(WasmModuleVerifyTest, TypedFunctionTable) {
 
   ModuleResult result = DecodeModule(base::ArrayVector(data));
   EXPECT_OK(result);
-  EXPECT_EQ(ValueType::RefNull(Idx{0}, false, RefTypeKind::kFunction),
-            result.value()->tables[0].type);
+  EXPECT_EQ(
+      ValueType::RefNull(Idx{0}, SharedFlag{false}, RefTypeKind::kFunction),
+      result.value()->tables[0].type);
 }
 
 TEST_F(WasmModuleVerifyTest, NullableTableIllegalInitializer) {
@@ -2174,8 +2177,9 @@ TEST_F(WasmModuleVerifyTest, TableWithInitializer) {
       SECTION(Code, ENTRY_COUNT(1), NOP_BODY)};
   ModuleResult result = DecodeModule(base::ArrayVector(data));
   EXPECT_OK(result);
-  EXPECT_EQ(ValueType::RefNull(Idx{0}, false, RefTypeKind::kFunction),
-            result.value()->tables[0].type);
+  EXPECT_EQ(
+      ValueType::RefNull(Idx{0}, SharedFlag{false}, RefTypeKind::kFunction),
+      result.value()->tables[0].type);
 }
 
 TEST_F(WasmModuleVerifyTest, NonNullableTable) {
@@ -2192,7 +2196,7 @@ TEST_F(WasmModuleVerifyTest, NonNullableTable) {
       SECTION(Code, ENTRY_COUNT(1), NOP_BODY)};
   ModuleResult result = DecodeModule(base::ArrayVector(data));
   EXPECT_OK(result);
-  EXPECT_EQ(ValueType::Ref(Idx{0}, false, RefTypeKind::kFunction),
+  EXPECT_EQ(ValueType::Ref(Idx{0}, SharedFlag{false}, RefTypeKind::kFunction),
             result.value()->tables[0].type);
 }
 
@@ -2211,7 +2215,6 @@ TEST_F(WasmModuleVerifyTest, NonNullableTableNoInitializer) {
 }
 
 TEST_F(WasmModuleVerifyTest, BranchHinting) {
-  WASM_FEATURE_SCOPE(branch_hinting);
   static const uint8_t data[] = {
       TYPE_SECTION(1, SIG_ENTRY_v_v), FUNCTION_SECTION(2, 0, 0),
       SECTION_BRANCH_HINTS(ENTRY_COUNT(2), 0 /*func_index*/, ENTRY_COUNT(1),
@@ -2233,7 +2236,6 @@ TEST_F(WasmModuleVerifyTest, BranchHinting) {
 }
 
 TEST_F(WasmModuleVerifyTest, BranchHintingBad) {
-  WASM_FEATURE_SCOPE(branch_hinting);
   {
     // Section is present but has no entries.
     static const uint8_t data[] = {
@@ -2549,10 +2551,12 @@ TEST_F(WasmModuleVerifyTest, InstructionFrequencies) {
   ModuleResult result = DecodeModule(base::ArrayVector(data));
   EXPECT_OK(result);
   InstructionFrequencies& frequencies = result.value()->instruction_frequencies;
-  EXPECT_EQ(3U, frequencies.size());
-  EXPECT_EQ(31U, frequencies.at({0, 5}));
-  EXPECT_EQ(31U, frequencies.at({0, 11}));
-  EXPECT_EQ(32U, frequencies.at({1, 1}));
+  EXPECT_EQ(2U, frequencies.size());
+  EXPECT_EQ(2U, frequencies.at(0).size());
+  EXPECT_EQ((std::make_pair(uint32_t{5}, uint8_t{31})), frequencies.at(0)[0]);
+  EXPECT_EQ((std::make_pair(uint32_t{11}, uint8_t{31})), frequencies.at(0)[1]);
+  EXPECT_EQ(1U, frequencies.at(1).size());
+  EXPECT_EQ((std::make_pair(uint32_t{1}, uint8_t{32})), frequencies.at(1)[0]);
 }
 
 TEST_F(WasmModuleVerifyTest, InstructionFrequenciesOutOfOrderFunctions) {
@@ -2646,7 +2650,8 @@ TEST_F(WasmModuleVerifyTest, InstructionFrequenciesHintLengthGreaterThanOne) {
   EXPECT_OK(result);
   InstructionFrequencies& frequencies = result.value()->instruction_frequencies;
   EXPECT_EQ(1U, frequencies.size());
-  EXPECT_EQ(31U, frequencies.at({0, 11}));
+  EXPECT_EQ(1U, frequencies.at(0).size());
+  EXPECT_EQ((std::make_pair(uint32_t{11}, uint8_t{31})), frequencies.at(0)[0]);
 }
 
 TEST_F(WasmModuleVerifyTest, InstructionFrequenciesHintLengthZero) {
@@ -2736,22 +2741,29 @@ TEST_F(WasmModuleVerifyTest, CallTargets) {
   ModuleResult result = DecodeModule(base::ArrayVector(data));
   EXPECT_OK(result);
   CallTargets& targets = result.value()->call_targets;
-  EXPECT_EQ(3U, targets.size());
+  EXPECT_EQ(2U, targets.size());
 
-  CallTargetVector& elements0 = targets.at({0, 10});
-  EXPECT_EQ(1U, elements0.size());
-  EXPECT_EQ((CallTarget{0, 99}), elements0[0]);
+  EXPECT_EQ(2U, targets.at(0).size());
 
-  CallTargetVector& elements1 = targets.at({0, 20});
-  EXPECT_EQ(2U, elements1.size());
-  EXPECT_EQ((CallTarget{128, 50}), elements1[0]);
-  EXPECT_EQ((CallTarget{500'000, 40}), elements1[1]);
+  std::pair<uint32_t, CallTargetVector>& elements0 = targets.at(0)[0];
+  EXPECT_EQ(10U, elements0.first);
+  EXPECT_EQ(1U, elements0.second.size());
+  EXPECT_EQ((CallTarget{0, 99}), elements0.second[0]);
 
-  CallTargetVector& elements2 = targets.at({1, 30});
-  EXPECT_EQ(3U, elements2.size());
-  EXPECT_EQ((CallTarget{0, 10}), elements2[0]);
-  EXPECT_EQ((CallTarget{1, 20}), elements2[1]);
-  EXPECT_EQ((CallTarget{2, 30}), elements2[2]);
+  std::pair<uint32_t, CallTargetVector>& elements1 = targets.at(0)[1];
+  EXPECT_EQ(20U, elements1.first);
+  EXPECT_EQ(2U, elements1.second.size());
+  EXPECT_EQ((CallTarget{128, 50}), elements1.second[0]);
+  EXPECT_EQ((CallTarget{500'000, 40}), elements1.second[1]);
+
+  EXPECT_EQ(1U, targets.at(1).size());
+
+  std::pair<uint32_t, CallTargetVector>& elements2 = targets.at(1)[0];
+  EXPECT_EQ(30U, elements2.first);
+  EXPECT_EQ(3U, elements2.second.size());
+  EXPECT_EQ((CallTarget{0, 10}), elements2.second[0]);
+  EXPECT_EQ((CallTarget{1, 20}), elements2.second[1]);
+  EXPECT_EQ((CallTarget{2, 30}), elements2.second[2]);
 }
 
 TEST_F(WasmModuleVerifyTest, CallTargetsFunctionIndexOverflows) {
@@ -2843,22 +2855,24 @@ TEST_F(WasmModuleVerifyTest, CallTargetsSumOfPercentagesOver100) {
   EXPECT_EQ(0U, targets.size());
 }
 
-class WasmSignatureDecodeTest : public TestWithZone {
+class WasmSignatureDecodeTest : public TestWithPlatform {
  public:
   WasmEnabledFeatures enabled_features_ = WasmEnabledFeatures::None();
 
-  const FunctionSig* DecodeSig(base::Vector<const uint8_t> bytes) {
-    Result<const FunctionSig*> res =
-        DecodeWasmSignatureForTesting(enabled_features_, zone(), bytes);
+  std::pair<WasmModuleSignatureStorage, const FunctionSig*> DecodeSig(
+      base::Vector<const uint8_t> bytes) {
+    Result<std::pair<WasmModuleSignatureStorage, const FunctionSig*>> res =
+        DecodeWasmSignatureForTesting(enabled_features_, bytes);
     EXPECT_TRUE(res.ok()) << res.error().message() << " at offset "
                           << res.error().offset();
-    return res.ok() ? res.value() : nullptr;
+    if (res.ok()) return std::move(res).value();
+    return {};
   }
 
   V8_NODISCARD testing::AssertionResult DecodeSigError(
       base::Vector<const uint8_t> bytes) {
-    Result<const FunctionSig*> res =
-        DecodeWasmSignatureForTesting(enabled_features_, zone(), bytes);
+    Result<std::pair<WasmModuleSignatureStorage, const FunctionSig*>> res =
+        DecodeWasmSignatureForTesting(enabled_features_, bytes);
     if (res.ok()) {
       return testing::AssertionFailure() << "unexpected valid signature";
     }
@@ -2868,9 +2882,7 @@ class WasmSignatureDecodeTest : public TestWithZone {
 
 TEST_F(WasmSignatureDecodeTest, Ok_v_v) {
   static const uint8_t data[] = {SIG_ENTRY_v_v};
-  v8::internal::AccountingAllocator allocator;
-  Zone zone(&allocator, ZONE_NAME);
-  const FunctionSig* sig = DecodeSig(base::ArrayVector(data));
+  auto [storage, sig] = DecodeSig(base::ArrayVector(data));
 
   ASSERT_TRUE(sig != nullptr);
   EXPECT_EQ(0u, sig->parameter_count());
@@ -2879,12 +2891,11 @@ TEST_F(WasmSignatureDecodeTest, Ok_v_v) {
 
 TEST_F(WasmSignatureDecodeTest, Ok_t_v) {
   WASM_FEATURE_SCOPE(stringref);
-  WASM_FEATURE_SCOPE(exnref);
   WASM_FEATURE_SCOPE(wasmfx);
   for (size_t i = 0; i < arraysize(kValueTypes); i++) {
     ValueTypePair ret_type = kValueTypes[i];
     const uint8_t data[] = {SIG_ENTRY_x(ret_type.code)};
-    const FunctionSig* sig = DecodeSig(base::ArrayVector(data));
+    auto [storage, sig] = DecodeSig(base::ArrayVector(data));
 
     SCOPED_TRACE("Return type " + ret_type.type.name());
     ASSERT_TRUE(sig != nullptr);
@@ -2896,12 +2907,11 @@ TEST_F(WasmSignatureDecodeTest, Ok_t_v) {
 
 TEST_F(WasmSignatureDecodeTest, Ok_v_t) {
   WASM_FEATURE_SCOPE(stringref);
-  WASM_FEATURE_SCOPE(exnref);
   WASM_FEATURE_SCOPE(wasmfx);
   for (size_t i = 0; i < arraysize(kValueTypes); i++) {
     ValueTypePair param_type = kValueTypes[i];
     const uint8_t data[] = {SIG_ENTRY_v_x(param_type.code)};
-    const FunctionSig* sig = DecodeSig(base::ArrayVector(data));
+    auto [storage, sig] = DecodeSig(base::ArrayVector(data));
 
     SCOPED_TRACE("Param type " + param_type.type.name());
     ASSERT_TRUE(sig != nullptr);
@@ -2913,14 +2923,13 @@ TEST_F(WasmSignatureDecodeTest, Ok_v_t) {
 
 TEST_F(WasmSignatureDecodeTest, Ok_t_t) {
   WASM_FEATURE_SCOPE(stringref);
-  WASM_FEATURE_SCOPE(exnref);
   WASM_FEATURE_SCOPE(wasmfx);
   for (size_t i = 0; i < arraysize(kValueTypes); i++) {
     ValueTypePair ret_type = kValueTypes[i];
     for (size_t j = 0; j < arraysize(kValueTypes); j++) {
       ValueTypePair param_type = kValueTypes[j];
       const uint8_t data[] = {SIG_ENTRY_x_x(ret_type.code, param_type.code)};
-      const FunctionSig* sig = DecodeSig(base::ArrayVector(data));
+      auto [storage, sig] = DecodeSig(base::ArrayVector(data));
 
       SCOPED_TRACE("Param type " + param_type.type.name());
       ASSERT_TRUE(sig != nullptr);
@@ -2934,7 +2943,6 @@ TEST_F(WasmSignatureDecodeTest, Ok_t_t) {
 
 TEST_F(WasmSignatureDecodeTest, Ok_i_tt) {
   WASM_FEATURE_SCOPE(stringref);
-  WASM_FEATURE_SCOPE(exnref);
   WASM_FEATURE_SCOPE(wasmfx);
   for (size_t i = 0; i < arraysize(kValueTypes); i++) {
     ValueTypePair p0_type = kValueTypes[i];
@@ -2942,7 +2950,7 @@ TEST_F(WasmSignatureDecodeTest, Ok_i_tt) {
       ValueTypePair p1_type = kValueTypes[j];
       const uint8_t data[] = {
           SIG_ENTRY_x_xx(kI32Code, p0_type.code, p1_type.code)};
-      const FunctionSig* sig = DecodeSig(base::ArrayVector(data));
+      auto [storage, sig] = DecodeSig(base::ArrayVector(data));
 
       SCOPED_TRACE("Signature i32(" + p0_type.type.name() + ", " +
                    p1_type.type.name() + ")");
@@ -2957,7 +2965,6 @@ TEST_F(WasmSignatureDecodeTest, Ok_i_tt) {
 
 TEST_F(WasmSignatureDecodeTest, Ok_tt_tt) {
   WASM_FEATURE_SCOPE(stringref);
-  WASM_FEATURE_SCOPE(exnref);
   WASM_FEATURE_SCOPE(wasmfx);
   for (size_t i = 0; i < arraysize(kValueTypes); i++) {
     ValueTypePair p0_type = kValueTypes[i];
@@ -2965,7 +2972,7 @@ TEST_F(WasmSignatureDecodeTest, Ok_tt_tt) {
       ValueTypePair p1_type = kValueTypes[j];
       const uint8_t data[] = {SIG_ENTRY_xx_xx(p0_type.code, p1_type.code,
                                               p0_type.code, p1_type.code)};
-      const FunctionSig* sig = DecodeSig(base::ArrayVector(data));
+      auto [storage, sig] = DecodeSig(base::ArrayVector(data));
 
       SCOPED_TRACE("p0 = " + p0_type.type.name() +
                    ", p1 = " + p1_type.type.name());
@@ -2986,7 +2993,7 @@ TEST_F(WasmSignatureDecodeTest, Simd) {
     EXPECT_TRUE(DecodeSigError(base::ArrayVector(data)))
         << "Type S128 should not be allowed on this hardware";
   } else {
-    const FunctionSig* sig = DecodeSig(base::ArrayVector(data));
+    auto [storage, sig] = DecodeSig(base::ArrayVector(data));
     ASSERT_TRUE(sig != nullptr);
     EXPECT_EQ(0u, sig->parameter_count());
     EXPECT_EQ(1u, sig->return_count());
@@ -3045,46 +3052,6 @@ TEST_F(WasmSignatureDecodeTest, Fail_invalid_param_type1) {
 TEST_F(WasmSignatureDecodeTest, Fail_invalid_param_type2) {
   static const uint8_t data[] = {SIG_ENTRY_x_xx(kI32Code, kI32Code, kVoidCode)};
   EXPECT_TRUE(DecodeSigError(base::ArrayVector(data)));
-}
-
-class WasmFunctionVerifyTest : public TestWithIsolateAndZone {
- public:
-  FunctionResult DecodeWasmFunction(
-      ModuleWireBytes wire_bytes, const WasmModule* module,
-      base::Vector<const uint8_t> function_bytes) {
-    return DecodeWasmFunctionForTesting(WasmEnabledFeatures::All(), zone(),
-                                        wire_bytes, module, function_bytes);
-  }
-};
-
-TEST_F(WasmFunctionVerifyTest, Ok_v_v_empty) {
-  static const uint8_t data[] = {
-      SIG_ENTRY_v_v,  // signature entry
-      4,              // locals
-      3,
-      kI32Code,  // --
-      4,
-      kI64Code,  // --
-      5,
-      kF32Code,  // --
-      6,
-      kF64Code,  // --
-      kExprEnd   // body
-  };
-
-  WasmModule module;
-  FunctionResult result =
-      DecodeWasmFunction(ModuleWireBytes({}), &module, base::ArrayVector(data));
-  EXPECT_OK(result);
-
-  if (result.value() && result.ok()) {
-    WasmFunction* function = result.value().get();
-    EXPECT_EQ(0u, function->sig->parameter_count());
-    EXPECT_EQ(0u, function->sig->return_count());
-    EXPECT_EQ(COUNT_ARGS(SIG_ENTRY_v_v), function->code.offset());
-    EXPECT_EQ(sizeof(data), function->code.end_offset());
-    // TODO(titzer): verify encoding of local declarations
-  }
 }
 
 TEST_F(WasmModuleVerifyTest, SectionWithoutNameLength) {
@@ -3202,7 +3169,7 @@ TEST_F(WasmModuleVerifyTest, UnknownSectionSkipped) {
   const WasmGlobal* global = &result.value()->globals.back();
 
   EXPECT_EQ(kWasmI32, global->type);
-  EXPECT_EQ(0u, global->offset);
+  EXPECT_EQ(0u, global->index_in_buffer);
 }
 
 TEST_F(WasmModuleVerifyTest, ImportTable_empty) {
@@ -3657,7 +3624,7 @@ TEST_F(WasmModuleVerifyTest, Section_Name_No_UTF8) {
   EXPECT_FAILURE(data);
 }
 
-class WasmModuleCustomSectionTest : public TestWithIsolateAndZone {
+class WasmModuleCustomSectionTest : public TestWithPlatform {
  public:
   void CheckSections(base::Vector<const uint8_t> wire_bytes,
                      const CustomSectionOffset* expected, size_t num_expected) {
@@ -4051,7 +4018,8 @@ TEST_F(WasmModuleVerifyTest, OutOfBoundsTypeInGlobal) {
 }
 
 TEST_F(WasmModuleVerifyTest, OutOfBoundsTypeInType) {
-  ValueType oob = ValueType::Ref(Idx{1}, false, RefTypeKind::kStruct);
+  ValueType oob =
+      ValueType::Ref(Idx{1}, SharedFlag{false}, RefTypeKind::kStruct);
   static const uint8_t data[] = {SECTION(
       Type, ENTRY_COUNT(1),
       WASM_STRUCT_DEF(FIELD_COUNT(1), STRUCT_FIELD(WASM_REF_TYPE(oob), true)))};
@@ -4060,7 +4028,8 @@ TEST_F(WasmModuleVerifyTest, OutOfBoundsTypeInType) {
 }
 
 TEST_F(WasmModuleVerifyTest, RecursiveTypeOutsideRecursiveGroup) {
-  ValueType struct0 = ValueType::Ref(Idx{0}, false, RefTypeKind::kStruct);
+  ValueType struct0 =
+      ValueType::Ref(Idx{0}, SharedFlag{false}, RefTypeKind::kStruct);
   static const uint8_t data[] = {
       SECTION(Type, ENTRY_COUNT(1),
               WASM_STRUCT_DEF(FIELD_COUNT(1),
@@ -4146,8 +4115,7 @@ TEST_F(WasmModuleVerifyTest, InvalidSharedType) {
 
   ModuleResult result = DecodeModule(base::ArrayVector(data));
 
-  EXPECT_NOT_OK(
-      result, "invalid heap type 0x65, enable with --experimental-wasm-shared");
+  EXPECT_NOT_OK(result, "invalid heap type 0x65, enable with --wasm-shared");
 }
 
 TEST_F(WasmModuleVerifyTest, InvalidSharedGlobal) {
@@ -4174,11 +4142,18 @@ TEST_F(WasmModuleVerifyTest, ContTypesBasic) {
 
 TEST_F(WasmModuleVerifyTest, ContTypesNonFunc) {
   WASM_FEATURE_SCOPE(wasmfx);
+  WASM_FEATURE_SCOPE(custom_descriptors);
   // Invalid cont type definition: must reference a function type
   static const uint8_t bad_cont_group[] = {SECTION(
       Type, ENTRY_COUNT(2), WASM_STRUCT_DEF(FIELD_COUNT(0)), CONT_ENTRY(0))};
 
   EXPECT_FAILURE(bad_cont_group);
+
+  // 'exact' prefix is not allowed in a cont type definition.
+  static const uint8_t exact_cont_group[] = {SECTION(
+      Type, ENTRY_COUNT(2), SIG_ENTRY_v_v, kWasmContTypeCode, kExactCode, 0)};
+  EXPECT_FAILURE_WITH_MSG(exact_cont_group,
+                          "cont type must refer to a signature index");
 }
 
 TEST_F(WasmModuleVerifyTest, ContTypesSubtype) {

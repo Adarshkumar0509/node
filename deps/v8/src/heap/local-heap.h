@@ -7,11 +7,13 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 
 #if V8_OS_DARWIN
 #include "pthread.h"
 #endif
 
+#include "include/v8-isolate.h"
 #include "src/base/logging.h"
 #include "src/base/macros.h"
 #include "src/base/platform/condition-variable.h"
@@ -30,7 +32,7 @@ namespace internal {
 class Heap;
 class LocalHandles;
 class MarkingBarrier;
-class MutablePageMetadata;
+class MutablePage;
 class Safepoint;
 
 // Do not use this variable directly, use LocalHeap::Current() instead.
@@ -51,9 +53,13 @@ class V8_EXPORT_PRIVATE LocalHeap {
  public:
   using GCEpilogueCallback = void(void*);
 
+  // The parameter `stack_start` is only used for stack-allocated instances,
+  // where `kind == ThreadKind::kBackground`.
   explicit LocalHeap(
       Heap* heap, ThreadKind kind,
-      std::unique_ptr<PersistentHandles> persistent_handles = nullptr);
+      std::unique_ptr<PersistentHandles> persistent_handles = nullptr,
+      v8::base::Stack::StackSlot stack_start =
+          v8::base::Stack::GetCurrentFrameAddress());
   ~LocalHeap();
 
   // Frequently invoked by local thread to check whether safepoint was requested
@@ -157,12 +163,10 @@ class V8_EXPORT_PRIVATE LocalHeap {
   // Mark/Unmark all LABs except for new and shared space. Use for black
   // allocation.
   void MarkLinearAllocationAreasBlack();
-  void UnmarkLinearAllocationsArea();
 
   // Mark/Unmark linear allocation areas in shared heap black. Used for black
   // allocation.
   void MarkSharedLinearAllocationAreasBlack();
-  void UnmarkSharedLinearAllocationsArea();
 
   // Free all LABs and reset free-lists except for the new and shared space.
   // Used on black allocation.
@@ -234,12 +238,11 @@ class V8_EXPORT_PRIVATE LocalHeap {
                                  GCCallbacksInSafepoint::GCType::kAll);
   void RemoveGCEpilogueCallback(GCEpilogueCallback* callback, void* data);
 
-  // Weakens StrongDescriptorArray objects into regular DescriptorArray objects.
-  void WeakenDescriptorArrays(
-      GlobalHandleVector<DescriptorArray> strong_descriptor_arrays);
-
   // Used to make SetupMainThread() available to unit tests.
   void SetUpMainThreadForTesting();
+
+  void BoostPriority();
+  void ResetPriority();
 
   // Execute the callback while the local heap is parked. All threads must
   // always park via these methods, not directly with `ParkedScope`.
@@ -419,6 +422,7 @@ class V8_EXPORT_PRIVATE LocalHeap {
   std::unique_ptr<LocalHandles> handles_;
   std::unique_ptr<PersistentHandles> persistent_handles_;
   std::unique_ptr<MarkingBarrier> marking_barrier_;
+  std::unique_ptr<ScopedBoostablePriority> boostable_priority_;
 
   GCCallbacksInSafepoint gc_epilogue_callbacks_;
   base::SmallVector<GCRootsProvider*, 4> roots_providers_;
@@ -429,6 +433,9 @@ class V8_EXPORT_PRIVATE LocalHeap {
 
   // Stack information for the thread using this local heap.
   ::heap::base::Stack stack_;
+  CPPGC_STACK_ALLOCATED_IGNORE(
+      "Only emplaced for stack-allocated background LocalHeaps")
+  std::optional<StackStartScope> stack_start_scope_;
 
 #if V8_VERIFY_WRITE_BARRIERS
   Address write_barrier_mode_for_object_ = kNullAddress;

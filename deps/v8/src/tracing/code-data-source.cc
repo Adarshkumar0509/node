@@ -4,9 +4,6 @@
 
 #include "src/tracing/code-data-source.h"
 
-#include "protos/perfetto/common/data_source_descriptor.gen.h"
-#include "protos/perfetto/config/chrome/v8_config.gen.h"
-#include "protos/perfetto/trace/chrome/v8.pbzero.h"
 #include "src/execution/isolate.h"
 #include "src/handles/handles.h"
 #include "src/heap/code-range.h"
@@ -15,6 +12,7 @@
 #include "src/objects/shared-function-info.h"
 #include "src/objects/string-inl.h"
 #include "src/tracing/perfetto-logger.h"
+#include "src/tracing/perfetto-sdk.h"
 #include "src/tracing/perfetto-utils.h"
 
 #if V8_ENABLE_WEBASSEMBLY
@@ -36,12 +34,11 @@ using ::perfetto::protos::pbzero::TracePacket;
 using ::protozero::ConstChars;
 
 InternedV8JsScript::Type GetJsScriptType(Tagged<Script> script) {
-  if (script->compilation_type() == Script::CompilationType::kEval) {
+  if (script->has_eval_origin()) {
     return InternedV8JsScript::TYPE_EVAL;
   }
 
-  // TODO(carlscab): Camillo to extend the Script::Type enum. compilation_type
-  // will no longer be needed.
+  // TODO(carlscab): Camillo to extend the Script::Type enum.
 
   switch (script->type()) {
     case Script::Type::kNative:
@@ -52,11 +49,13 @@ InternedV8JsScript::Type GetJsScriptType(Tagged<Script> script) {
       return InternedV8JsScript::TYPE_NORMAL;
 #if V8_ENABLE_WEBASSEMBLY
     case Script::Type::kWasm:
-      UNREACHABLE();
+      // Hit for JS-to-Wasm or Wasm-to-JS wrappers.
+      return InternedV8JsScript::TYPE_UNKNOWN;
 #endif  // V8_ENABLE_WEBASSEMBLY
     case Script::Type::kInspector:
       return InternedV8JsScript::TYPE_INSPECTOR;
   }
+  UNREACHABLE();
 }
 
 InternedV8JsFunction::Kind GetJsFunctionKind(FunctionKind kind) {
@@ -110,8 +109,10 @@ InternedV8JsFunction::Kind GetJsFunctionKind(FunctionKind kind) {
     case FunctionKind::kStaticConciseMethod:
       return InternedV8JsFunction::KIND_STATIC_CONCISE_METHOD;
     case FunctionKind::kClassMembersInitializerFunction:
+    case FunctionKind::kClassMembersInitializerFunctionPrecededByStatic:
       return InternedV8JsFunction::KIND_CLASS_MEMBERS_INITIALIZER_FUNCTION;
     case FunctionKind::kClassStaticInitializerFunction:
+    case FunctionKind::kClassStaticInitializerFunctionPrecededByMember:
       return InternedV8JsFunction::KIND_CLASS_STATIC_INITIALIZER_FUNCTION;
     case FunctionKind::kInvalid:
       return InternedV8JsFunction::KIND_INVALID;
@@ -140,8 +141,9 @@ void CodeDataSourceIncrementalState::FlushInternedData(
   serialized_interned_data_.Reset();
 }
 
-uint64_t CodeDataSourceIncrementalState::InternIsolate(Isolate& isolate) {
-  auto [it, was_inserted] = isolates_.emplace(isolate.id(), next_isolate_iid());
+uint64_t CodeDataSourceIncrementalState::InternIsolate(Isolate* isolate) {
+  auto [it, was_inserted] =
+      isolates_.emplace(isolate->id(), next_isolate_iid());
   uint64_t iid = it->second;
   if (!was_inserted) {
     return iid;
@@ -149,12 +151,13 @@ uint64_t CodeDataSourceIncrementalState::InternIsolate(Isolate& isolate) {
 
   auto* isolate_proto = serialized_interned_data_->add_v8_isolate();
   isolate_proto->set_iid(iid);
-  isolate_proto->set_isolate_id(isolate.id());
+  isolate_proto->set_isolate_id(isolate->id());
   isolate_proto->set_pid(base::OS::GetCurrentProcessId());
   isolate_proto->set_embedded_blob_code_start_address(
-      reinterpret_cast<uint64_t>(isolate.embedded_blob_code()));
-  isolate_proto->set_embedded_blob_code_size(isolate.embedded_blob_code_size());
-  if (auto* code_range = isolate.heap()->code_range(); code_range != nullptr) {
+      reinterpret_cast<uint64_t>(isolate->embedded_blob_code()));
+  isolate_proto->set_embedded_blob_code_size(
+      isolate->embedded_blob_code_size());
+  if (auto* code_range = isolate->heap()->code_range(); code_range != nullptr) {
     auto* v8_code_range = isolate_proto->set_code_range();
     v8_code_range->set_base_address(code_range->base());
     v8_code_range->set_size(code_range->size());
@@ -172,10 +175,10 @@ uint64_t CodeDataSourceIncrementalState::InternIsolate(Isolate& isolate) {
   return iid;
 }
 
-uint64_t CodeDataSourceIncrementalState::InternJsScript(Isolate& isolate,
+uint64_t CodeDataSourceIncrementalState::InternJsScript(Isolate* isolate,
                                                         Tagged<Script> script) {
   auto [it, was_inserted] = scripts_.emplace(
-      CodeDataSourceIncrementalState::ScriptUniqueId{isolate.id(),
+      CodeDataSourceIncrementalState::ScriptUniqueId{isolate->id(),
                                                      script->id()},
       next_script_iid());
   uint64_t iid = it->second;
@@ -200,10 +203,13 @@ uint64_t CodeDataSourceIncrementalState::InternJsScript(Isolate& isolate,
 }
 
 uint64_t CodeDataSourceIncrementalState::InternJsFunction(
-    Isolate& isolate, DirectHandle<SharedFunctionInfo> info,
+    Isolate* isolate, DirectHandle<SharedFunctionInfo> info,
     uint64_t v8_js_script_iid, int line_num, int column_num) {
+  // Some callers already have a `DisallowGarbageCollection` scope open, hence
+  // we should never allocate in this method.
+  DisallowGarbageCollection no_gc;
   DirectHandle<String> function_name =
-      SharedFunctionInfo::DebugName(&isolate, info);
+      SharedFunctionInfo::DebugName(isolate, info, AllowAllocation{false});
   uint64_t v8_js_function_name_iid = InternJsFunctionName(*function_name);
 
   auto [it, was_inserted] = functions_.emplace(
@@ -234,10 +240,10 @@ uint64_t CodeDataSourceIncrementalState::InternJsFunction(
 
 #if V8_ENABLE_WEBASSEMBLY
 uint64_t CodeDataSourceIncrementalState::InternWasmScript(
-    Isolate& isolate, int script_id, std::string_view url,
+    Isolate* isolate, int script_id, std::string_view url,
     wasm::NativeModule* native_module) {
   auto [it, was_inserted] = scripts_.emplace(
-      CodeDataSourceIncrementalState::ScriptUniqueId{isolate.id(), script_id},
+      CodeDataSourceIncrementalState::ScriptUniqueId{isolate->id(), script_id},
       next_script_iid());
   uint64_t iid = it->second;
   if (!was_inserted) {

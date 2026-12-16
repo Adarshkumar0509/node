@@ -6,6 +6,7 @@
 
 #include <optional>
 
+#include "src/base/strong-alias.h"
 #include "src/builtins/builtins-constructor-gen.h"
 #include "src/builtins/builtins-constructor.h"
 #include "src/builtins/builtins-iterator-gen.h"
@@ -42,15 +43,17 @@ void ArrayBuiltinsAssembler::TypedArrayMapResultGenerator() {
   TNode<JSTypedArray> original_array = CAST(o());
   const char* method_name = "%TypedArray%.prototype.map";
 
-  TNode<JSTypedArray> a = TypedArraySpeciesCreateByLength(
-      context(), method_name, original_array, len());
+  TNode<JSTypedArray> a =
+      TypedArraySpeciesCreateByLength(context(), method_name, original_array,
+                                      len(), TypedArrayAccessMode::kWrite);
   // In the Spec and our current implementation, the length check is already
   // performed in TypedArraySpeciesCreate.
 #ifdef DEBUG
   Label detached_or_out_of_bounds(this), done(this);
-  CSA_DCHECK(this, UintPtrLessThanOrEqual(
-                       len(), LoadJSTypedArrayLengthAndCheckDetached(
-                                  a, &detached_or_out_of_bounds)));
+  CSA_DCHECK(this,
+             UintPtrLessThanOrEqual(len(), LoadJSTypedArrayLengthAndValidate(
+                                               a, TypedArrayAccessMode::kWrite,
+                                               &detached_or_out_of_bounds)));
   Goto(&done);
   BIND(&detached_or_out_of_bounds);
   Unreachable();
@@ -64,23 +67,23 @@ void ArrayBuiltinsAssembler::TypedArrayMapResultGenerator() {
   a_ = a;
 }
 
-// See tc39.github.io/ecma262/#sec-%typedarray%.prototype.map.
+// See https://tc39.es/ecma262/#sec-%typedarray%.prototype.map.
 TNode<JSAny> ArrayBuiltinsAssembler::TypedArrayMapProcessor(
     TNode<Object> k_value, TNode<UintPtrT> k) {
   // 7c. Let mapped_value be ? Call(callbackfn, T, « kValue, k, O »).
   TNode<Number> k_number = ChangeUintPtrToTagged(k);
   TNode<JSAny> mapped_value =
       Call(context(), callbackfn(), this_arg(), k_value, k_number, o());
-  Label fast(this), slow(this), done(this), detached(this, Label::kDeferred);
+  Label fast(this), slow(this), done(this), bailout(this, Label::kDeferred);
 
   // 7d. Perform ? Set(A, Pk, mapped_value, true).
   // Since we know that A is a TypedArray, this always ends up in
-  // #sec-integer-indexed-exotic-objects-set-p-v-receiver and then
-  // tc39.github.io/ecma262/#sec-integerindexedelementset .
+  // https://tc39.es/ecma262/#sec-integer-indexed-exotic-objects-set-p-v-receiver
+  // and then https://tc39.es/ecma262/#sec-integerindexedelementset .
   Branch(fast_typed_array_target_, &fast, &slow);
 
   BIND(&fast);
-  // #sec-integerindexedelementset
+  // https://tc39.es/ecma262/#sec-integerindexedelementset
   // 2. If arrayTypeName is "BigUint64Array" or "BigInt64Array", let
   // numValue be ? ToBigInt(v).
   // 3. Otherwise, let numValue be ? ToNumber(value).
@@ -91,8 +94,6 @@ TNode<JSAny> ArrayBuiltinsAssembler::TypedArrayMapProcessor(
     num_value = ToNumber_Inline(context(), mapped_value);
   }
 
-  // The only way how this can bailout is because of a detached or out of bounds
-  // buffer.
   // TODO(v8:4153): Consider checking IsDetachedBuffer() and calling
   // TypedArrayBuiltinsAssembler::StoreJSTypedArrayElementFromNumeric() here
   // instead to avoid converting k_number back to UintPtrT.
@@ -100,8 +101,11 @@ TNode<JSAny> ArrayBuiltinsAssembler::TypedArrayMapProcessor(
   // Using source_elements_kind_ (not "target elements kind") is correct here,
   // because the fast branch is taken only when the source and the target
   // elements kinds match.
+
+  // This can bailout if ValidateArray with kWrite fails (i.e., on a detached,
+  // out of bounds, or immutable buffer).
   EmitElementStore(CAST(a()), k_number, num_value, source_elements_kind_,
-                   KeyedAccessStoreMode::kInBounds, &detached, context());
+                   KeyedAccessStoreMode::kInBounds, &bailout, context());
   Goto(&done);
 
   BIND(&slow);
@@ -110,10 +114,9 @@ TNode<JSAny> ArrayBuiltinsAssembler::TypedArrayMapProcessor(
     Goto(&done);
   }
 
-  BIND(&detached);
-  // tc39.github.io/ecma262/#sec-integerindexedelementset
-  // 8. If IsDetachedBuffer(buffer) is true, throw a TypeError exception.
-  ThrowTypeError(context_, MessageTemplate::kDetachedOperation, name_);
+  BIND(&bailout);
+  ThrowTypeError(
+      context_, MessageTemplate::kTypedArrayValidateWriteErrorOperation, name_);
 
   BIND(&done);
   return a();
@@ -143,7 +146,7 @@ void ArrayBuiltinsAssembler::GenerateIteratingTypedArrayBuiltinBody(
     const CallResultProcessor& processor, ForEachDirection direction) {
   name_ = name;
 
-  // ValidateTypedArray: tc39.github.io/ecma262/#sec-validatetypedarray
+  // ValidateTypedArray: https://tc39.es/ecma262/#sec-validatetypedarray
 
   Label throw_not_typed_array(this, Label::kDeferred);
 
@@ -155,7 +158,8 @@ void ArrayBuiltinsAssembler::GenerateIteratingTypedArrayBuiltinBody(
   o_ = typed_array;
 
   Label throw_detached(this, Label::kDeferred);
-  len_ = LoadJSTypedArrayLengthAndCheckDetached(typed_array, &throw_detached);
+  len_ = LoadJSTypedArrayLengthAndValidate(
+      typed_array, TypedArrayAccessMode::kRead, &throw_detached);
 
   Label throw_not_callable(this, Label::kDeferred);
   Label distinguish_types(this);
@@ -170,7 +174,8 @@ void ArrayBuiltinsAssembler::GenerateIteratingTypedArrayBuiltinBody(
   ThrowTypeError(context_, MessageTemplate::kCalledNonCallable, callbackfn_);
 
   BIND(&throw_detached);
-  ThrowTypeError(context_, MessageTemplate::kDetachedOperation, name_);
+  ThrowTypeError(context_, MessageTemplate::kTypedArrayValidateErrorOperation,
+                 name_);
 
   Label unexpected_instance_type(this);
   BIND(&unexpected_instance_type);
@@ -265,7 +270,7 @@ void ArrayBuiltinsAssembler::VisitAllTypedArrayElements(
           a_ = processor(this, value.value(), index);
         }
       },
-      incr, LoopUnrollingMode::kNo, advance_mode);
+      incr, kNoLoopUnrolling, advance_mode);
 }
 
 TF_BUILTIN(ArrayPrototypePop, CodeStubAssembler) {
@@ -292,8 +297,8 @@ TF_BUILTIN(ArrayPrototypePop, CodeStubAssembler) {
   {
     TNode<JSArray> array_receiver = CAST(receiver);
     CSA_DCHECK(this, TaggedIsPositiveSmi(LoadJSArrayLength(array_receiver)));
-    TNode<Int32T> length =
-        LoadAndUntagToWord32ObjectField(array_receiver, JSArray::kLengthOffset);
+    TNode<Int32T> length = LoadAndUntagToWord32ObjectField(
+        array_receiver, offsetof(JSArray, length_));
     Label pop_and_return_undefined(this), return_undefined(this),
         fast_elements(this);
 
@@ -311,7 +316,7 @@ TF_BUILTIN(ArrayPrototypePop, CodeStubAssembler) {
 
     // 4) Check that we're not supposed to shrink the backing store, as
     //    implemented in elements.cc:ElementsAccessorBase::SetLengthImpl.
-    TNode<Int32T> capacity = SmiToInt32(LoadFixedArrayBaseLength(elements));
+    TNode<Uint32T> capacity = LoadFixedArrayBaseLengthAsUint32(elements);
     GotoIf(Int32LessThan(
                Int32Add(Int32Add(new_length, new_length),
                         Int32Constant(JSObject::kMinAddedElementsCapacity)),
@@ -319,7 +324,7 @@ TF_BUILTIN(ArrayPrototypePop, CodeStubAssembler) {
            &runtime);
 
     TNode<IntPtrT> new_length_intptr = ChangePositiveInt32ToIntPtr(new_length);
-    StoreObjectFieldNoWriteBarrier(array_receiver, JSArray::kLengthOffset,
+    StoreObjectFieldNoWriteBarrier(array_receiver, offsetof(JSArray, length_),
                                    SmiTag(new_length_intptr));
 
     TNode<Int32T> elements_kind = LoadElementsKind(array_receiver);
@@ -1003,7 +1008,6 @@ void ArrayIncludesIndexofAssembler::GenerateSmiOrObject(
 
       BIND(&element_k_not_smi);
       TNode<HeapObject> ho_element_k = UncheckedCast<HeapObject>(element_k);
-      GotoIf(IsTheHole(ho_element_k), &continue_loop);
       GotoIfNot(IsHeapNumber(ho_element_k), &continue_loop);
       Branch(
           Float64Equal(search_num.value(), LoadHeapNumberValue(ho_element_k)),
@@ -1024,7 +1028,6 @@ void ArrayIncludesIndexofAssembler::GenerateSmiOrObject(
           UnsafeLoadFixedArrayElement(elements, index_var.value());
       GotoIf(TaggedIsSmi(element_k), &continue_loop);
       TNode<HeapObject> ho_element_k = UncheckedCast<HeapObject>(element_k);
-      GotoIf(IsTheHole(ho_element_k), &continue_loop);
       GotoIfNot(IsHeapNumber(ho_element_k), &continue_loop);
       BranchIfFloat64IsNaN(LoadHeapNumberValue(ho_element_k), &return_found,
                            &continue_loop);
@@ -1051,7 +1054,6 @@ void ArrayIncludesIndexofAssembler::GenerateSmiOrObject(
     GotoIf(TaggedIsSmi(element_k), &continue_loop);
     TNode<HeapObject> ho_element_k = UncheckedCast<HeapObject>(element_k);
     GotoIf(TaggedEqual(search_element_string, ho_element_k), &return_found);
-    GotoIf(IsTheHole(ho_element_k), &continue_loop);
     TNode<Uint16T> element_k_type = LoadInstanceType(ho_element_k);
     GotoIfNot(IsStringInstanceType(element_k_type), &continue_loop);
     TNode<String> string_element_k = UncheckedCast<String>(ho_element_k);
@@ -1319,6 +1321,7 @@ void ArrayIncludesIndexofAssembler::GenerateHoleyDoubles(
   }
 }
 
+// https://tc39.es/ecma262/#sec-array.prototype.includes
 TF_BUILTIN(ArrayIncludes, ArrayIncludesIndexofAssembler) {
   TNode<IntPtrT> argc = ChangeInt32ToIntPtr(
       UncheckedParameter<Int32T>(Descriptor::kJSActualArgumentsCount));
@@ -1371,6 +1374,7 @@ TF_BUILTIN(ArrayIncludesHoleyDoubles, ArrayIncludesIndexofAssembler) {
                        from_index);
 }
 
+// https://tc39.es/ecma262/#sec-array.prototype.indexof
 TF_BUILTIN(ArrayIndexOf, ArrayIncludesIndexofAssembler) {
   TNode<IntPtrT> argc = ChangeInt32ToIntPtr(
       UncheckedParameter<Int32T>(Descriptor::kJSActualArgumentsCount));
@@ -1423,7 +1427,7 @@ TF_BUILTIN(ArrayIndexOfHoleyDoubles, ArrayIncludesIndexofAssembler) {
                        from_index);
 }
 
-// ES #sec-array.prototype.values
+// https://tc39.es/ecma262/#sec-array.prototype.values
 TF_BUILTIN(ArrayPrototypeValues, CodeStubAssembler) {
   auto context = Parameter<NativeContext>(Descriptor::kContext);
   auto receiver = Parameter<Object>(Descriptor::kReceiver);
@@ -1431,7 +1435,7 @@ TF_BUILTIN(ArrayPrototypeValues, CodeStubAssembler) {
                              IterationKind::kValues));
 }
 
-// ES #sec-array.prototype.entries
+// https://tc39.es/ecma262/#sec-array.prototype.entries
 TF_BUILTIN(ArrayPrototypeEntries, CodeStubAssembler) {
   auto context = Parameter<NativeContext>(Descriptor::kContext);
   auto receiver = Parameter<Object>(Descriptor::kReceiver);
@@ -1439,7 +1443,7 @@ TF_BUILTIN(ArrayPrototypeEntries, CodeStubAssembler) {
                              IterationKind::kEntries));
 }
 
-// ES #sec-array.prototype.keys
+// https://tc39.es/ecma262/#sec-array.prototype.keys
 TF_BUILTIN(ArrayPrototypeKeys, CodeStubAssembler) {
   auto context = Parameter<NativeContext>(Descriptor::kContext);
   auto receiver = Parameter<Object>(Descriptor::kReceiver);
@@ -1447,7 +1451,7 @@ TF_BUILTIN(ArrayPrototypeKeys, CodeStubAssembler) {
                              IterationKind::kKeys));
 }
 
-// ES #sec-%arrayiteratorprototype%.next
+// https://tc39.es/ecma262/#sec-%arrayiteratorprototype%.next
 TF_BUILTIN(ArrayIteratorPrototypeNext, CodeStubAssembler) {
   const char* method_name = "Array Iterator.prototype.next";
 
@@ -1485,8 +1489,12 @@ TF_BUILTIN(ArrayIteratorPrototypeNext, CodeStubAssembler) {
   GotoIf(InstanceTypeEqual(array_type, JS_ARRAY_TYPE), &if_array);
   GotoIfNumberGreaterThanOrEqual(index, var_max_length.value(),
                                  &allocate_iterator_result);
-  Branch(InstanceTypeEqual(array_type, JS_TYPED_ARRAY_TYPE), &if_typedarray,
-         &if_other);
+  // For performance we don't check against the detached instance type here, as
+  // this is a very uncommon case. Instead it will be handled in if_oob.
+  Branch(IsJSTypedArrayInstanceTypeMaybeFalseIfDetached(array_type),
+         &if_typedarray, &if_other);
+
+  Label if_detached_typed_array(this);
 
   BIND(&if_array);
   {
@@ -1510,7 +1518,7 @@ TF_BUILTIN(ArrayIteratorPrototypeNext, CodeStubAssembler) {
     var_value = index;
 
     GotoIf(Word32Equal(LoadAndUntagToWord32ObjectField(
-                           iterator, JSArrayIterator::kKindOffset),
+                           iterator, offsetof(JSArrayIterator, kind_)),
                        Int32Constant(static_cast<int>(IterationKind::kKeys))),
            &allocate_iterator_result);
 
@@ -1535,22 +1543,28 @@ TF_BUILTIN(ArrayIteratorPrototypeNext, CodeStubAssembler) {
 
   BIND(&if_other);
   {
+    GotoIf(InstanceTypeEqual(array_type, JS_DETACHED_TYPED_ARRAY_TYPE),
+           &if_detached_typed_array);
     // We cannot enter here with either JSArray's or JSTypedArray's.
-    CSA_DCHECK(this, Word32BinaryNot(IsJSArray(array)));
-    CSA_DCHECK(this, Word32BinaryNot(IsJSTypedArray(array)));
+    CSA_DCHECK(this, Word32BinaryNot(IsJSArrayInstanceType(array_type)));
+    CSA_DCHECK(this, Word32BinaryNot(IsJSTypedArrayInstanceType(array_type)));
 
     // Check that the {index} is within the bounds of the {array}s "length".
     TNode<Number> length = CAST(
         CallBuiltin(Builtin::kToLength, context,
                     GetProperty(context, array, factory()->length_string())));
     GotoIfNumberGreaterThanOrEqual(index, length, &set_done);
+
+    // Detached typed array must have length 0.
+    CSA_DCHECK(this, Word32BinaryNot(InstanceTypeEqual(
+                         array_type, JS_DETACHED_TYPED_ARRAY_TYPE)));
     StoreJSArrayIteratorNextIndex(iterator, NumberInc(index));
 
     var_done = FalseConstant();
     var_value = index;
 
     Branch(Word32Equal(LoadAndUntagToWord32ObjectField(
-                           iterator, JSArrayIterator::kKindOffset),
+                           iterator, offsetof(JSArrayIterator, kind_)),
                        Int32Constant(static_cast<int>(IterationKind::kKeys))),
            &allocate_iterator_result, &if_generic);
   }
@@ -1591,9 +1605,8 @@ TF_BUILTIN(ArrayIteratorPrototypeNext, CodeStubAssembler) {
     // [[ArrayIteratorNextIndex]] anymore, since a JSTypedArray's
     // length cannot change anymore, so this {iterator} will never
     // produce values again anyways.
-    Label detached(this);
-    TNode<UintPtrT> length =
-        LoadJSTypedArrayLengthAndCheckDetached(CAST(array), &detached);
+    TNode<UintPtrT> length = LoadJSTypedArrayLengthAndValidate(
+        CAST(array), TypedArrayAccessMode::kRead, &if_detached_typed_array);
     GotoIfNot(UintPtrLessThan(index_uintptr, length), &set_done);
     // TODO(v8:4153): Consider storing next index as uintptr. Update this and
     // the relevant TurboFan code.
@@ -1605,7 +1618,7 @@ TF_BUILTIN(ArrayIteratorPrototypeNext, CodeStubAssembler) {
     var_value = index;
 
     GotoIf(Word32Equal(LoadAndUntagToWord32ObjectField(
-                           iterator, JSArrayIterator::kKindOffset),
+                           iterator, offsetof(JSArrayIterator, kind_)),
                        Int32Constant(static_cast<int>(IterationKind::kKeys))),
            &allocate_iterator_result);
 
@@ -1615,14 +1628,15 @@ TF_BUILTIN(ArrayIteratorPrototypeNext, CodeStubAssembler) {
                                                    elements_kind);
     Goto(&allocate_entry_if_needed);
 
-    BIND(&detached);
-    ThrowTypeError(context, MessageTemplate::kDetachedOperation, method_name);
+    BIND(&if_detached_typed_array);
+    ThrowTypeError(context, MessageTemplate::kTypedArrayValidateErrorOperation,
+                   method_name);
   }
 
   BIND(&allocate_entry_if_needed);
   {
     GotoIf(Word32Equal(LoadAndUntagToWord32ObjectField(
-                           iterator, JSArrayIterator::kKindOffset),
+                           iterator, offsetof(JSArrayIterator, kind_)),
                        Int32Constant(static_cast<int>(IterationKind::kValues))),
            &allocate_iterator_result);
 
@@ -1817,8 +1831,7 @@ TF_BUILTIN(ArrayConstructorImpl, ArrayBuiltinsAssembler) {
       Parameter<HeapObject>(Descriptor::kAllocationSite);
 
   // Initial map for the builtin Array functions should be Map.
-  CSA_DCHECK(this, IsMap(CAST(LoadObjectField(
-                       target, JSFunction::kPrototypeOrInitialMapOffset))));
+  CSA_DCHECK(this, IsMap(LoadJSFunctionPrototypeOrInitialMap(target)));
 
   // We should either have undefined or a valid AllocationSite
   CSA_DCHECK(this, Word32Or(IsUndefined(maybe_allocation_site),
@@ -1826,7 +1839,7 @@ TF_BUILTIN(ArrayConstructorImpl, ArrayBuiltinsAssembler) {
 
   // "Enter" the context of the Array function.
   TNode<Context> context =
-      CAST(LoadObjectField(target, JSFunction::kContextOffset));
+      CAST(LoadObjectField(target, offsetof(JSFunction, context_)));
 
   Label runtime(this, Label::kDeferred);
   GotoIf(TaggedNotEqual(target, new_target), &runtime);
@@ -1901,7 +1914,8 @@ void ArrayBuiltinsAssembler::GenerateArrayNoArgumentConstructor(
     ElementsKind kind, AllocationSiteOverrideMode mode) {
   using Descriptor = ArrayNoArgumentConstructorDescriptor;
   TNode<NativeContext> native_context = LoadObjectField<NativeContext>(
-      Parameter<HeapObject>(Descriptor::kFunction), JSFunction::kContextOffset);
+      Parameter<HeapObject>(Descriptor::kFunction),
+      offsetof(JSFunction, context_));
   bool track_allocation_site =
       AllocationSite::ShouldTrack(kind) && mode != DISABLE_ALLOCATION_SITES;
   std::optional<TNode<AllocationSite>> allocation_site =
@@ -1921,7 +1935,7 @@ void ArrayBuiltinsAssembler::GenerateArraySingleArgumentConstructor(
   auto context = Parameter<Context>(Descriptor::kContext);
   auto function = Parameter<JSAnyNotSmi>(Descriptor::kFunction);
   TNode<NativeContext> native_context =
-      CAST(LoadObjectField(function, JSFunction::kContextOffset));
+      CAST(LoadObjectField(function, offsetof(JSFunction, context_)));
   TNode<Map> array_map = LoadJSArrayElementsMap(kind, native_context);
 
   AllocationSiteMode allocation_site_mode = DONT_TRACK_ALLOCATION_SITE;
@@ -1979,6 +1993,12 @@ GENERATE_ARRAY_CTOR(NoArgument, PackedSmi, PACKED_SMI_ELEMENTS, DontOverride,
                     DONT_OVERRIDE)
 GENERATE_ARRAY_CTOR(NoArgument, HoleySmi, HOLEY_SMI_ELEMENTS, DontOverride,
                     DONT_OVERRIDE)
+GENERATE_ARRAY_CTOR(NoArgument, Packed, PACKED_ELEMENTS, DontOverride,
+                    DONT_OVERRIDE)
+GENERATE_ARRAY_CTOR(NoArgument, PackedDouble, PACKED_DOUBLE_ELEMENTS,
+                    DontOverride, DONT_OVERRIDE)
+GENERATE_ARRAY_CTOR(NoArgument, HoleyDouble, HOLEY_DOUBLE_ELEMENTS,
+                    DontOverride, DONT_OVERRIDE)
 GENERATE_ARRAY_CTOR(NoArgument, PackedSmi, PACKED_SMI_ELEMENTS,
                     DisableAllocationSites, DISABLE_ALLOCATION_SITES)
 GENERATE_ARRAY_CTOR(NoArgument, HoleySmi, HOLEY_SMI_ELEMENTS,
@@ -1997,6 +2017,12 @@ GENERATE_ARRAY_CTOR(SingleArgument, PackedSmi, PACKED_SMI_ELEMENTS,
                     DontOverride, DONT_OVERRIDE)
 GENERATE_ARRAY_CTOR(SingleArgument, HoleySmi, HOLEY_SMI_ELEMENTS, DontOverride,
                     DONT_OVERRIDE)
+GENERATE_ARRAY_CTOR(SingleArgument, Packed, PACKED_ELEMENTS, DontOverride,
+                    DONT_OVERRIDE)
+GENERATE_ARRAY_CTOR(SingleArgument, PackedDouble, PACKED_DOUBLE_ELEMENTS,
+                    DontOverride, DONT_OVERRIDE)
+GENERATE_ARRAY_CTOR(SingleArgument, HoleyDouble, HOLEY_DOUBLE_ELEMENTS,
+                    DontOverride, DONT_OVERRIDE)
 GENERATE_ARRAY_CTOR(SingleArgument, PackedSmi, PACKED_SMI_ELEMENTS,
                     DisableAllocationSites, DISABLE_ALLOCATION_SITES)
 GENERATE_ARRAY_CTOR(SingleArgument, HoleySmi, HOLEY_SMI_ELEMENTS,
@@ -2026,8 +2052,6 @@ class SlowBoilerplateCloneAssembler : public CodeStubAssembler {
         is_array(this, &current_allocation_site);
 
     GotoIf(TaggedIsSmi(item), not_cloned);
-    GotoIf(IsUninitialized(item), not_cloned);
-    GotoIf(IsTheHole(item), not_cloned);
     GotoIf(IsJSArray(CAST(item)), &is_array);
     GotoIf(IsJSObject(CAST(item)), &is_object);
     Goto(not_cloned);
@@ -2073,11 +2097,12 @@ class SlowBoilerplateCloneAssembler : public CodeStubAssembler {
   }
 
   void CloneElementsOfFixedArray(TNode<FixedArrayBase> elements,
-                                 TNode<Smi> length, TNode<Int32T> elements_kind,
+                                 TNode<Uint32T> length,
+                                 TNode<Int32T> elements_kind,
                                  TVariable<Object>& current_allocation_site,
                                  TNode<Context> context, Label* done,
                                  Label* bailout) {
-    CSA_DCHECK(this, SmiNotEqual(length, SmiConstant(0)));
+    CSA_DCHECK(this, Word32NotEqual(length, Uint32Constant(0)));
 
     auto loop_body = [&](TNode<IntPtrT> index) {
       TVARIABLE(Object, clone);
@@ -2098,8 +2123,8 @@ class SlowBoilerplateCloneAssembler : public CodeStubAssembler {
     };
     VariableList loop_vars({&current_allocation_site}, zone());
     BuildFastLoop<IntPtrT>(loop_vars, IntPtrConstant(0),
-                           PositiveSmiUntag(length), loop_body, 1,
-                           LoopUnrollingMode::kYes, IndexAdvanceMode::kPost);
+                           Signed(ChangeUint32ToWord(length)), loop_body, 1,
+                           kLoopUnrolling, IndexAdvanceMode::kPost);
     Goto(done);
   }
 };
@@ -2185,7 +2210,8 @@ TF_BUILTIN(CreateArrayFromSlowBoilerplateHelper,
   PerformStackCheck(context);
 
   TNode<FixedArrayBase> boilerplate_elements = LoadElements(boilerplate);
-  TNode<Smi> length = LoadFixedArrayBaseLength(boilerplate_elements);
+  TNode<Uint32T> length =
+      LoadFixedArrayBaseLengthAsUint32(boilerplate_elements);
 
   // If the array contains other arrays (either directly or inside objects),
   // the AllocationSite tree is stored as a list (AllocationSite::nested_site)
@@ -2199,9 +2225,9 @@ TF_BUILTIN(CreateArrayFromSlowBoilerplateHelper,
   // Keep in sync with ArrayLiteralBoilerplateBuilder::IsFastCloningSupported.
   // TODO(42204675): Detect this in advance when constructing the boilerplate.
   GotoIf(
-      SmiAboveOrEqual(
-          length,
-          SmiConstant(ConstructorBuiltins::kMaximumClonedShallowArrayElements)),
+      Uint32GreaterThanOrEqual(
+          length, Uint32Constant(
+                      ConstructorBuiltins::kMaximumClonedShallowArrayElements)),
       &bailout);
 
   // First clone the array as if was a simple, shallow array:
@@ -2226,7 +2252,7 @@ TF_BUILTIN(CreateArrayFromSlowBoilerplateHelper,
              Uint32Constant(HOLEY_ELEMENTS - PACKED_ELEMENTS)),
          &done);
 
-  GotoIf(SmiEqual(length, SmiConstant(0)), &done);
+  GotoIf(Word32Equal(length, Uint32Constant(0)), &done);
   CloneElementsOfFixedArray(elements, length, elements_kind,
                             current_allocation_site, context, &done, &bailout);
   BIND(&done);
@@ -2301,7 +2327,7 @@ TF_BUILTIN(CreateObjectFromSlowBoilerplateHelper,
     VariableList loop_vars({&current_allocation_site}, zone());
     BuildFastLoop<IntPtrT>(loop_vars, IntPtrConstant(JSObject::kHeaderSize),
                            instance_size, loop_body, kTaggedSize,
-                           LoopUnrollingMode::kYes, IndexAdvanceMode::kPost);
+                           kLoopUnrolling, IndexAdvanceMode::kPost);
   }
 
   // Elements:
@@ -2311,7 +2337,8 @@ TF_BUILTIN(CreateObjectFromSlowBoilerplateHelper,
     GotoIf(IsEmptyFixedArray(elements), &done_with_elements);
 
     // Object elements are never COW and never SMI_ELEMENTS etc.
-    CloneElementsOfFixedArray(elements, LoadFixedArrayBaseLength(elements),
+    CloneElementsOfFixedArray(elements,
+                              LoadFixedArrayBaseLengthAsUint32(elements),
                               LoadElementsKind(object), current_allocation_site,
                               context, &done_with_elements, &bailout);
     BIND(&done_with_elements);

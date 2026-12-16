@@ -8,16 +8,18 @@
 #include <memory>
 #include <vector>
 
+#include "include/cppgc/macros.h"
+#include "include/cppgc/persistent.h"
+#include "include/v8-inspector.h"
 #include "src/base/macros.h"
 #include "src/inspector/protocol/Forward.h"
 #include "src/inspector/protocol/Runtime.h"
 #include "src/inspector/protocol/Schema.h"
 
-#include "include/v8-inspector.h"
-
 namespace v8_inspector {
 
 class InjectedScript;
+class InspectedContext;
 class RemoteObjectIdBase;
 class V8ConsoleAgentImpl;
 class V8DebuggerAgentImpl;
@@ -35,9 +37,9 @@ class V8InspectorSessionImpl : public V8InspectorSession,
  public:
   static V8InspectorSessionImpl* create(
       V8InspectorImpl*, int contextGroupId, int sessionId,
-      V8Inspector::Channel*, StringView state,
+      V8Inspector::ManagedChannel*, StringView state,
       v8_inspector::V8Inspector::ClientTrustLevel,
-      std::shared_ptr<V8DebuggerBarrier>);
+      std::shared_ptr<V8DebuggerBarrier>, V8EmbedderState = {});
   ~V8InspectorSessionImpl() override;
   V8InspectorSessionImpl(const V8InspectorSessionImpl&) = delete;
   V8InspectorSessionImpl& operator=(const V8InspectorSessionImpl&) = delete;
@@ -54,8 +56,12 @@ class V8InspectorSessionImpl : public V8InspectorSession,
   int contextGroupId() const { return m_contextGroupId; }
   int sessionId() const { return m_sessionId; }
 
-  Response findInjectedScript(int contextId, InjectedScript*&);
-  Response findInjectedScript(RemoteObjectIdBase*, InjectedScript*&);
+  Response findInjectedScript(
+      int contextId, std::shared_ptr<InjectedScript>&,
+      std::shared_ptr<InspectedContext>* inspectedContext = nullptr);
+  Response findInjectedScript(
+      RemoteObjectIdBase*, std::shared_ptr<InjectedScript>&,
+      std::shared_ptr<InspectedContext>* inspectedContext = nullptr);
   void reset();
   void discardInjectedScripts();
   void reportAllContexts(V8RuntimeAgentImpl*);
@@ -71,8 +77,24 @@ class V8InspectorSessionImpl : public V8InspectorSession,
                         v8::Local<v8::Context>*, String16* objectGroup);
   void releaseObjectGroup(const String16& objectGroup);
 
+  // Turns the weakThis reference into a strong one so nested run loops or
+  // synchronous session detachment (e.g., during JS re-entrancy) cannot fully
+  // deconstruct the V8 session until any active call (such as
+  // dispatchProtocolMessage or forEachSession) fully unwinds from the stack.
+  class KeepSessionAliveScope {
+    CPPGC_STACK_ALLOCATED();
+
+   public:
+    explicit KeepSessionAliveScope(const V8InspectorSessionImpl& session)
+        : m_this(session.m_weakThis.lock()) {}
+
+   private:
+    std::shared_ptr<V8InspectorSessionImpl> m_this;
+  };
+
   // V8InspectorSession implementation.
-  void dispatchProtocolMessage(StringView message) override;
+  void dispatchProtocolMessage(StringView message,
+                               StringView associated_data) override;
   std::vector<uint8_t> state() override;
   std::vector<std::unique_ptr<protocol::Schema::API::Domain>> supportedDomains()
       override;
@@ -83,6 +105,7 @@ class V8InspectorSessionImpl : public V8InspectorSession,
   void cancelPauseOnNextStatement() override;
   void breakProgram(StringView breakReason, StringView breakDetails) override;
   void setSkipAllPauses(bool) override;
+  void setSkipAllPausesForInternalUse(bool) override;
   void resume(bool terminateOnResume = false) override;
   void stepOver() override;
   std::vector<std::unique_ptr<protocol::Debugger::API::SearchMatch>>
@@ -104,9 +127,10 @@ class V8InspectorSessionImpl : public V8InspectorSession,
                           bool includeCommandLineAPI = false) override;
   void stop() override;
 
-  V8Inspector::ClientTrustLevel clientTrustLevel() {
+  V8Inspector::ClientTrustLevel clientTrustLevel() const {
     return m_clientTrustLevel;
   }
+  uint64_t isolateId() const;
 
   void setWeakThis(std::weak_ptr<V8InspectorSessionImpl> weakThis) {
     m_weakThis = std::move(weakThis);
@@ -114,9 +138,9 @@ class V8InspectorSessionImpl : public V8InspectorSession,
 
  private:
   V8InspectorSessionImpl(V8InspectorImpl*, int contextGroupId, int sessionId,
-                         V8Inspector::Channel*, StringView state,
+                         V8Inspector::ManagedChannel*, StringView state,
                          V8Inspector::ClientTrustLevel,
-                         std::shared_ptr<V8DebuggerBarrier>);
+                         std::shared_ptr<V8DebuggerBarrier>, V8EmbedderState);
   protocol::DictionaryValue* agentState(const String16& name);
 
   // protocol::FrontendChannel implementation.
@@ -124,8 +148,6 @@ class V8InspectorSessionImpl : public V8InspectorSession,
       int callId, std::unique_ptr<protocol::Serializable> message) override;
   void SendProtocolNotification(
       std::unique_ptr<protocol::Serializable> message) override;
-  void FallThrough(int callId, v8_crdtp::span<uint8_t> method,
-                   v8_crdtp::span<uint8_t> message) override;
   void FlushProtocolNotifications() override;
 
   std::unique_ptr<StringBuffer> serializeForFrontend(
@@ -133,7 +155,7 @@ class V8InspectorSessionImpl : public V8InspectorSession,
   int m_contextGroupId;
   int m_sessionId;
   V8InspectorImpl* m_inspector;
-  V8Inspector::Channel* m_channel;
+  cppgc::Persistent<V8Inspector::ManagedChannel> m_channel;
   bool m_customObjectFormatterEnabled;
 
   protocol::UberDispatcher m_dispatcher;
@@ -150,18 +172,7 @@ class V8InspectorSessionImpl : public V8InspectorSession,
   bool use_binary_protocol_ = false;
   V8Inspector::ClientTrustLevel m_clientTrustLevel = V8Inspector::kUntrusted;
 
-  // On each call to "dispatchProtocolMessage", the session turns the weakThis
-  // reference into a strong one, so nested run loops are not able to fully
-  // deconstruct the V8 session until we return from the
-  // "dispatchProtocolMessage" call (i.e. no freed "this" remains on the stack).
-  class KeepSessionAliveScope {
-   public:
-    explicit KeepSessionAliveScope(const V8InspectorSessionImpl& session)
-        : m_this(session.m_weakThis.lock()) {}
 
-   private:
-    std::shared_ptr<V8InspectorSessionImpl> m_this;
-  };
   std::weak_ptr<V8InspectorSessionImpl> m_weakThis;
 };
 

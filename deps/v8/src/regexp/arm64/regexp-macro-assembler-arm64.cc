@@ -6,10 +6,12 @@
 
 #include "src/regexp/arm64/regexp-macro-assembler-arm64.h"
 
+#include "src/base/bits.h"
 #include "src/codegen/arm64/macro-assembler-arm64-inl.h"
 #include "src/codegen/macro-assembler.h"
 #include "src/logging/log.h"
 #include "src/objects/objects-inl.h"
+#include "src/regexp/regexp-compiler.h"
 #include "src/regexp/regexp-macro-assembler.h"
 #include "src/regexp/regexp-stack.h"
 #include "src/snapshot/embedded/embedded-data.h"
@@ -17,11 +19,12 @@
 
 namespace v8 {
 namespace internal {
+namespace regexp {
 
 /*
  * This assembler uses the following register assignment convention:
- * - w19     : Used to temporarely store a value before a call to C code.
- *             See CheckNotBackReferenceIgnoreCase.
+ * - x19     : Address of the regexp stack's thread-local block, which holds
+ *             the stack limit, memory top and saved stack pointer.
  * - x20     : Pointer to the current InstructionStream object,
  *             it includes the heap object tag.
  * - w21     : Current position in input, as negative offset from
@@ -107,12 +110,11 @@ namespace internal {
 RegExpMacroAssemblerARM64::RegExpMacroAssemblerARM64(Isolate* isolate,
                                                      Zone* zone, Mode mode,
                                                      int registers_to_save)
-    : NativeRegExpMacroAssembler(isolate, zone),
+    : NativeRegExpMacroAssembler(isolate, zone, mode),
       masm_(std::make_unique<MacroAssembler>(
-          isolate, zone, CodeObjectRequired::kYes,
+          isolate, zone, CodeObjectRequired{true},
           NewAssemblerBuffer(kInitialBufferSize))),
       no_root_array_scope_(masm_.get()),
-      mode_(mode),
       num_registers_(registers_to_save),
       num_saved_registers_(registers_to_save),
       entry_label_(),
@@ -144,17 +146,12 @@ void RegExpMacroAssemblerARM64::AbortedCodeGeneration() {
   fallback_label_.Unuse();
 }
 
-int RegExpMacroAssemblerARM64::stack_limit_slack_slot_count() {
-  return RegExpStack::kStackLimitSlackSlotCount;
-}
-
 void RegExpMacroAssemblerARM64::AdvanceCurrentPosition(int by) {
   if (by != 0) {
     __ Add(current_input_offset(),
            current_input_offset(), by * char_size());
   }
 }
-
 
 void RegExpMacroAssemblerARM64::AdvanceRegister(int reg, int by) {
   DCHECK((reg >= 0) && (reg < num_registers_));
@@ -186,8 +183,16 @@ void RegExpMacroAssemblerARM64::AdvanceRegister(int reg, int by) {
   }
 }
 
-
 void RegExpMacroAssemblerARM64::Backtrack() {
+  // Defer to the shared backtrack block bound in GetCode: only there, with
+  // the body fully emitted, is it known whether anything was ever pushed.
+  // If nothing was, the only value a pop could yield is the fail label,
+  // so the block reduces to Fail() and the backtrack stack (including the
+  // fail label itself) is elided entirely.
+  __ B(&backtrack_label_);
+}
+
+void RegExpMacroAssemblerARM64::EmitBacktrack() {
   CheckPreemption();
   if (has_backtrack_limit()) {
     Label next;
@@ -214,10 +219,7 @@ void RegExpMacroAssemblerARM64::Backtrack() {
   __ Br(x10);
 }
 
-
-void RegExpMacroAssemblerARM64::Bind(Label* label) {
-  __ Bind(label);
-}
+void RegExpMacroAssemblerARM64::Bind(Label* label) { __ Bind(label); }
 
 void RegExpMacroAssemblerARM64::BindJumpTarget(Label* label) {
   __ BindJumpTarget(label);
@@ -273,7 +275,7 @@ void RegExpMacroAssemblerARM64::CheckCharacters(
   }
 
   for (int i = 0; i < str.length(); i++) {
-    if (mode_ == LATIN1) {
+    if (mode() == LATIN1) {
       __ Ldrb(w10, MemOperand(characters_address, 1, PostIndex));
       DCHECK_GE(String::kMaxOneByteCharCode, str[i]);
     } else {
@@ -284,6 +286,7 @@ void RegExpMacroAssemblerARM64::CheckCharacters(
 }
 
 void RegExpMacroAssemblerARM64::CheckFixedLengthLoop(Label* on_equal) {
+  set_backtrack_stack_used();
   __ Ldr(w10, MemOperand(backtrack_stackpointer()));
   __ Cmp(current_input_offset(), w10);
   __ Cset(x11, eq);
@@ -309,10 +312,8 @@ void RegExpMacroAssemblerARM64::CheckNotBackReferenceIgnoreCase(
   Label fallthrough;
 
   Register capture_start_offset = w10;
-  // Save the capture length in a callee-saved register so it will
-  // be preserved if we call a C helper.
-  Register capture_length = w19;
-  DCHECK(kCalleeSaved.IncludesAliasOf(capture_length));
+  // The capture length is pushed around the call to the C helper below.
+  Register capture_length = w15;
 
   // Find length of back-referenced capture.
   DCHECK_EQ(0, start_reg % 2);
@@ -339,7 +340,7 @@ void RegExpMacroAssemblerARM64::CheckNotBackReferenceIgnoreCase(
     BranchOrBacktrack(gt, on_no_match);
   }
 
-  if (mode_ == LATIN1) {
+  if (mode() == LATIN1) {
     Label success;
     Label fail;
     Label loop_check;
@@ -405,10 +406,11 @@ void RegExpMacroAssemblerARM64::CheckNotBackReferenceIgnoreCase(
       __ Check(le, AbortReason::kOffsetOutOfRange);
     }
   } else {
-    DCHECK(mode_ == UC16);
+    DCHECK(mode() == UC16);
     int argument_count = 4;
 
     PushCachedRegisters();
+    __ Push(padreg, capture_length.X());
 
     // Put arguments into arguments registers.
     // Parameters are
@@ -442,6 +444,7 @@ void RegExpMacroAssemblerARM64::CheckNotBackReferenceIgnoreCase(
     // x0 is one of the registers used as a cache so it must be tested before
     // the cache is restored.
     __ Cmp(x0, 0);
+    __ Pop(capture_length.X(), padreg);
     PopCachedRegisters();
     BranchOrBacktrack(eq, on_no_match);
 
@@ -507,11 +510,11 @@ void RegExpMacroAssemblerARM64::CheckNotBackReference(int start_reg,
 
   Label loop;
   __ Bind(&loop);
-  if (mode_ == LATIN1) {
+  if (mode() == LATIN1) {
     __ Ldrb(w10, MemOperand(capture_start_address, 1, PostIndex));
     __ Ldrb(w11, MemOperand(current_position_address, 1, PostIndex));
   } else {
-    DCHECK(mode_ == UC16);
+    DCHECK(mode() == UC16);
     __ Ldrh(w10, MemOperand(capture_start_address, 2, PostIndex));
     __ Ldrh(w11, MemOperand(current_position_address, 2, PostIndex));
   }
@@ -536,24 +539,36 @@ void RegExpMacroAssemblerARM64::CheckNotBackReference(int start_reg,
   __ Bind(&fallthrough);
 }
 
-
 void RegExpMacroAssemblerARM64::CheckNotCharacter(unsigned c,
                                                   Label* on_not_equal) {
   CompareAndBranchOrBacktrack(current_character(), c, ne, on_not_equal);
 }
 
-
 void RegExpMacroAssemblerARM64::CheckCharacterAfterAnd(uint32_t c,
                                                        uint32_t mask,
                                                        Label* on_equal) {
+  // A single-bit mask compared against zero or itself tests one bit of the
+  // current character, which tbz/tbnz do without the And.
+  if (base::bits::IsPowerOfTwo(mask) && (c == 0 || c == mask)) {
+    TestBitAndBranchOrBacktrack(current_character(),
+                                base::bits::CountTrailingZeros(mask),
+                                /*jump_if_set=*/c == mask, on_equal);
+    return;
+  }
   __ And(w10, current_character(), mask);
   CompareAndBranchOrBacktrack(w10, c, eq, on_equal);
 }
 
-
 void RegExpMacroAssemblerARM64::CheckNotCharacterAfterAnd(unsigned c,
                                                           unsigned mask,
                                                           Label* on_not_equal) {
+  // As in CheckCharacterAfterAnd, with the branch sense inverted.
+  if (base::bits::IsPowerOfTwo(mask) && (c == 0 || c == mask)) {
+    TestBitAndBranchOrBacktrack(current_character(),
+                                base::bits::CountTrailingZeros(mask),
+                                /*jump_if_set=*/c == 0, on_not_equal);
+    return;
+  }
   __ And(w10, current_character(), mask);
   CompareAndBranchOrBacktrack(w10, c, ne, on_not_equal);
 }
@@ -623,11 +638,10 @@ bool RegExpMacroAssemblerARM64::CheckCharacterNotInRangeArray(
   return true;
 }
 
-void RegExpMacroAssemblerARM64::CheckBitInTable(
-    Handle<ByteArray> table,
-    Label* on_bit_set) {
+void RegExpMacroAssemblerARM64::CheckBitInTable(Handle<ByteArray> table,
+                                                Label* on_bit_set) {
   __ Mov(x11, Operand(table));
-  if ((mode_ != LATIN1) || (kTableMask != String::kMaxOneByteCharCode)) {
+  if ((mode() != LATIN1) || (kTableMask != String::kMaxOneByteCharCode)) {
     __ And(w10, current_character(), kTableMask);
     __ Add(w10, w10, OFFSET_OF_DATA_START(ByteArray) - kHeapObjectTag);
   } else {
@@ -638,129 +652,372 @@ void RegExpMacroAssemblerARM64::CheckBitInTable(
   CompareAndBranchOrBacktrack(w11, 0, ne, on_bit_set);
 }
 
+void RegExpMacroAssemblerARM64::EmitSkipUntilBitInTableSimdHelper(
+    int cp_offset, int advance_by, Handle<ByteArray> nibble_table_handle,
+    int bounds_check_offset, Label* scalar_fallback,
+    base::FunctionRef<void(Register, Register)> on_match) {
+  // This function uses x8, x9, x10, x11 as scratch, and v0-v7 for simd.
+
+  DCHECK(!nibble_table_handle.is_null());
+
+  Label simd_loop, advance_vector, process_next_bit;
+  static constexpr int kVectorSize = 16;
+  // Currently this helper is only used for LATIN1.
+  DCHECK_EQ(mode(), RegExpMacroAssembler::LATIN1);
+  const int kCharsPerVector = kVectorSize / char_size();
+
+  // Hoist the bounds check, there is one more copy before the loop backedge.
+  //
+  // Fallback to scalar version if there are less than kCharsPerVector chars
+  // left in the subject. We subtract 1 because CheckPosition assumes we are
+  // reading 1 character plus cp_offset. So the -1 is the character that is
+  // assumed to be read by default.
+  static constexpr int kCheckPositionOffset = -1;
+  CheckPosition(bounds_check_offset + kCharsPerVector + kCheckPositionOffset,
+                scalar_fallback);
+
+  // Hoist constants.
+  //
+  // Load table and mask constants.
+  // For a description of the table layout, check the comment on
+  // BoyerMooreLookahead::GetSkipTable in regexp-compiler.cc.
+  VRegister nibble_table = v0;
+  __ Mov(x8, Operand(nibble_table_handle));
+  __ Add(x8, x8, OFFSET_OF_DATA_START(ByteArray) - kHeapObjectTag);
+  __ Ld1(nibble_table.V16B(), MemOperand(x8));
+  VRegister nibble_mask = v1;
+  const uint64_t nibble_mask_imm = 0x0f0f0f0f'0f0f0f0f;
+  __ Movi(nibble_mask.V16B(), nibble_mask_imm, nibble_mask_imm);
+  VRegister hi_nibble_lookup_mask = v2;
+  const uint64_t hi_nibble_mask_imm = 0x80402010'08040201;
+  __ Movi(hi_nibble_lookup_mask.V16B(), hi_nibble_mask_imm, hi_nibble_mask_imm);
+
+  __ Bind(&simd_loop);
+  // Load next characters into vector.
+  VRegister input_vec = v3;
+  __ Add(x8, input_end(), Operand(current_input_offset(), SXTW));
+  __ Add(x8, x8, cp_offset * char_size());
+  __ Ld1(input_vec.V16B(), MemOperand(x8));
+
+  // Extract low nibbles.
+  // lo_nibbles = input & 0x0f
+  VRegister lo_nibbles = v4;
+  __ And(lo_nibbles.V16B(), nibble_mask.V16B(), input_vec.V16B());
+  // Extract high nibbles.
+  // hi_nibbles = (input >> 4) & 0x0f
+  VRegister hi_nibbles = v5;
+  __ Ushr(hi_nibbles.V16B(), input_vec.V16B(), 4);
+  __ And(hi_nibbles.V16B(), hi_nibbles.V16B(), nibble_mask.V16B());
+
+  // Get rows of nibbles table based on low nibbles.
+  // row = nibble_table[lo_nibbles]
+  VRegister row = v6;
+  __ Tbl(row.V16B(), nibble_table.V16B(), lo_nibbles.V16B());
+
+  // Check if high nibble is set in row.
+  // bitmask = 1 << (hi_nibbles & 0x7)
+  //         = hi_nibbles_lookup_mask[hi_nibbles] & 0x7
+  // Note: The hi_nibbles & 0x7 part is implicitly executed, because the
+  // input table contains two repeats of the 0x80402010'08040201 pattern.
+  VRegister bitmask = v7;
+  __ Tbl(bitmask.V16B(), hi_nibble_lookup_mask.V16B(), hi_nibbles.V16B());
+
+  // result = row & bitmask != 0
+  VRegister result = ReassignRegister(lo_nibbles);
+  __ Cmtst(result.V16B(), row.V16B(), bitmask.V16B());
+
+  // Narrow the result to 64 bit.
+  __ Shrn(result.V8B(), result.V8H(), 4);
+  __ Umov(x9, result.V1D(), 0);
+  __ Cbz(x9, &advance_vector);
+
+  __ Bind(&process_next_bit);
+  CountTrailingZeros(x8, x9);
+
+  // Calculate character index = bit index / 4.
+  __ Lsr(x8, x8, 2);
+  if (mode() == RegExpMacroAssembler::UC16) {
+    // Make sure that we skip an even number of bytes in 2-byte subjects.  Odd
+    // skips can happen if the higher byte produced a match.  False positives
+    // should be rare and are no problem in general, as the following
+    // instructions will check for an exact match.
+    __ And(x8, x8, Immediate(0xfffe));
+  }
+
+  // We've found a match and loaded the bit position into w8. x9 MUST be
+  // preserved across this call if execution continues in the fallthrough path.
+  on_match(w8, x9);
+
+  // Clear the lowest set nibble.
+  CountTrailingZeros(x8, x9);
+  __ Mov(x10, 0xF);
+  __ Lsl(x10, x10, x8);
+  __ Bic(x9, x9, x10);
+  __ Cbnz(x9, &process_next_bit);
+
+  // The maximum lookahead for boyer moore is less than vector size, so we can
+  // ignore advance_by in the vectorized version.
+  DCHECK_LE(advance_by, compiler_constants::kMaxLookaheadForBoyerMoore);
+  DCHECK_LT(compiler_constants::kMaxLookaheadForBoyerMoore, kCharsPerVector);
+
+  __ Bind(&advance_vector);
+  AdvanceCurrentPosition(kCharsPerVector);
+  CheckPosition(bounds_check_offset + kCharsPerVector + kCheckPositionOffset,
+                scalar_fallback);
+  __ B(&simd_loop);
+}
+
 void RegExpMacroAssemblerARM64::SkipUntilBitInTable(
     int cp_offset, Handle<ByteArray> table,
-    Handle<ByteArray> nibble_table_array, int advance_by, Label* on_match,
-    Label* on_no_match) {
+    Handle<ByteArray> nibble_table_array, int advance_by,
+    int bounds_check_offset, Label* on_match, Label* on_no_match) {
   Label scalar_repeat;
 
-  const bool use_simd = SkipUntilBitInTableUseSimd(advance_by);
-  if (use_simd) {
-    DCHECK(!nibble_table_array.is_null());
-    Label simd_repeat, found, scalar;
-    static constexpr int kVectorSize = 16;
-    const int kCharsPerVector = kVectorSize / char_size();
+  Register table_reg = x13;
+  __ Mov(table_reg, Operand(table));
 
-    // Fallback to scalar version if there are less than kCharsPerVector chars
-    // left in the subject.
-    // We subtract 1 because CheckPosition assumes we are reading 1 character
-    // plus cp_offset. So the -1 is the the character that is assumed to be
-    // read by default.
-    CheckPosition(cp_offset + kCharsPerVector - 1, &scalar);
-
-    // Load table and mask constants.
-    // For a description of the table layout, check the comment on
-    // BoyerMooreLookahead::GetSkipTable in regexp-compiler.cc.
-    VRegister nibble_table = v0;
-    __ Mov(x8, Operand(nibble_table_array));
-    __ Add(x8, x8, OFFSET_OF_DATA_START(ByteArray) - kHeapObjectTag);
-    __ Ld1(nibble_table.V16B(), MemOperand(x8));
-    VRegister nibble_mask = v1;
-    const uint64_t nibble_mask_imm = 0x0f0f0f0f'0f0f0f0f;
-    __ Movi(nibble_mask.V16B(), nibble_mask_imm, nibble_mask_imm);
-    VRegister hi_nibble_lookup_mask = v2;
-    const uint64_t hi_nibble_mask_imm = 0x80402010'08040201;
-    __ Movi(hi_nibble_lookup_mask.V16B(), hi_nibble_mask_imm,
-            hi_nibble_mask_imm);
-
-    Bind(&simd_repeat);
-    // Load next characters into vector.
-    VRegister input_vec = v3;
-    __ Add(x8, input_end(), Operand(current_input_offset(), SXTW));
-    __ Add(x8, x8, cp_offset * char_size());
-    __ Ld1(input_vec.V16B(), MemOperand(x8));
-
-    // Extract low nibbles.
-    // lo_nibbles = input & 0x0f
-    VRegister lo_nibbles = v4;
-    __ And(lo_nibbles.V16B(), nibble_mask.V16B(), input_vec.V16B());
-    // Extract high nibbles.
-    // hi_nibbles = (input >> 4) & 0x0f
-    VRegister hi_nibbles = v5;
-    __ Ushr(hi_nibbles.V16B(), input_vec.V16B(), 4);
-    __ And(hi_nibbles.V16B(), hi_nibbles.V16B(), nibble_mask.V16B());
-
-    // Get rows of nibbles table based on low nibbles.
-    // row = nibble_table[lo_nibbles]
-    VRegister row = v6;
-    __ Tbl(row.V16B(), nibble_table.V16B(), lo_nibbles.V16B());
-
-    // Check if high nibble is set in row.
-    // bitmask = 1 << (hi_nibbles & 0x7)
-    //         = hi_nibbles_lookup_mask[hi_nibbles] & 0x7
-    // Note: The hi_nibbles & 0x7 part is implicitly executed, as tbl sets
-    // the result byte to zero if the lookup index is out of range.
-    VRegister bitmask = v7;
-    __ Tbl(bitmask.V16B(), hi_nibble_lookup_mask.V16B(), hi_nibbles.V16B());
-
-    // result = row & bitmask != 0
-    VRegister result = ReassignRegister(lo_nibbles);
-    __ Cmtst(result.V16B(), row.V16B(), bitmask.V16B());
-
-    // Narrow the result to 64 bit.
-    __ Shrn(result.V8B(), result.V8H(), 4);
-    __ Umov(x8, result.V1D(), 0);
-    __ Cbnz(x8, &found);
-
-    // The maximum lookahead for boyer moore is less than vector size, so we can
-    // ignore advance_by in the vectorized version.
-    AdvanceCurrentPosition(kCharsPerVector);
-    CheckPosition(cp_offset + kCharsPerVector - 1, &scalar);
-    __ B(&simd_repeat);
-
-    Bind(&found);
-    // Extract position.
-    __ Rbit(x8, x8);
-    __ Clz(x8, x8);
-    __ Lsr(x8, x8, 2);
-    if (mode_ == UC16) {
-      // Make sure that we skip an even number of bytes in 2-byte subjects.
-      // Odd skips can happen if the higher byte produced a match.
-      // False positives should be rare and are no problem in general, as the
-      // following instructions will check for an exact match.
-      __ And(x8, x8, Immediate(0xfffe));
+  auto emit_scalar_check = [&]() {
+    CheckPosition(bounds_check_offset, on_no_match);
+    LoadCurrentCharacterUnchecked(cp_offset, 1);
+    Register index = w10;
+    if ((mode() != LATIN1) || (kTableMask != String::kMaxOneByteCharCode)) {
+      __ And(index, current_character(), kTableMask);
+      __ Add(index, index, OFFSET_OF_DATA_START(ByteArray) - kHeapObjectTag);
+    } else {
+      __ Add(index, current_character(),
+             OFFSET_OF_DATA_START(ByteArray) - kHeapObjectTag);
     }
-    __ Add(current_input_offset(), current_input_offset(), w8);
-    __ B(on_match);
+    Register found_in_table = w11;
+    __ Ldrb(found_in_table, MemOperand(table_reg, index, UXTW));
+    __ Cbnz(found_in_table, on_match);
+    AdvanceCurrentPosition(advance_by);
+  };
+
+  if (SkipUntilBitInTableUseSimd(advance_by)) {
+    // Scalar check for the first position to avoid SIMD setup overhead if we
+    // find a potential match immediately.
+    emit_scalar_check();
+
+    DCHECK(!nibble_table_array.is_null());
+    Label scalar;
+    EmitSkipUntilBitInTableSimdHelper(
+        cp_offset, advance_by, nibble_table_array, bounds_check_offset, &scalar,
+        [&](Register index, Register callee_saved) {
+          // No need to push callee_saved since we never fall through.
+          __ Add(current_input_offset(), current_input_offset(), index);
+          LoadCurrentCharacterUnchecked(cp_offset, 1);
+          __ B(on_match);
+        });
     Bind(&scalar);
   }
 
   // Scalar version.
-  Register table_reg = x9;
-  __ Mov(table_reg, Operand(table));
-
   Bind(&scalar_repeat);
-  CheckPosition(cp_offset, on_no_match);
-  LoadCurrentCharacterUnchecked(cp_offset, 1);
-  Register index = w10;
-  if ((mode_ != LATIN1) || (kTableMask != String::kMaxOneByteCharCode)) {
-    __ And(index, current_character(), kTableMask);
-    __ Add(index, index, OFFSET_OF_DATA_START(ByteArray) - kHeapObjectTag);
-  } else {
-    __ Add(index, current_character(),
-           OFFSET_OF_DATA_START(ByteArray) - kHeapObjectTag);
-  }
-  Register found_in_table = w11;
-  __ Ldrb(found_in_table, MemOperand(table_reg, index, UXTW));
-  __ Cbnz(found_in_table, on_match);
-  AdvanceCurrentPosition(advance_by);
+  emit_scalar_check();
   __ B(&scalar_repeat);
 }
 
 bool RegExpMacroAssemblerARM64::SkipUntilBitInTableUseSimd(int advance_by) {
   // We only use SIMD instead of the scalar version if we advance by 1 byte
   // in each iteration. For higher values the scalar version performs better.
+  // We only implemented the SIMD version in one-byte mode.
   return v8_flags.regexp_simd && advance_by * char_size() == 1;
+}
+
+bool RegExpMacroAssemblerARM64::SkipUntilCharAndUseSimd(int advance_by) {
+  return v8_flags.regexp_simd && advance_by == 1;
+}
+
+void RegExpMacroAssemblerARM64::SkipUntilCharAndSimd(
+    int cp_offset, int advance_by, unsigned character, unsigned mask,
+    int bounds_check_offset, Label* on_match, Label* on_no_match) {
+  Label scalar, simd_loop, found;
+  static constexpr int kVectorSize = 16;
+  const int kCharsPerVector = kVectorSize / char_size();
+
+  // Hoist bounds check.
+  static constexpr int kCheckPositionOffset = -1;
+  const int check_offset =
+      bounds_check_offset + kCharsPerVector + kCheckPositionOffset;
+  CheckPosition(check_offset, &scalar);
+
+  // Load constants.
+  VRegister char_vec = v0;
+  VRegister mask_vec = v1;
+  if (char_size() == 1) {
+    __ Movi(char_vec.V16B(), character & char_mask());
+    __ Movi(mask_vec.V16B(), mask & char_mask());
+  } else {
+    __ Movi(char_vec.V8H(), character & char_mask());
+    __ Movi(mask_vec.V8H(), mask & char_mask());
+  }
+
+  __ Bind(&simd_loop);
+  // Load next characters into vector.
+  VRegister input_vec = v2;
+  __ Add(x8, input_end(), Operand(current_input_offset(), SXTW));
+  __ Add(x8, x8, cp_offset * char_size());
+  __ Ld1(input_vec.V16B(), MemOperand(x8));
+
+  // Extract matched characters using mask.
+  VRegister temp_vec = v3;
+  __ And(temp_vec.V16B(), mask_vec.V16B(), input_vec.V16B());
+
+  // Compare characters.
+  if (char_size() == 1) {
+    __ Cmeq(temp_vec.V16B(), temp_vec.V16B(), char_vec.V16B());
+  } else {
+    __ Cmeq(temp_vec.V8H(), temp_vec.V8H(), char_vec.V8H());
+  }
+
+  // Narrow the result to 64 bit.
+  VRegister result_vec = v4;
+  __ Shrn(result_vec.V8B(), temp_vec.V8H(), 4 * char_size());
+  __ Umov(x9, result_vec.V1D(), 0);
+  __ Cbnz(x9, &found);
+
+  AdvanceCurrentPosition(kCharsPerVector);
+  CheckPosition(check_offset, &scalar);
+  __ B(&simd_loop);
+
+  // Match found. Calculate index and jump to on_match.
+  __ Bind(&found);
+  CountTrailingZeros(x8, x9);
+  __ Lsr(x8, x8, 2);
+  __ Add(current_input_offset(), current_input_offset(), w8);
+  LoadCurrentCharacterUnchecked(cp_offset, 1);
+  __ B(on_match);
+
+  __ Bind(&scalar);
+}
+
+bool RegExpMacroAssemblerARM64::SkipUntilCharUseSimd(int advance_by) {
+  return v8_flags.regexp_simd && advance_by == 1;
+}
+
+void RegExpMacroAssemblerARM64::SkipUntilCharSimd(int cp_offset, int advance_by,
+                                                  unsigned character,
+                                                  int bounds_check_offset,
+                                                  Label* on_match,
+                                                  Label* on_no_match) {
+  Label scalar, simd_loop, found;
+  static constexpr int kVectorSize = 16;
+  const int kCharsPerVector = kVectorSize / char_size();
+
+  static constexpr int kCheckPositionOffset = -1;
+  const int check_offset =
+      bounds_check_offset + kCharsPerVector + kCheckPositionOffset;
+  DCHECK_GE(check_offset, 0);
+  CheckPosition(check_offset, &scalar);
+
+  VRegister char_vec = v0;
+  __ Mov(w11, character);
+  if (char_size() == 1) {
+    __ Dup(char_vec.V16B(), w11);
+  } else {
+    __ Dup(char_vec.V8H(), w11);
+  }
+
+  __ Bind(&simd_loop);
+  // Load next characters into vector.
+  VRegister input_vec = v1;
+  __ Add(x8, input_end(), Operand(current_input_offset(), SXTW));
+  __ Add(x8, x8, cp_offset * char_size());
+  __ Ld1(input_vec.V16B(), MemOperand(x8));
+
+  VRegister eq = v2;
+  if (char_size() == 1) {
+    __ Cmeq(eq.V16B(), input_vec.V16B(), char_vec.V16B());
+  } else {
+    __ Cmeq(eq.V8H(), input_vec.V8H(), char_vec.V8H());
+  }
+
+  // Narrow to 64 bits.
+  __ Shrn(eq.V8B(), eq.V8H(), 4 * char_size());
+  __ Umov(x9, eq.V1D(), 0);
+  __ Cbnz(x9, &found);
+
+  AdvanceCurrentPosition(kCharsPerVector);
+  CheckPosition(check_offset, &scalar);
+  __ B(&simd_loop);
+
+  __ Bind(&found);
+  CountTrailingZeros(x8, x9);
+  __ Lsr(x8, x8, 2);
+
+  __ Add(current_input_offset(), current_input_offset(), w8);
+  LoadCurrentCharacterUnchecked(cp_offset, 1);
+  __ B(on_match);
+
+  __ Bind(&scalar);
+}
+
+bool RegExpMacroAssemblerARM64::SkipUntilCharOrCharUseSimd(int advance_by) {
+  return v8_flags.regexp_simd && advance_by == 1;
+}
+
+void RegExpMacroAssemblerARM64::SkipUntilCharOrCharSimd(
+    int cp_offset, int advance_by, unsigned char1, unsigned char2,
+    int bounds_check_offset, Label* on_match, Label* on_no_match) {
+  Label scalar, simd_loop, found;
+  static constexpr int kVectorSize = 16;
+  const int kCharsPerVector = kVectorSize / char_size();
+
+  static constexpr int kCheckPositionOffset = -1;
+  const int check_offset =
+      bounds_check_offset + kCharsPerVector + kCheckPositionOffset;
+  CheckPosition(check_offset, &scalar);
+
+  VRegister char1_vec = v0;
+  VRegister char2_vec = v1;
+
+  __ Mov(w11, char1);
+  __ Mov(w12, char2);
+  if (char_size() == 1) {
+    __ Dup(char1_vec.V16B(), w11);
+    __ Dup(char2_vec.V16B(), w12);
+  } else {
+    __ Dup(char1_vec.V8H(), w11);
+    __ Dup(char2_vec.V8H(), w12);
+  }
+
+  __ Bind(&simd_loop);
+  // Load next characters into vector.
+  VRegister input_vec = v2;
+  __ Add(x8, input_end(), Operand(current_input_offset(), SXTW));
+  __ Add(x8, x8, cp_offset * char_size());
+  __ Ld1(input_vec.V16B(), MemOperand(x8));
+
+  VRegister eq1 = v4;
+  VRegister eq2 = v3;
+
+  if (char_size() == 1) {
+    __ Cmeq(eq1.V16B(), input_vec.V16B(), char1_vec.V16B());
+    __ Cmeq(eq2.V16B(), input_vec.V16B(), char2_vec.V16B());
+  } else {
+    __ Cmeq(eq1.V8H(), input_vec.V8H(), char1_vec.V8H());
+    __ Cmeq(eq2.V8H(), input_vec.V8H(), char2_vec.V8H());
+  }
+  __ Orr(eq1.V16B(), eq1.V16B(), eq2.V16B());
+
+  // Narrow to 64 bits.
+  __ Shrn(eq1.V8B(), eq1.V8H(), 4 * char_size());
+  __ Umov(x9, eq1.V1D(), 0);
+  __ Cbnz(x9, &found);
+
+  AdvanceCurrentPosition(kCharsPerVector);
+  CheckPosition(check_offset, &scalar);
+  __ B(&simd_loop);
+
+  __ Bind(&found);
+  CountTrailingZeros(x8, x9);
+  __ Lsr(x8, x8, 2);
+
+  __ Add(current_input_offset(), current_input_offset(), w8);
+  LoadCurrentCharacterUnchecked(cp_offset, 1);
+  __ B(on_match);
+
+  __ Bind(&scalar);
 }
 
 void RegExpMacroAssemblerARM64::SkipUntilOneOfMasked(
@@ -769,10 +1026,10 @@ void RegExpMacroAssemblerARM64::SkipUntilOneOfMasked(
     unsigned mask2, Label* on_match1, Label* on_match2, Label* on_failure) {
   Label scalar_repeat;
   const bool use_simd = SkipUntilOneOfMaskedUseSimd(advance_by);
-  const int character_count =
-      4 - base::bits::CountLeadingZeros32(both_mask) / kBitsPerByte;
-  DCHECK_EQ(character_count, 4);  // TODO(pthier): Support other variants.
-  DCHECK_EQ(mode_, LATIN1);       // TODO(pthier): Support 2-byte.
+  // Number of characters loaded and width of mask/chars to check.
+  // TODO(pthier): Support/optimize other variants.
+  static constexpr int character_count = 4;
+  DCHECK_EQ(mode(), LATIN1);  // TODO(pthier): Support 2-byte.
   if (use_simd) {
     // We load the 16 characters from the subject into 4 different vector
     // registers, each offset by 1. This is required as we want to check 4
@@ -794,7 +1051,7 @@ void RegExpMacroAssemblerARM64::SkipUntilOneOfMasked(
     // Fallback to scalar version if there are less than kCharsPerVector +
     // character_count - 1 chars left in the subject. We subtract 1 from
     // kCharsPerVector because CheckPosition assumes we are reading 1 character
-    // plus max_offset. So the -1 is the the character that is assumed to be
+    // plus max_offset. So the -1 is the character that is assumed to be
     // read by default.
     const int max_stride_offset =
         max_offset + kCharsPerVector - 1 + character_count - 1;
@@ -898,6 +1155,7 @@ void RegExpMacroAssemblerARM64::SkipUntilOneOfMasked(
   {
     Label found;
     Bind(&scalar_repeat);
+    DCHECK_GE(max_offset, cp_offset + character_count - 1);
     CheckPosition(max_offset, on_failure);
     LoadCurrentCharacterUnchecked(cp_offset, character_count);
     __ And(w10, current_character(), both_mask);
@@ -924,41 +1182,126 @@ bool RegExpMacroAssemblerARM64::SkipUntilOneOfMaskedUseSimd(int advance_by) {
   return v8_flags.regexp_simd && advance_by * char_size() == 1;
 }
 
-bool RegExpMacroAssemblerARM64::CheckSpecialClassRanges(
+bool RegExpMacroAssemblerARM64::SkipUntilOneOfMasked3UseSimd(
+    const SkipUntilOneOfMasked3Args& args) {
+  return v8_flags.regexp_simd && char_size() == 1;
+}
+
+void RegExpMacroAssemblerARM64::SkipUntilOneOfMasked3(
+    const SkipUntilOneOfMasked3Args& args) {
+  if (!SkipUntilOneOfMasked3UseSimd(args)) {
+    RegExpMacroAssembler::SkipUntilOneOfMasked3(args);
+    return;
+  }
+
+  DCHECK(!args.bc0_nibble_table.is_null());
+  DCHECK(!args.bc0_table.is_null());
+
+  Label scalar_fallback;
+
+  // We need to load 4 chars at bc1 and bc4.
+  static constexpr int kCharsPerLoad = 4;
+  int bounds_check_offset =
+      std::max(args.bc1_bounds_check_offset, args.bc4_bounds_check_offset);
+  DCHECK_LE(args.bc0_cp_offset, bounds_check_offset);
+
+  EmitSkipUntilBitInTableSimdHelper(
+      args.bc0_cp_offset, args.bc0_advance_by, args.bc0_nibble_table,
+      bounds_check_offset, &scalar_fallback,
+      [&](Register index, Register callee_saved) {
+        // SkipUntilBitInTable has matched at offset `index`. Bounds checks
+        // have ensured we can safely perform the below loads without checks.
+        //
+        // The following inner checks are done using simple scalar code.
+        Label bc4_load, continue_outer_loop, pop_and_goto_bc5_on_equal,
+            pop_and_goto_bc6_on_equal;
+
+        // The current position is temporarily advanced for this inner block.
+        // If no match is found, it is reverted to the previous state before
+        // returning to simd code for the next loop iteration.
+        // We use free scratch registers x14 and x15 to save
+        // current_input_offset and callee_saved, avoiding slow stack push/pop
+        // memory operations on the mismatch path.
+        __ Mov(x14, current_input_offset().X());
+        __ Mov(x15, callee_saved);
+        __ Add(current_input_offset(), current_input_offset(),
+               Operand(index, SXTW));
+
+        // bc1: Load.
+        LoadCurrentCharacter(args.bc1_cp_offset, nullptr, false, kCharsPerLoad);
+
+        // bc2: Check.
+        CheckCharacterAfterAnd(args.bc2_characters, args.bc2_mask, &bc4_load);
+        GoTo(&continue_outer_loop);
+
+        Bind(&bc4_load);
+        // bc4: Load.
+        LoadCurrentCharacter(args.bc4_cp_offset, nullptr, false, kCharsPerLoad);
+
+        // bc5, bc6, bc7.
+        CheckCharacterAfterAnd(args.bc5_characters, args.bc5_mask,
+                               &pop_and_goto_bc5_on_equal);
+        CheckCharacterAfterAnd(args.bc6_characters, args.bc6_mask,
+                               &pop_and_goto_bc6_on_equal);
+        CheckNotCharacterAfterAnd(args.bc7_characters, args.bc7_mask,
+                                  &continue_outer_loop);
+
+        // Success cases:
+        GoTo(args.fallthrough_jump_target);
+
+        Bind(&pop_and_goto_bc5_on_equal);
+        GoTo(args.bc5_on_equal);
+
+        Bind(&pop_and_goto_bc6_on_equal);
+        GoTo(args.bc6_on_equal);
+
+        Bind(&continue_outer_loop);
+        // Restore the previous current position before continuing.
+        __ Mov(callee_saved, x15);
+        __ Mov(current_input_offset().X(), x14);
+      });
+
+  Bind(&scalar_fallback);
+  // TODO(jgruber): The fallback is only reached when close to the end of the
+  // subject string, and simd can no longer be used. Jump directly to the scalar
+  // path.
+  RegExpMacroAssembler::SkipUntilOneOfMasked3(args);
+}
+
+void RegExpMacroAssemblerARM64::CheckSpecialClassRanges(
     StandardCharacterSet type, Label* on_no_match) {
+  DCHECK(CanOptimizeSpecialClassRanges(type));
   // Range checks (c in min..max) are generally implemented by an unsigned
   // (c - min) <= (max - min) check
   // TODO(jgruber): No custom implementation (yet): s(UC16), S(UC16).
   switch (type) {
-    case StandardCharacterSet::kWhitespace:
+    case StandardCharacterSet::kWhitespace: {
       // Match space-characters.
-      if (mode_ == LATIN1) {
-        // One byte space characters are '\t'..'\r', ' ' and \u00a0.
-        Label success;
-        // Check for ' ' or 0x00A0.
-        __ Cmp(current_character(), ' ');
-        __ Ccmp(current_character(), 0x00A0, ZFlag, ne);
-        __ B(eq, &success);
-        // Check range 0x09..0x0D.
-        __ Sub(w10, current_character(), '\t');
-        CompareAndBranchOrBacktrack(w10, '\r' - '\t', hi, on_no_match);
-        __ Bind(&success);
-        return true;
-      }
-      return false;
+      DCHECK_EQ(mode(), LATIN1);
+      // One byte space characters are '\t'..'\r', ' ' and \u00a0.
+      Label success;
+      // Check for ' ' or 0x00A0.
+      __ Cmp(current_character(), ' ');
+      __ Ccmp(current_character(), 0x00A0, ZFlag, ne);
+      __ B(eq, &success);
+      // Check range 0x09..0x0D.
+      __ Sub(w10, current_character(), '\t');
+      CompareAndBranchOrBacktrack(w10, '\r' - '\t', hi, on_no_match);
+      __ Bind(&success);
+      break;
+    }
     case StandardCharacterSet::kNotWhitespace:
-      // The emitted code for generic character classes is good enough.
-      return false;
+      UNREACHABLE();
     case StandardCharacterSet::kDigit:
       // Match ASCII digits ('0'..'9').
       __ Sub(w10, current_character(), '0');
       CompareAndBranchOrBacktrack(w10, '9' - '0', hi, on_no_match);
-      return true;
+      break;
     case StandardCharacterSet::kNotDigit:
       // Match ASCII non-digits.
       __ Sub(w10, current_character(), '0');
       CompareAndBranchOrBacktrack(w10, '9' - '0', ls, on_no_match);
-      return true;
+      break;
     case StandardCharacterSet::kNotLineTerminator: {
       // Match non-newlines (not 0x0A('\n'), 0x0D('\r'), 0x2028 and 0x2029)
       // Here we emit the conditional branch only once at the end to make branch
@@ -966,7 +1309,7 @@ bool RegExpMacroAssemblerARM64::CheckSpecialClassRanges(
       // as soon as a character matches.
       __ Cmp(current_character(), 0x0A);
       __ Ccmp(current_character(), 0x0D, ZFlag, ne);
-      if (mode_ == UC16) {
+      if (mode() == UC16) {
         __ Sub(w10, current_character(), 0x2028);
         // If the Z flag was set we clear the flags to force a branch.
         __ Ccmp(w10, 0x2029 - 0x2028, NoFlag, ne);
@@ -975,7 +1318,7 @@ bool RegExpMacroAssemblerARM64::CheckSpecialClassRanges(
       } else {
         BranchOrBacktrack(eq, on_no_match);
       }
-      return true;
+      break;
     }
     case StandardCharacterSet::kLineTerminator: {
       // Match newlines (0x0A('\n'), 0x0D('\r'), 0x2028 and 0x2029)
@@ -983,7 +1326,7 @@ bool RegExpMacroAssemblerARM64::CheckSpecialClassRanges(
       // the conditional branch.
       __ Cmp(current_character(), 0x0A);
       __ Ccmp(current_character(), 0x0D, ZFlag, ne);
-      if (mode_ == UC16) {
+      if (mode() == UC16) {
         __ Sub(w10, current_character(), 0x2028);
         // If the Z flag was set we clear the flags to force a fall-through.
         __ Ccmp(w10, 0x2029 - 0x2028, NoFlag, ne);
@@ -992,10 +1335,10 @@ bool RegExpMacroAssemblerARM64::CheckSpecialClassRanges(
       } else {
         BranchOrBacktrack(ne, on_no_match);
       }
-      return true;
+      break;
     }
     case StandardCharacterSet::kWord: {
-      if (mode_ != LATIN1) {
+      if (mode() != LATIN1) {
         // Table is 256 entries, so all Latin1 characters can be tested.
         CompareAndBranchOrBacktrack(current_character(), 'z', hi, on_no_match);
       }
@@ -1003,11 +1346,11 @@ bool RegExpMacroAssemblerARM64::CheckSpecialClassRanges(
       __ Mov(x10, map);
       __ Ldrb(w10, MemOperand(x10, current_character(), UXTW));
       CompareAndBranchOrBacktrack(w10, 0, eq, on_no_match);
-      return true;
+      break;
     }
     case StandardCharacterSet::kNotWord: {
       Label done;
-      if (mode_ != LATIN1) {
+      if (mode() != LATIN1) {
         // Table is 256 entries, so all Latin1 characters can be tested.
         __ Cmp(current_character(), 'z');
         __ B(hi, &done);
@@ -1017,12 +1360,60 @@ bool RegExpMacroAssemblerARM64::CheckSpecialClassRanges(
       __ Ldrb(w10, MemOperand(x10, current_character(), UXTW));
       CompareAndBranchOrBacktrack(w10, 0, ne, on_no_match);
       __ Bind(&done);
-      return true;
+      break;
     }
     case StandardCharacterSet::kEverything:
       // Match any character.
-      return true;
+      break;
   }
+}
+
+bool RegExpMacroAssemblerARM64::CanTableSwitchOnBits() { return true; }
+
+void RegExpMacroAssemblerARM64::TableSwitchOnBits(int shift, int table_size,
+                                                  Label* table) {
+  DCHECK(base::bits::IsPowerOfTwo(table_size));
+  const int index_bits = base::bits::WhichPowerOfTwo(table_size);
+  // Extract the index window (current_character >> shift) & (table_size - 1)
+  // and load the table-relative target offset the table holds for it. The
+  // offsets are table-relative (target minus the table's own position, as
+  // written by WriteJumpTableEntry), so the target is reconstructed by adding
+  // the table's runtime address, still held in x11 from the Adr above.
+  __ Ubfx(w10, current_character(), shift, index_bits);
+  __ Adr(x11, table, MacroAssembler::kAdrFar);
+  // Scale the index by kInt32Size (the entry size) to address the table.
+  __ Ldrsw(x10, MemOperand(x11, x10, LSL, 2));
+  __ Add(x10, x11, x10);
+  __ Br(x10);
+}
+
+void RegExpMacroAssemblerARM64::EmitTableSwitchTable(
+    Label* table, base::Vector<Label* const> targets) {
+  // The table is emitted straight into the instruction stream, so keep the
+  // constant and veneer pools out of the entries and align for the word loads
+  // in TableSwitchOnBits. The caller guarantees the preceding code ends with
+  // an unconditional control transfer and that every target is bound.
+  //
+  // The entries are raw offset words, not instructions. Bracket them with
+  // traps so that a stray fall-through or a jump into the data (rather than
+  // through the indirect dispatch) faults instead of executing the offsets
+  // as code. Both traps are kept inside the pool scope so nothing is inserted
+  // between them and the table.
+  const int table_size_in_bytes = static_cast<int>(targets.size()) * kInt32Size;
+  MacroAssembler::BlockPoolsScope no_pools(
+      masm_.get(), table_size_in_bytes + 2 * kInstrSize);
+  __ Brk(0);
+  __ Align(kInt32Size);
+  __ Bind(table);
+  // WriteJumpTableEntry emits each table-relative offset and records it in the
+  // jump table info, which lets the generated-code validator skip the data
+  // instead of decoding it as instructions.
+  const int table_pos = table->pos();
+  for (Label* target : targets) {
+    DCHECK(target->is_bound());
+    __ WriteJumpTableEntry(target, table_pos);
+  }
+  __ Brk(0);
 }
 
 void RegExpMacroAssemblerARM64::Fail() {
@@ -1031,44 +1422,31 @@ void RegExpMacroAssemblerARM64::Fail() {
 }
 
 void RegExpMacroAssemblerARM64::LoadRegExpStackPointerFromMemory(Register dst) {
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_stack_pointer(isolate());
-  __ Mov(dst, ref);
-  __ Ldr(dst, MemOperand(dst));
+  __ Ldr(dst, MemOperand(regexp_stack(), Stack::kStackPointerOffset));
 }
 
-void RegExpMacroAssemblerARM64::StoreRegExpStackPointerToMemory(
-    Register src, Register scratch) {
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_stack_pointer(isolate());
-  __ Mov(scratch, ref);
-  __ Str(src, MemOperand(scratch));
+void RegExpMacroAssemblerARM64::StoreRegExpStackPointerToMemory(Register src) {
+  __ Str(src, MemOperand(regexp_stack(), Stack::kStackPointerOffset));
 }
 
 void RegExpMacroAssemblerARM64::PushRegExpBasePointer(Register stack_pointer,
                                                       Register scratch) {
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_memory_top_address(isolate());
-  __ Mov(scratch, ref);
-  __ Ldr(scratch, MemOperand(scratch));
+  __ Ldr(scratch, MemOperand(regexp_stack(), Stack::kMemoryTopOffset));
   __ Sub(scratch, stack_pointer, scratch);
   __ Str(scratch, MemOperand(frame_pointer(), kRegExpStackBasePointerOffset));
 }
 
 void RegExpMacroAssemblerARM64::PopRegExpBasePointer(Register stack_pointer_out,
                                                      Register scratch) {
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_memory_top_address(isolate());
   __ Ldr(stack_pointer_out,
          MemOperand(frame_pointer(), kRegExpStackBasePointerOffset));
-  __ Mov(scratch, ref);
-  __ Ldr(scratch, MemOperand(scratch));
+  __ Ldr(scratch, MemOperand(regexp_stack(), Stack::kMemoryTopOffset));
   __ Add(stack_pointer_out, stack_pointer_out, scratch);
-  StoreRegExpStackPointerToMemory(stack_pointer_out, scratch);
+  StoreRegExpStackPointerToMemory(stack_pointer_out);
 }
 
 DirectHandle<HeapObject> RegExpMacroAssemblerARM64::GetCode(
-    DirectHandle<String> source, RegExpFlags flags) {
+    DirectHandle<RegExpData> re_data, Flags flags) {
   Label return_w0;
   // Finalize code - write the entry point code now we know how many
   // registers we need.
@@ -1126,14 +1504,26 @@ DirectHandle<HeapObject> RegExpMacroAssemblerARM64::GetCode(
             ((kNumberOfStackLocals * kWRegPerXReg) + align_mask) & ~align_mask);
   __ Claim(kNumberOfStackLocals * kWRegPerXReg);
 
-  // Initialize backtrack stack pointer. It must not be clobbered from here on.
-  // Note the backtrack_stackpointer is callee-saved.
-  static_assert(backtrack_stackpointer() == x23);
-  LoadRegExpStackPointerFromMemory(backtrack_stackpointer());
+  // The body has been fully emitted, so backtrack_stack_used() is now final: it
+  // is true iff some op pushed, popped, or transferred the backtrack stack
+  // pointer. Patterns that never do skip the backtrack stack setup, the fail
+  // label, and the teardown below.
+  if (backtrack_stack_used()) {
+    __ Mov(regexp_stack(),
+           ExternalReference::address_of_regexp_stack_thread_local(isolate()));
 
-  // Store the regexp base pointer - we'll later restore it / write it to
-  // memory when returning from this irregexp code object.
-  PushRegExpBasePointer(backtrack_stackpointer(), x11);
+    // Initialize backtrack stack pointer. It must not be clobbered from here
+    // on. Note the backtrack_stackpointer is callee-saved.
+    static_assert(backtrack_stackpointer() == x23);
+    LoadRegExpStackPointerFromMemory(backtrack_stackpointer());
+
+    // Store the regexp base pointer - we'll later restore it / write it to
+    // memory when returning from this irregexp code object. Captured with an
+    // empty stack (delta 0), before the fail label is pushed below, so the
+    // teardown on exit and between global iterations restores to the same
+    // point (regexp::StackScope verifies this delta is unchanged).
+    PushRegExpBasePointer(backtrack_stackpointer(), x11);
+  }
 
   // Set the number of registers we will need to allocate, that is:
   //   - (num_registers_ - kNumCachedRegisters) (W registers)
@@ -1142,7 +1532,16 @@ DirectHandle<HeapObject> RegExpMacroAssemblerARM64::GetCode(
   const int num_wreg_to_allocate =
       (num_stack_registers + align_mask) & ~align_mask;
 
-  {
+  // Skip the JS stack guard check for patterns whose register file fits within
+  // the stack limit's guaranteed slack: allocating it then can never push the
+  // stack past the point the check would catch, so the check is pure overhead
+  // on every match. This is the same slack that lets optimized JS elide the
+  // entry stack check for small leaf frames (see the static_assert and
+  // CodeGenerator::ShouldApplyOffsetToStackCheck).
+  static constexpr int kMaxRegistersWithoutStackCheck = 32;
+  static_assert(kMaxRegistersWithoutStackCheck * kWRegSize <=
+                kStackLimitSlackForDeoptimizationInBytes);
+  if (num_registers_ > kMaxRegistersWithoutStackCheck) {
     // Check if we have space on the stack.
     Label stack_limit_hit, stack_ok;
 
@@ -1167,9 +1566,18 @@ DirectHandle<HeapObject> RegExpMacroAssemblerARM64::GetCode(
     __ B(&return_w0);
 
     __ Bind(&stack_limit_hit);
+    // Without a backtrack stack, backtrack_stackpointer() was never
+    // initialized above; storing it would corrupt the saved stack pointer
+    // (regexp::StackScope verifies it is unchanged across the exec call).
+    if (backtrack_stack_used()) {
+      StoreRegExpStackPointerToMemory(backtrack_stackpointer());
+    }
     CallCheckStackGuardState(x10, extra_space_for_variables);
     // If returned value is non-zero, we exit with the returned value as result.
     __ Cbnz(w0, &return_w0);
+    if (backtrack_stack_used()) {
+      LoadRegExpStackPointerFromMemory(backtrack_stackpointer());
+    }
 
     __ Bind(&stack_ok);
   }
@@ -1196,7 +1604,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerARM64::GetCode(
   // minus one.
   __ Sub(string_start_minus_one(), current_input_offset(), char_size());
   __ Sub(string_start_minus_one(), string_start_minus_one(),
-         Operand(start_offset(), LSL, (mode_ == UC16) ? 1 : 0));
+         Operand(start_offset(), LSL, (mode() == UC16) ? 1 : 0));
   // We can store this value twice in an X register for initializing
   // on-stack registers later.
   __ Orr(twice_non_position_value(), string_start_minus_one().X(),
@@ -1225,12 +1633,27 @@ DirectHandle<HeapObject> RegExpMacroAssemblerARM64::GetCode(
     ClearRegisters(0, num_saved_registers_ - 1);
   }
 
+  if (backtrack_stack_used() && fail_label() != nullptr) {
+    // Push the fail label (see set_fail_label / prologue_pushes_fail_label).
+    // Global matches re-enter here per iteration, each having restored the
+    // stack to base via PopRegExpBasePointer first, so it is refreshed.
+    PushBacktrack(fail_label());
+  }
+
   // Execute.
   __ B(&start_label_);
 
   if (backtrack_label_.is_linked()) {
     __ Bind(&backtrack_label_);
-    Backtrack();
+    if (backtrack_stack_used()) {
+      EmitBacktrack();
+    } else {
+      // Nothing was pushed, so the only possible backtrack target is the fail
+      // label. Fail directly instead of popping a stack that was never set
+      // up. Reached e.g. by the bounds check of a single character class like
+      // /[abc]/.
+      Fail();
+    }
   }
 
   if (success_label_.is_linked()) {
@@ -1256,7 +1679,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerARM64::GetCode(
       }
       // input_start has a start_offset offset on entry. We need to include
       // it when computing the length of the whole string.
-      if (mode_ == UC16) {
+      if (mode() == UC16) {
         __ Add(input_length, start_offset(), Operand(w10, LSR, 1));
       } else {
         __ Add(input_length, start_offset(), w10);
@@ -1275,7 +1698,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerARM64::GetCode(
           __ Mov(first_capture_start, capture_start);
         }
         // Offsets need to be relative to the start of the string.
-        if (mode_ == UC16) {
+        if (mode() == UC16) {
           __ Add(capture_start, input_length, Operand(capture_start, ASR, 1));
           __ Add(capture_end, input_length, Operand(capture_end, ASR, 1));
         } else {
@@ -1306,7 +1729,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerARM64::GetCode(
             __ Ldp(capture_end, capture_start,
                    MemOperand(base, -kSystemPointerSize, PostIndex));
             // Offsets need to be relative to the start of the string.
-            if (mode_ == UC16) {
+            if (mode() == UC16) {
               __ Add(capture_start, input_length,
                      Operand(capture_start, ASR, 1));
               __ Add(capture_end, input_length, Operand(capture_end, ASR, 1));
@@ -1325,7 +1748,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerARM64::GetCode(
           __ Bind(&loop);
           __ Ldp(capture_end, capture_start,
                  MemOperand(base, -kSystemPointerSize, PostIndex));
-          if (mode_ == UC16) {
+          if (mode() == UC16) {
             __ Add(capture_start, input_length, Operand(capture_start, ASR, 1));
             __ Add(capture_end, input_length, Operand(capture_end, ASR, 1));
           } else {
@@ -1368,9 +1791,11 @@ DirectHandle<HeapObject> RegExpMacroAssemblerARM64::GetCode(
       __ Str(output_size,
              MemOperand(frame_pointer(), kNumOutputRegistersOffset));
 
-      // Restore the original regexp stack pointer value (effectively, pop the
-      // stored base pointer).
-      PopRegExpBasePointer(backtrack_stackpointer(), x11);
+      if (backtrack_stack_used()) {
+        // Restore the original regexp stack pointer value (effectively, pop the
+        // stored base pointer).
+        PopRegExpBasePointer(backtrack_stackpointer(), x11);
+      }
 
       if (global_with_zero_length_check()) {
         // Special case for zero-length matches.
@@ -1383,7 +1808,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerARM64::GetCode(
         Label advance;
         __ bind(&advance);
         __ Add(current_input_offset(), current_input_offset(),
-               Operand((mode_ == UC16) ? 2 : 1));
+               Operand((mode() == UC16) ? 2 : 1));
         if (global_unicode()) CheckNotInSurrogatePair(0, &advance);
       }
 
@@ -1402,9 +1827,11 @@ DirectHandle<HeapObject> RegExpMacroAssemblerARM64::GetCode(
   }
 
   __ Bind(&return_w0);
-  // Restore the original regexp stack pointer value (effectively, pop the
-  // stored base pointer).
-  PopRegExpBasePointer(backtrack_stackpointer(), x11);
+  if (backtrack_stack_used()) {
+    // Restore the original regexp stack pointer value (effectively, pop the
+    // stored base pointer).
+    PopRegExpBasePointer(backtrack_stackpointer(), x11);
+  }
 
   __ LeaveFrame(StackFrame::IRREGEXP);
   __ PopCPURegList(registers_to_retain);
@@ -1414,7 +1841,11 @@ DirectHandle<HeapObject> RegExpMacroAssemblerARM64::GetCode(
   if (check_preempt_label_.is_linked()) {
     __ Bind(&check_preempt_label_);
 
-    StoreRegExpStackPointerToMemory(backtrack_stackpointer(), x10);
+    // Only EmitBacktrack() (which pops the backtrack stack) links this label,
+    // so a linked preempt target implies the backtrack stack is live and its
+    // pointer is initialized for the store/reload below.
+    DCHECK(backtrack_stack_used());
+    StoreRegExpStackPointerToMemory(backtrack_stackpointer());
 
     SaveLinkRegister();
     PushCachedRegisters();
@@ -1434,7 +1865,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerARM64::GetCode(
   if (stack_overflow_label_.is_linked()) {
     __ Bind(&stack_overflow_label_);
 
-    StoreRegExpStackPointerToMemory(backtrack_stackpointer(), x10);
+    StoreRegExpStackPointerToMemory(backtrack_stackpointer());
 
     SaveLinkRegister();
     PushCachedRegisters();
@@ -1474,14 +1905,11 @@ DirectHandle<HeapObject> RegExpMacroAssemblerARM64::GetCode(
           .set_self_reference(masm_->CodeObject())
           .set_empty_source_position_table()
           .Build();
-  PROFILE(masm_->isolate(),
-          RegExpCodeCreateEvent(Cast<AbstractCode>(code), source, flags));
+  LogCode(masm_->isolate(), code, re_data, flags);
   return Cast<HeapObject>(code);
 }
 
-void RegExpMacroAssemblerARM64::GoTo(Label* to) {
-  BranchOrBacktrack(al, to);
-}
+void RegExpMacroAssemblerARM64::GoTo(Label* to) { BranchOrBacktrack(al, to); }
 
 void RegExpMacroAssemblerARM64::IfRegisterGE(int reg, int comparand,
                                              Label* if_ge) {
@@ -1489,13 +1917,11 @@ void RegExpMacroAssemblerARM64::IfRegisterGE(int reg, int comparand,
   CompareAndBranchOrBacktrack(to_compare, comparand, ge, if_ge);
 }
 
-
 void RegExpMacroAssemblerARM64::IfRegisterLT(int reg, int comparand,
                                              Label* if_lt) {
   Register to_compare = GetRegister(reg, w10);
   CompareAndBranchOrBacktrack(to_compare, comparand, lt, if_lt);
 }
-
 
 void RegExpMacroAssemblerARM64::IfRegisterEqPos(int reg, Label* if_eq) {
   Register to_compare = GetRegister(reg, w10);
@@ -1504,21 +1930,18 @@ void RegExpMacroAssemblerARM64::IfRegisterEqPos(int reg, Label* if_eq) {
 }
 
 RegExpMacroAssembler::IrregexpImplementation
-    RegExpMacroAssemblerARM64::Implementation() {
+RegExpMacroAssemblerARM64::Implementation() {
   return kARM64Implementation;
 }
-
 
 void RegExpMacroAssemblerARM64::PopCurrentPosition() {
   Pop(current_input_offset());
 }
 
-
 void RegExpMacroAssemblerARM64::PopRegister(int register_index) {
   Pop(w10);
   StoreRegister(register_index, w10);
 }
-
 
 void RegExpMacroAssemblerARM64::PushBacktrack(Label* label) {
   if (label->is_bound()) {
@@ -1537,12 +1960,10 @@ void RegExpMacroAssemblerARM64::PushBacktrack(Label* label) {
   CheckStackLimit();
 }
 
-
 void RegExpMacroAssemblerARM64::PushCurrentPosition() {
   Push(current_input_offset());
   CheckStackLimit();
 }
-
 
 void RegExpMacroAssemblerARM64::PushRegister(int register_index,
                                              StackCheckFlag check_stack_limit) {
@@ -1554,7 +1975,6 @@ void RegExpMacroAssemblerARM64::PushRegister(int register_index,
     AssertAboveStackLimitMinusSlack();
   }
 }
-
 
 void RegExpMacroAssemblerARM64::ReadCurrentPositionFromRegister(int reg) {
   RegisterState register_state = GetRegisterState(reg);
@@ -1575,10 +1995,8 @@ void RegExpMacroAssemblerARM64::ReadCurrentPositionFromRegister(int reg) {
 }
 
 void RegExpMacroAssemblerARM64::WriteStackPointerToRegister(int reg) {
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_memory_top_address(isolate());
-  __ Mov(x10, ref);
-  __ Ldr(x10, MemOperand(x10));
+  set_backtrack_stack_used();
+  __ Ldr(x10, MemOperand(regexp_stack(), Stack::kMemoryTopOffset));
   __ Sub(x10, backtrack_stackpointer(), x10);
   if (v8_flags.debug_code) {
     __ Cmp(x10, Operand(w10, SXTW));
@@ -1589,11 +2007,9 @@ void RegExpMacroAssemblerARM64::WriteStackPointerToRegister(int reg) {
 }
 
 void RegExpMacroAssemblerARM64::ReadStackPointerFromRegister(int reg) {
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_memory_top_address(isolate());
+  set_backtrack_stack_used();
   Register read_from = GetRegister(reg, w10);
-  __ Mov(x11, ref);
-  __ Ldr(x11, MemOperand(x11));
+  __ Ldr(x11, MemOperand(regexp_stack(), Stack::kMemoryTopOffset));
   __ Add(backtrack_stackpointer(), x11, Operand(read_from, SXTW));
 }
 
@@ -1609,7 +2025,6 @@ void RegExpMacroAssemblerARM64::SetCurrentPositionFromEnd(int by) {
   __ Bind(&after_position);
 }
 
-
 void RegExpMacroAssemblerARM64::SetRegister(int register_index, int to) {
   DCHECK(register_index >= num_saved_registers_);  // Reserved for positions!
   Register set_to = wzr;
@@ -1620,12 +2035,10 @@ void RegExpMacroAssemblerARM64::SetRegister(int register_index, int to) {
   StoreRegister(register_index, set_to);
 }
 
-
 bool RegExpMacroAssemblerARM64::Succeed() {
   __ B(&success_label_);
   return global();
 }
-
 
 void RegExpMacroAssemblerARM64::WriteCurrentPositionToRegister(int reg,
                                                                int cp_offset) {
@@ -1636,7 +2049,6 @@ void RegExpMacroAssemblerARM64::WriteCurrentPositionToRegister(int reg,
   }
   StoreRegister(reg, position);
 }
-
 
 void RegExpMacroAssemblerARM64::ClearRegisters(int reg_from, int reg_to) {
   DCHECK(reg_from <= reg_to);
@@ -1667,13 +2079,15 @@ void RegExpMacroAssemblerARM64::ClearRegisters(int reg_from, int reg_to) {
   if (num_registers > 0) {
     // If there are some remaining registers, they are stored on the stack.
     DCHECK_LE(kNumCachedRegisters, reg_from);
+    DCHECK_EQ(num_registers % 2, 0);
 
     // Move down the indexes of the registers on stack to get the correct offset
     // in memory.
     reg_from -= kNumCachedRegisters;
     reg_to -= kNumCachedRegisters;
-    // We should not unroll the loop for less than 2 registers.
-    static_assert(kNumRegistersToUnroll > 2);
+    // The loop below handles 8 registers per iteration; ensure the unroll
+    // threshold is high enough that after aligning to 8 there is still work.
+    static_assert(kNumRegistersToUnroll >= 8);
     // We position the base pointer to (reg_from + 1).
     int base_offset =
         kFirstRegisterOnStackOffset - kWRegSize - (kWRegSize * reg_from);
@@ -1681,18 +2095,37 @@ void RegExpMacroAssemblerARM64::ClearRegisters(int reg_from, int reg_to) {
       Register base = x10;
       __ Add(base, frame_pointer(), base_offset);
 
+      // Align to a multiple of 8 with individual stores.
+      while (num_registers % 8 != 0) {
+        __ Str(twice_non_position_value(),
+               MemOperand(base, -kSystemPointerSize, PostIndex));
+        num_registers -= 2;
+      }
+      DCHECK_EQ(num_registers % 8, 0);
+      DCHECK_GT(num_registers, 0);
+
       Label loop;
       __ Mov(x11, num_registers);
       __ Bind(&loop);
-      __ Str(twice_non_position_value(),
-             MemOperand(base, -kSystemPointerSize, PostIndex));
-      __ Sub(x11, x11, 2);
+      __ Stp(twice_non_position_value(), twice_non_position_value(),
+             MemOperand(base, -kSystemPointerSize));
+      __ Stp(twice_non_position_value(), twice_non_position_value(),
+             MemOperand(base, -3 * kSystemPointerSize));
+      __ Sub(base, base, 4 * kSystemPointerSize);
+      __ Sub(x11, x11, 8);
       __ Cbnz(x11, &loop);
     } else {
-      for (int i = reg_from; i <= reg_to; i += 2) {
+      // Unroll with Stp where possible, Str for the tail.
+      while (num_registers >= 4) {
+        __ Stp(twice_non_position_value(), twice_non_position_value(),
+               MemOperand(frame_pointer(), base_offset - kSystemPointerSize));
+        base_offset -= 2 * kSystemPointerSize;
+        num_registers -= 4;
+      }
+      if (num_registers > 0) {
+        DCHECK_EQ(num_registers, 2);
         __ Str(twice_non_position_value(),
                MemOperand(frame_pointer(), base_offset));
-        base_offset -= kWRegSize * 2;
       }
     }
   }
@@ -1714,8 +2147,8 @@ int RegExpMacroAssemblerARM64::CheckStackGuardState(
     Address* return_address, Address raw_code, Address re_frame,
     int start_index, const uint8_t** input_start, const uint8_t** input_end,
     uintptr_t extra_space) {
-  Tagged<InstructionStream> re_code =
-      SbxCast<InstructionStream>(Tagged<Object>(raw_code));
+  Tagged<InstructionStream> re_code = SbxCast<InstructionStream>(
+      TrustedCast<TrustedObject>(Tagged<Object>(raw_code)));
   return NativeRegExpMacroAssembler::CheckStackGuardState(
       frame_entry<Isolate*>(re_frame, kIsolateOffset), start_index,
       static_cast<RegExp::CallOrigin>(
@@ -1736,7 +2169,6 @@ void RegExpMacroAssemblerARM64::CheckPosition(int cp_offset,
     BranchOrBacktrack(le, on_outside_input);
   }
 }
-
 
 // Private methods:
 
@@ -1818,6 +2250,31 @@ void RegExpMacroAssemblerARM64::CompareAndBranchOrBacktrack(Register reg,
   __ CompareAndBranch(reg, immediate, condition, to);
 }
 
+void RegExpMacroAssemblerARM64::TestBitAndBranchOrBacktrack(Register reg,
+                                                            int bit,
+                                                            bool jump_if_set,
+                                                            Label* to) {
+  if (to == nullptr) {
+    to = &backtrack_label_;
+  }
+  if (jump_if_set) {
+    __ Tbnz(reg, bit, to);
+  } else {
+    __ Tbz(reg, bit, to);
+  }
+}
+
+void RegExpMacroAssemblerARM64::CountTrailingZeros(Register dst, Register src) {
+  if (CpuFeatures::IsSupported(CSSC)) {
+    CpuFeatureScope scope(masm_.get(), CSSC);
+    __ Ctz(dst, src);
+  } else {
+    // Reverse the bit order and count leading zeroes.
+    __ Rbit(dst, src);
+    __ Clz(dst, dst);
+  }
+}
+
 void RegExpMacroAssemblerARM64::CallCFunctionFromIrregexpCode(
     ExternalReference function, int num_arguments) {
   // Irregexp code must not set fast_c_call_caller_fp and fast_c_call_caller_pc
@@ -1843,24 +2300,20 @@ void RegExpMacroAssemblerARM64::CheckPreemption() {
   CallIf(&check_preempt_label_, ls);
 }
 
-
 void RegExpMacroAssemblerARM64::CheckStackLimit() {
-  ExternalReference stack_limit =
-      ExternalReference::address_of_regexp_stack_limit_address(isolate());
-  __ Mov(x10, stack_limit);
-  __ Ldr(x10, MemOperand(x10));
+  DCHECK(backtrack_stack_used());
+  __ Ldr(x10, MemOperand(regexp_stack(), Stack::kLimitOffset));
   __ Cmp(backtrack_stackpointer(), x10);
   CallIf(&stack_overflow_label_, ls);
 }
 
 void RegExpMacroAssemblerARM64::AssertAboveStackLimitMinusSlack() {
+  DCHECK(backtrack_stack_used());
   DCHECK(v8_flags.slow_debug_code);
   Label no_stack_overflow;
   ASM_CODE_COMMENT_STRING(masm_.get(), "AssertAboveStackLimitMinusSlack");
-  auto l = ExternalReference::address_of_regexp_stack_limit_address(isolate());
-  __ Mov(x10, l);
-  __ Ldr(x10, MemOperand(x10));
-  __ Sub(x10, x10, RegExpStack::kStackLimitSlackSize);
+  __ Ldr(x10, MemOperand(regexp_stack(), Stack::kLimitOffset));
+  __ Sub(x10, x10, Stack::kStackLimitSlackSize);
   __ Cmp(backtrack_stackpointer(), x10);
   __ B(hi, &no_stack_overflow);
   __ DebugBreak();
@@ -1870,26 +2323,25 @@ void RegExpMacroAssemblerARM64::AssertAboveStackLimitMinusSlack() {
 void RegExpMacroAssemblerARM64::Push(Register source) {
   DCHECK(source.Is32Bits());
   DCHECK_NE(source, backtrack_stackpointer());
+  set_backtrack_stack_used();
   __ Str(source,
          MemOperand(backtrack_stackpointer(),
                     -static_cast<int>(kWRegSize),
                     PreIndex));
 }
 
-
 void RegExpMacroAssemblerARM64::Pop(Register target) {
   DCHECK(target.Is32Bits());
   DCHECK_NE(target, backtrack_stackpointer());
+  set_backtrack_stack_used();
   __ Ldr(target,
          MemOperand(backtrack_stackpointer(), kWRegSize, PostIndex));
 }
-
 
 Register RegExpMacroAssemblerARM64::GetCachedRegister(int register_index) {
   DCHECK_GT(kNumCachedRegisters, register_index);
   return Register::Create(register_index / 2, kXRegSizeInBits);
 }
-
 
 Register RegExpMacroAssemblerARM64::GetRegister(int register_index,
                                                 Register maybe_result) {
@@ -1919,7 +2371,6 @@ Register RegExpMacroAssemblerARM64::GetRegister(int register_index,
   DCHECK(result.Is32Bits());
   return result;
 }
-
 
 void RegExpMacroAssemblerARM64::StoreRegister(int register_index,
                                               Register source) {
@@ -1951,14 +2402,12 @@ void RegExpMacroAssemblerARM64::StoreRegister(int register_index,
   }
 }
 
-
 void RegExpMacroAssemblerARM64::CallIf(Label* to, Condition condition) {
   Label skip_call;
   if (condition != al) __ B(&skip_call, NegateCondition(condition));
-  __ Bl(to);
+  __ Call(to);
   __ Bind(&skip_call);
 }
-
 
 void RegExpMacroAssemblerARM64::RestoreLinkRegister() {
   // TODO(v8:10026): Remove when we stop compacting for code objects that are
@@ -1967,12 +2416,10 @@ void RegExpMacroAssemblerARM64::RestoreLinkRegister() {
   __ Add(lr, lr, Operand(masm_->CodeObject()));
 }
 
-
 void RegExpMacroAssemblerARM64::SaveLinkRegister() {
   __ Sub(lr, lr, Operand(masm_->CodeObject()));
   __ Push<MacroAssembler::kSignLR>(lr, padreg);
 }
-
 
 MemOperand RegExpMacroAssemblerARM64::register_location(int register_index) {
   DCHECK(register_index < (1<<30));
@@ -1986,7 +2433,7 @@ MemOperand RegExpMacroAssemblerARM64::register_location(int register_index) {
 }
 
 MemOperand RegExpMacroAssemblerARM64::capture_location(int register_index,
-                                                     Register scratch) {
+                                                       Register scratch) {
   DCHECK(register_index < (1<<30));
   DCHECK(register_index < num_saved_registers_);
   DCHECK_LE(kNumCachedRegisters, register_index);
@@ -2032,7 +2479,7 @@ void RegExpMacroAssemblerARM64::LoadCurrentCharacterUnchecked(int cp_offset,
     offset = w10;
   }
 
-  if (mode_ == LATIN1) {
+  if (mode() == LATIN1) {
     if (characters == 4) {
       __ Ldr(current_character(), MemOperand(input_end(), offset, SXTW));
     } else if (characters == 2) {
@@ -2042,7 +2489,7 @@ void RegExpMacroAssemblerARM64::LoadCurrentCharacterUnchecked(int cp_offset,
       __ Ldrb(current_character(), MemOperand(input_end(), offset, SXTW));
     }
   } else {
-    DCHECK(mode_ == UC16);
+    DCHECK(mode() == UC16);
     if (characters == 2) {
       __ Ldr(current_character(), MemOperand(input_end(), offset, SXTW));
     } else {
@@ -2052,6 +2499,7 @@ void RegExpMacroAssemblerARM64::LoadCurrentCharacterUnchecked(int cp_offset,
   }
 }
 
+}  // namespace regexp
 }  // namespace internal
 }  // namespace v8
 

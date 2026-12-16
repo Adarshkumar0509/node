@@ -9,6 +9,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 
+#include <array>
 #include <cmath>
 
 #include "src/base/bits.h"
@@ -131,8 +132,7 @@ namespace {
 void SetInstructionBitsInCodeSpace(Instruction* instr, Instr value,
                                    Heap* heap) {
   CodePageMemoryModificationScopeForDebugging scope(
-      MemoryChunkMetadata::FromAddress(heap->isolate(),
-                                       reinterpret_cast<Address>(instr)));
+      BasePage::FromAddress(heap->isolate(), reinterpret_cast<Address>(instr)));
   instr->SetInstructionBits(value);
 }
 }  // namespace
@@ -158,9 +158,9 @@ void PPCDebugger::RedoBreakpoint() {
 }
 
 void PPCDebugger::Debug() {
-  if (v8_flags.correctness_fuzzer_suppressions) {
-    PrintF("Debugger disabled for differential fuzzing.\n");
-    return;
+  if (!v8_flags.simulator_debugger) {
+    // Debugger not enabled; crash instead.
+    UNREACHABLE();
   }
   intptr_t last_pc = -1;
   bool done = false;
@@ -193,10 +193,10 @@ void PPCDebugger::Debug() {
       disasm::NameConverter converter;
       disasm::Disassembler dasm(converter);
       // use a reasonably large buffer
-      v8::base::EmbeddedVector<char, 256> buffer;
+      std::array<char, 256> buffer;
       dasm.InstructionDecode(buffer,
                              reinterpret_cast<uint8_t*>(sim_->get_pc()));
-      PrintF("  0x%08" V8PRIxPTR "  %s\n", sim_->get_pc(), buffer.begin());
+      PrintF("  0x%08" V8PRIxPTR "  %s\n", sim_->get_pc(), buffer.data());
       last_pc = sim_->get_pc();
     }
     char* line = ReadLine("sim> ");
@@ -234,11 +234,10 @@ void PPCDebugger::Debug() {
             disasm::NameConverter converter;
             disasm::Disassembler dasm(converter);
             // use a reasonably large buffer
-            v8::base::EmbeddedVector<char, 256> buffer;
+            std::array<char, 256> buffer;
             dasm.InstructionDecode(buffer,
                                    reinterpret_cast<uint8_t*>(sim_->get_pc()));
-            PrintF("  0x%08" V8PRIxPTR "  %s\n", sim_->get_pc(),
-                   buffer.begin());
+            PrintF("  0x%08" V8PRIxPTR "  %s\n", sim_->get_pc(), buffer.data());
             sim_->ExecuteInstruction(
                 reinterpret_cast<Instruction*>(sim_->get_pc()));
           }
@@ -415,7 +414,7 @@ void PPCDebugger::Debug() {
         disasm::NameConverter converter;
         disasm::Disassembler dasm(converter);
         // use a reasonably large buffer
-        v8::base::EmbeddedVector<char, 256> buffer;
+        std::array<char, 256> buffer;
 
         uint8_t* prev = nullptr;
         uint8_t* cur = nullptr;
@@ -456,7 +455,7 @@ void PPCDebugger::Debug() {
           prev = cur;
           cur += dasm.InstructionDecode(buffer, cur);
           PrintF("  0x%08" V8PRIxPTR "  %s\n", reinterpret_cast<intptr_t>(prev),
-                 buffer.begin());
+                 buffer.data());
         }
       } else if (strcmp(cmd, "gdb") == 0) {
         PrintF("relinquishing control to gdb\n");
@@ -799,6 +798,10 @@ Simulator* Simulator::current(Isolate* isolate) {
 // Sets the register in the architecture state.
 void Simulator::set_register(int reg, intptr_t value) {
   DCHECK((reg >= 0) && (reg < kNumGPRs));
+  if (InstructionTracingEnabled()) {
+    PrintF("%s <- 0x%08" V8PRIxPTR "\n",
+           i::RegisterName(i::Register::from_code(reg)), value);
+  }
   registers_[reg] = value;
 }
 
@@ -997,8 +1000,14 @@ using SimulatorRuntimeFPTaggedCall = double (*)(int32_t arg0, int32_t arg1,
 // (refer to InvocationCallback in v8.h).
 using SimulatorRuntimeDirectApiCall = void (*)(intptr_t arg0);
 
-// This signature supports direct call to accessor getter callback.
-using SimulatorRuntimeDirectGetterCall = void (*)(intptr_t arg0, intptr_t arg1);
+// This signature supports direct call to accessor/interceptor getter callback.
+using SimulatorRuntimeDirectGetterCall = intptr_t (*)(intptr_t arg0,
+                                                      intptr_t arg1);
+
+// This signature supports direct call to accessor/interceptor setter callback.
+using SimulatorRuntimeDirectSetterCall = intptr_t (*)(intptr_t arg0,
+                                                      intptr_t arg1,
+                                                      intptr_t arg2);
 
 // Software interrupt instructions are used by the simulator to call into the
 // C-based V8 runtime.
@@ -1122,7 +1131,7 @@ void Simulator::SoftwareInterrupt(Instruction* instr) {
 #ifdef DEBUG
             TrashCallerSaveRegisters();
 #endif
-            set_register(r0, static_cast<int32_t>(iresult));
+            set_register(r3, static_cast<int32_t>(iresult));
             break;
           }
           default:
@@ -1185,7 +1194,8 @@ void Simulator::SoftwareInterrupt(Instruction* instr) {
       } else if (redirection->type() == ExternalReference::DIRECT_GETTER_CALL) {
         // See callers of MacroAssembler::CallApiFunctionAndReturn for
         // explanation of register usage.
-        // void f(v8::Local<String> property, v8::PropertyCallbackInfo& info)
+        // void f(v8::Local<v8::Name>, v8::PropertyCallbackInfo&)
+        // v8::Intercepted f(v8::Local<v8::Name>, v8::PropertyCallbackInfo&)
         if (InstructionTracingEnabled() || !stack_aligned) {
           PrintF("Call to host function at %p args %08" V8PRIxPTR
                  " %08" V8PRIxPTR,
@@ -1202,7 +1212,37 @@ void Simulator::SoftwareInterrupt(Instruction* instr) {
         if (!ABI_PASSES_HANDLES_IN_REGS) {
           arg[0] = base::bit_cast<intptr_t>(arg[0]);
         }
-        target(arg[0], arg[1]);
+        intptr_t iresult = target(arg[0], arg[1]);
+        if (InstructionTracingEnabled()) {
+          PrintF("Returned %08" V8PRIxPTR "\n", iresult);
+        }
+        set_register(r3, iresult);
+      } else if (redirection->type() == ExternalReference::DIRECT_SETTER_CALL) {
+        // void f(v8::Local<Name>, v8::Local<v8::Value>,
+        //        v8::PropertyCallbackInfo&)
+        // v8::Intercepted f(v8::Local<Name>, v8::Local<v8::Value>,
+        //                   v8::PropertyCallbackInfo&)
+        if (InstructionTracingEnabled() || !stack_aligned) {
+          PrintF("Call to host function at %p args %08" V8PRIxPTR
+                 " %08" V8PRIxPTR " %08" V8PRIxPTR,
+                 reinterpret_cast<void*>(external), arg[0], arg[1], arg[2]);
+          if (!stack_aligned) {
+            PrintF(" with unaligned stack %08" V8PRIxPTR "\n",
+                   get_register(sp));
+          }
+          PrintF("\n");
+        }
+        CHECK(stack_aligned);
+        SimulatorRuntimeDirectSetterCall target =
+            reinterpret_cast<SimulatorRuntimeDirectSetterCall>(external);
+        intptr_t iresult = target(arg[0], arg[1], arg[2]);
+#ifdef DEBUG
+        TrashCallerSaveRegisters();
+#endif
+        if (InstructionTracingEnabled()) {
+          PrintF("Returned %08" V8PRIxPTR "\n", iresult);
+        }
+        set_register(r3, iresult);
       } else {
         // builtin call.
         if (InstructionTracingEnabled() || !stack_aligned) {
@@ -1756,6 +1796,16 @@ void Simulator::ExecuteGeneric(Instruction* instr) {
       }
       // We have now executed instructions at this as well as next pc.
       set_pc(get_pc() + (2 * kInstrSize));
+      break;
+    }
+    case ADDPCIS: {
+      int rt = instr->RTValue();
+      int d0 = instr->Bits(15, 6);
+      int d1 = instr->Bits(20, 16);
+      int d2 = instr->Bit(0);
+      int32_t imm_val = static_cast<int16_t>(((d0 << 6) | (d1 << 1) | d2));
+      imm_val <<= 16;
+      set_register(rt, get_pc() + kInstrSize + static_cast<int64_t>(imm_val));
       break;
     }
     case SUBFIC: {
@@ -2991,12 +3041,16 @@ void Simulator::ExecuteGeneric(Instruction* instr) {
       int rb = instr->RBValue();
       int64_t ra_val = get_register(ra);
       int64_t rb_val = get_register(rb);
-      int64_t alu_out = ra_val * rb_val;
+      int64_t alu_out;
+      bool is_overflow = __builtin_mul_overflow(ra_val, rb_val, &alu_out);
       set_register(rt, alu_out);
-      if (instr->Bit(0)) {  // RC bit set
-        SetCR0(alu_out);
+      if (instr->Bit(10)) {  // OE bit set
+        SetOV(is_overflow);
+        SetOV32(is_overflow);
       }
-      // todo - handle OE bit
+      if (instr->Bit(0)) {  // RC bit set
+        SetCR0(alu_out, special_reg_xer_.fields.SO);
+      }
       break;
     }
     case DIVW: {
@@ -3846,6 +3900,9 @@ void Simulator::ExecuteGeneric(Instruction* instr) {
         invalid_convert = true;
       } else {
         switch (mode) {
+          case kRoundToNearest:
+            frb_val = std::nearbyint(frb_val);
+            break;
           case kRoundToZero:
             frb_val = std::trunc(frb_val);
             break;
@@ -4711,13 +4768,16 @@ void Simulator::ExecuteGeneric(Instruction* instr) {
 #undef VECTOR_MULTIPLY_EVEN_ODD
 #define VECTOR_MERGE(type, is_low_side)                                    \
   DECODE_VX_INSTRUCTION(t, a, b, T)                                        \
-  constexpr size_t index_limit = (kSimd128Size / sizeof(type)) / 2;        \
+  constexpr size_t kItemCount = kSimd128Size / sizeof(type);               \
+  type temps[kItemCount] = {0};                                            \
+  constexpr size_t index_limit = kItemCount / 2;                           \
   for (size_t i = 0, source_index = is_low_side ? i + index_limit : i;     \
        i < index_limit; i++, source_index++) {                             \
-    set_simd_register_by_lane<type>(                                       \
-        t, 2 * i, get_simd_register_by_lane<type>(a, source_index));       \
-    set_simd_register_by_lane<type>(                                       \
-        t, (2 * i) + 1, get_simd_register_by_lane<type>(b, source_index)); \
+    temps[2 * i] = get_simd_register_by_lane<type>(a, source_index);       \
+    temps[(2 * i) + 1] = get_simd_register_by_lane<type>(b, source_index); \
+  }                                                                        \
+  for (size_t i = 0; i < kItemCount; i++) {                                \
+    set_simd_register_by_lane<type>(t, i, temps[i]);                       \
   }
     case VMRGLW: {
       VECTOR_MERGE(int32_t, true)
@@ -5519,10 +5579,10 @@ void Simulator::Trace(Instruction* instr) {
   disasm::NameConverter converter;
   disasm::Disassembler dasm(converter);
   // use a reasonably large buffer
-  v8::base::EmbeddedVector<char, 256> buffer;
+  std::array<char, 256> buffer;
   dasm.InstructionDecode(buffer, reinterpret_cast<uint8_t*>(instr));
   PrintF("%05d  %08" V8PRIxPTR "  %s\n", icount_,
-         reinterpret_cast<intptr_t>(instr), buffer.begin());
+         reinterpret_cast<intptr_t>(instr), buffer.data());
 }
 
 // Executes the current instruction.

@@ -103,7 +103,6 @@ describe('require(\'node:test\').run coverage settings', { concurrency: true }, 
       stream.on('test:fail', common.mustNotCall());
       stream.on('test:pass', common.mustCall());
       stream.on('test:coverage', common.mustCall());
-      // eslint-disable-next-line no-unused-vars
       for await (const _ of stream);
     });
 
@@ -115,7 +114,6 @@ describe('require(\'node:test\').run coverage settings', { concurrency: true }, 
         const filesPaths = files.map(({ path }) => path);
         assert.strictEqual(filesPaths.some((path) => path.includes(`test-runner${sep}invalid-tap.js`)), false);
       }));
-      // eslint-disable-next-line no-unused-vars
       for await (const _ of stream);
     });
 
@@ -123,6 +121,7 @@ describe('require(\'node:test\').run coverage settings', { concurrency: true }, 
       const stream = run({
         files,
         coverage: true,
+        coverageExcludeGlobs: '!test/**',
         coverageIncludeGlobs: ['test/fixtures/test-runner/coverage.js', 'test/*/v8-coverage/throw.js'],
       });
       stream.on('test:fail', common.mustNotCall());
@@ -131,7 +130,6 @@ describe('require(\'node:test\').run coverage settings', { concurrency: true }, 
         const filesPaths = files.map(({ path }) => path);
         assert.strictEqual(filesPaths.some((path) => path.includes(`v8-coverage${sep}throw.js`)), true);
       }));
-      // eslint-disable-next-line no-unused-vars
       for await (const _ of stream);
     });
 
@@ -149,15 +147,24 @@ describe('require(\'node:test\').run coverage settings', { concurrency: true }, 
         assert.strictEqual(filesPaths.every((path) => !path.includes(`test-runner${sep}invalid-tap.js`)), true);
         assert.strictEqual(filesPaths.some((path) => path.includes(`test-runner${sep}coverage.js`)), true);
       }));
-      // eslint-disable-next-line no-unused-vars
       for await (const _ of stream);
     });
 
-    await it('should run with coverage and fail when below line threshold', async () => {
+    await it('should run with coverage and fail when below line threshold', async (t) => {
       const thresholdErrors = [];
       const originalExitCode = process.exitCode;
-      assert.notStrictEqual(originalExitCode, 1);
-      const stream = run({ files, coverage: true, lineCoverage: 99, branchCoverage: 99, functionCoverage: 99 });
+      t.after(() => {
+        process.exitCode = originalExitCode;
+      });
+      process.exitCode = undefined;
+      const stream = run({
+        files,
+        coverage: true,
+        coverageExcludeGlobs: '!test/**',
+        lineCoverage: 99,
+        branchCoverage: 99,
+        functionCoverage: 99,
+      });
       stream.on('test:fail', common.mustNotCall());
       stream.on('test:pass', common.mustCall(1));
       stream.on('test:diagnostic', ({ message }) => {
@@ -166,11 +173,9 @@ describe('require(\'node:test\').run coverage settings', { concurrency: true }, 
           thresholdErrors.push(match[1]);
         }
       });
-      // eslint-disable-next-line no-unused-vars
       for await (const _ of stream);
       assert.deepStrictEqual(thresholdErrors.sort(), ['branch', 'function', 'line']);
       assert.strictEqual(process.exitCode, 1);
-      process.exitCode = originalExitCode;
     });
   });
 });

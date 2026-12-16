@@ -4,6 +4,7 @@
 
 #include "src/compiler/turboshaft/operations.h"
 
+#include <array>
 #include <atomic>
 #include <iomanip>
 #include <optional>
@@ -12,6 +13,7 @@
 #include "src/base/logging.h"
 #include "src/base/platform/mutex.h"
 #include "src/base/string-format.h"
+#include "src/base/strong-alias.h"
 #include "src/builtins/builtins.h"
 #include "src/codegen/bailout-reason.h"
 #include "src/codegen/machine-type.h"
@@ -24,6 +26,7 @@
 #include "src/compiler/turboshaft/deopt-data.h"
 #include "src/compiler/turboshaft/graph.h"
 #include "src/compiler/turboshaft/opmasks.h"
+#include "src/flags/flags.h"
 #include "src/handles/handles-inl.h"
 #include "src/handles/maybe-handles-inl.h"
 #include "src/objects/code-inl.h"
@@ -32,12 +35,6 @@
 // For InWritableSharedSpace
 #include "src/objects/objects-inl.h"
 #endif
-
-namespace v8::internal {
-std::ostream& operator<<(std::ostream& os, AbortReason reason) {
-  return os << GetAbortReason(reason);
-}
-}  // namespace v8::internal
 
 namespace v8::internal::compiler::turboshaft {
 
@@ -112,8 +109,17 @@ void ValidateOpInputRep(
           OpcodeName(input_op.opcode));
   }
   for (RegisterRepresentation expected_rep : expected_reps) {
+    if (input_op.Is<Opmask::kTaggedIndexConstant>()) {
+      // TODO(dmercadier): TaggedIndex is sometimes treated as a WordPtr and
+      // sometimes as Tagged. We should clean this up and have a single
+      // consistent representation for TaggedIndex.
+      if (expected_rep == any_of(RegisterRepresentation::Tagged(),
+                                 RegisterRepresentation::WordPtr())) {
+        return;
+      }
+    }
     if (input_rep.AllowImplicitRepresentationChangeTo(
-            expected_rep, graph.IsCreatedFromTurbofan())) {
+            expected_rep, graph.IsCreatedFromTurbofan(), graph.IsTurbolev())) {
       return;
     }
   }
@@ -169,6 +175,7 @@ std::ostream& operator<<(std::ostream& os, GenericBinopOp::Kind kind) {
     GENERIC_BINOP_LIST(PRINT_KIND)
 #undef PRINT_KIND
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, GenericUnopOp::Kind kind) {
@@ -179,15 +186,7 @@ std::ostream& operator<<(std::ostream& os, GenericUnopOp::Kind kind) {
     GENERIC_UNOP_LIST(PRINT_KIND)
 #undef PRINT_KIND
   }
-}
-
-std::ostream& operator<<(std::ostream& os, Word32SignHintOp::Sign sign) {
-  switch (sign) {
-    case Word32SignHintOp::Sign::kSigned:
-      return os << "Signed";
-    case Word32SignHintOp::Sign::kUnsigned:
-      return os << "Unsigned";
-  }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, WordUnaryOp::Kind kind) {
@@ -205,6 +204,7 @@ std::ostream& operator<<(std::ostream& os, WordUnaryOp::Kind kind) {
     case WordUnaryOp::Kind::kSignExtend16:
       return os << "SignExtend16";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, OverflowCheckedUnaryOp::Kind kind) {
@@ -212,6 +212,7 @@ std::ostream& operator<<(std::ostream& os, OverflowCheckedUnaryOp::Kind kind) {
     case OverflowCheckedUnaryOp::Kind::kAbs:
       return os << "kAbs";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, FloatUnaryOp::Kind kind) {
@@ -271,6 +272,7 @@ std::ostream& operator<<(std::ostream& os, FloatUnaryOp::Kind kind) {
     case FloatUnaryOp::Kind::kAtanh:
       return os << "Atanh";
   }
+  UNREACHABLE();
 }
 
 // static
@@ -303,6 +305,7 @@ bool FloatUnaryOp::IsSupported(Kind kind, FloatRepresentation rep) {
           return true;
       }
   }
+  UNREACHABLE();
 }
 
 // static
@@ -322,6 +325,7 @@ bool WordUnaryOp::IsSupported(Kind kind, WordRepresentation rep) {
                  ? SupportedOperations::word32_popcnt()
                  : SupportedOperations::word64_popcnt();
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, ShiftOp::Kind kind) {
@@ -339,6 +343,7 @@ std::ostream& operator<<(std::ostream& os, ShiftOp::Kind kind) {
     case ShiftOp::Kind::kRotateLeft:
       return os << "RotateLeft";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, ComparisonOp::Kind kind) {
@@ -354,6 +359,7 @@ std::ostream& operator<<(std::ostream& os, ComparisonOp::Kind kind) {
     case ComparisonOp::Kind::kUnsignedLessThanOrEqual:
       return os << "UnsignedLessThanOrEqual";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, ChangeOp::Kind kind) {
@@ -387,6 +393,7 @@ std::ostream& operator<<(std::ostream& os, ChangeOp::Kind kind) {
     case ChangeOp::Kind::kBitcast:
       return os << "Bitcast";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, ChangeOrDeoptOp::Kind kind) {
@@ -411,7 +418,14 @@ std::ostream& operator<<(std::ostream& os, ChangeOrDeoptOp::Kind kind) {
       return os << "Float64ToInt64";
     case ChangeOrDeoptOp::Kind::kFloat64NotHole:
       return os << "Float64NotHole";
+    case ChangeOrDeoptOp::Kind::kInt32ToUint64:
+      return os << "Int32ToUint64";
+    case ChangeOrDeoptOp::Kind::kInt64ToUint64:
+      return os << "Int64ToUint64";
+    case ChangeOrDeoptOp::Kind::kFloat64ToUint64:
+      return os << "Float64ToUint64";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, TryChangeOp::Kind kind) {
@@ -421,6 +435,7 @@ std::ostream& operator<<(std::ostream& os, TryChangeOp::Kind kind) {
     case TryChangeOp::Kind::kUnsignedFloatTruncateOverflowUndefined:
       return os << "UnsignedFloatTruncateOverflowUndefined";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, TaggedBitcastOp::Kind kind) {
@@ -434,6 +449,7 @@ std::ostream& operator<<(std::ostream& os, TaggedBitcastOp::Kind kind) {
     case TaggedBitcastOp::Kind::kAny:
       return os << "Any";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, ChangeOp::Assumption assumption) {
@@ -445,15 +461,19 @@ std::ostream& operator<<(std::ostream& os, ChangeOp::Assumption assumption) {
     case ChangeOp::Assumption::kReversible:
       return os << "Reversible";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, SelectOp::Implementation kind) {
   switch (kind) {
-    case SelectOp::Implementation::kBranch:
+    case SelectOp::Implementation::kForceBranch:
       return os << "Branch";
-    case SelectOp::Implementation::kCMove:
+    case SelectOp::Implementation::kForceCMove:
       return os << "CMove";
+    case SelectOp::Implementation::kAny:
+      return os << "Any";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, AtomicRMWOp::BinOp bin_op) {
@@ -473,6 +493,7 @@ std::ostream& operator<<(std::ostream& os, AtomicRMWOp::BinOp bin_op) {
     case AtomicRMWOp::BinOp::kCompareExchange:
       return os << "compare-exchange";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, AtomicWord32PairOp::Kind bin_op) {
@@ -496,6 +517,7 @@ std::ostream& operator<<(std::ostream& os, AtomicWord32PairOp::Kind bin_op) {
     case AtomicWord32PairOp::Kind::kStore:
       return os << "store";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, FrameConstantOp::Kind kind) {
@@ -507,6 +529,7 @@ std::ostream& operator<<(std::ostream& os, FrameConstantOp::Kind kind) {
     case FrameConstantOp::Kind::kParentFramePointer:
       return os << "parent frame pointer";
   }
+  UNREACHABLE();
 }
 
 void Operation::PrintInputs(std::ostream& os,
@@ -597,6 +620,9 @@ void ConstantOp::PrintOptions(std::ostream& os) const {
       os << "relocatable wasm indirect call target: "
          << static_cast<uint32_t>(storage.integral);
       break;
+    case Kind::kRelocatableWasmCodePointer:
+      os << "relocatable self wasm code pointer";
+      break;
   }
   os << ']';
 }
@@ -636,12 +662,15 @@ void LoadOp::PrintOptions(std::ostream& os) const {
   os << '[';
   os << (kind.tagged_base ? "tagged base" : "raw");
   if (kind.maybe_unaligned) os << ", unaligned";
-  if (kind.with_trap_handler) os << ", protected";
+  if (kind.with_trap_handler) os << ", trapping";
+  if (kind.is_immutable) os << ", immutable";
   os << ", " << loaded_rep;
   os << ", " << result_rep;
-  if (element_size_log2 != 0)
+  if (element_size_log2 != 0) {
     os << ", element size: 2^" << int{element_size_log2};
+  }
   if (offset != 0) os << ", offset: " << offset;
+  if (kind.shared_base) os << ", shared_base";
   os << ']';
 }
 
@@ -689,6 +718,12 @@ void AtomicWord32PairOp::PrintOptions(std::ostream& os) const {
   os << "[opkind: " << kind << ']';
 }
 
+#ifdef V8_ENABLE_SANDBOX_HARDWARE_SUPPORT
+void SwitchSandboxModeOp::PrintOptions(std::ostream& os) const {
+  os << "[sandbox mode: " << static_cast<int>(sandbox_mode) << ']';
+}
+#endif  // V8_ENABLE_SANDBOX_HARDWARE_SUPPORT
+
 void MemoryBarrierOp::PrintOptions(std::ostream& os) const {
   os << "[memory order: " << memory_order << ']';
 }
@@ -717,14 +752,49 @@ void StoreOp::PrintOptions(std::ostream& os) const {
   os << '[';
   os << (kind.tagged_base ? "tagged base" : "raw");
   if (kind.maybe_unaligned) os << ", unaligned";
-  if (kind.with_trap_handler) os << ", protected";
+  if (kind.with_trap_handler) os << ", trapping";
   os << ", " << stored_rep;
   os << ", " << write_barrier;
-  if (element_size_log2 != 0)
+  if (kind.is_atomic) os << ", atomic with memory order " << memory_order_;
+  if (element_size_log2 != 0) {
     os << ", element size: 2^" << int{element_size_log2};
+  }
   if (offset != 0) os << ", offset: " << offset;
   if (maybe_initializing_or_transitioning) os << ", initializing";
+  if (trusted_pointer_tag() != kTrustedPointerNullTag) {
+    os << ", trusted pointer tag: " << trusted_pointer_tag();
+  }
   os << ']';
+}
+
+void TaggedBitcastOp::Validate(const Graph& graph) const {
+  if (kind == Kind::kSmi) {
+    DCHECK((from.IsWord() && to.IsTaggedOrCompressed()) ||
+           (from.IsTaggedOrCompressed() && to.IsWord()));
+    DCHECK_IMPLIES(from == RegisterRepresentation::Word64() ||
+                       to == RegisterRepresentation::Word64(),
+                   Is64());
+  } else {
+    // TODO(nicohartmann@): Without implicit truncation, the first case might
+    // not be correct anymore.
+    DCHECK((from.IsWord() && to == RegisterRepresentation::Tagged()) ||
+           (from == RegisterRepresentation::Tagged() &&
+            to == RegisterRepresentation::WordPtr()) ||
+           (from == RegisterRepresentation::Compressed() &&
+            to == RegisterRepresentation::Word32()));
+
+    if (to == RegisterRepresentation::Tagged() ||
+        to == RegisterRepresentation::Compressed()) {
+      // We shouldn't bitcast-to-tagged load results. Instead, we should
+      // correctly load tagged values as RegisterRepresentation::Tagged().
+      // There is one exception to this rule: tagged atomic loads, which aren't
+      // supported by the instruction selector and thus need to be bitcasted to
+      // Tagged. This is safe for load elimination because we don't
+      // load-eliminate atomic loads anyways.
+      DCHECK(!graph.Get(input()).Is<LoadOp>() ||
+             graph.Get(input()).Cast<LoadOp>().kind.is_atomic);
+    }
+  }
 }
 
 void AllocateOp::PrintOptions(std::ostream& os) const {
@@ -743,11 +813,24 @@ void AllocateOp::PrintOptions(std::ostream& os) const {
   os << ']';
 }
 
-void DecodeExternalPointerOp::PrintOptions(std::ostream& os) const {
+#if V8_ENABLE_SANDBOX
+void LoadExternalPointerOp::PrintOptions(std::ostream& os) const {
   os << '[';
   os << "tag_range: [" << tag_range.first << ", " << tag_range.last << "]";
   os << ']';
 }
+#endif
+
+#if V8_ENABLE_SANDBOX
+void LoadTrustedPointerOp::PrintOptions(std::ostream& os) const {
+  os << '[';
+  if (kind.with_trap_handler) os << "trapping, ";
+  if (kind.is_immutable) os << "immutable, ";
+  os << "tag_range: [" << tag_range.first << ", " << tag_range.last << "], ";
+  os << "offset: " << offset;
+  os << ']';
+}
+#endif
 
 void FrameStateOp::PrintOptions(std::ostream& os) const {
   os << '[';
@@ -1061,6 +1144,14 @@ void Word32PairBinopOp::PrintOptions(std::ostream& os) const {
   os << ']';
 }
 
+void Word64MulWideOp::PrintOptions(std::ostream& os) const {
+  os << (kind == Kind::kSigned ? "signed" : "unsigned");
+}
+
+void Word64AddSub128BinopOp::PrintOptions(std::ostream& os) const {
+  os << (kind == Kind::kAdd ? "add" : "sub");
+}
+
 void WordBinopDeoptOnOverflowOp::PrintOptions(std::ostream& os) const {
   os << '[';
   switch (kind) {
@@ -1137,7 +1228,11 @@ std::ostream& operator<<(std::ostream& os, EffectHandler h) {
 std::ostream& operator<<(std::ostream& os, base::Vector<EffectHandler> hs) {
   os << "effect handlers: ";
   for (auto& h : hs) {
-    os << h.tag_index << ":" << h.block << (&h == &hs.last() ? "" : " ");
+    if (h.is_switch()) {
+      os << h.tag_index() << "[switch]" << (&h == &hs.back() ? "" : " ");
+    } else {
+      os << h.tag_index() << ":" << h.block << (&h == &hs.back() ? "" : " ");
+    }
   }
   return os;
 }
@@ -1238,6 +1333,7 @@ std::ostream& operator<<(std::ostream& os, ObjectIsOp::Kind kind) {
     case ObjectIsOp::Kind::kUndetectable:
       return os << "Undetectable";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os,
@@ -1250,6 +1346,7 @@ std::ostream& operator<<(std::ostream& os,
     case ObjectIsOp::InputAssumptions::kBigInt:
       return os << "BigInt";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, NumericKind kind) {
@@ -1277,12 +1374,15 @@ std::ostream& operator<<(std::ostream& os, NumericKind kind) {
     case NumericKind::kNaN:
       return os << "NaN";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, ConvertOp::Kind kind) {
   switch (kind) {
     case ConvertOp::Kind::kObject:
       return os << "Object";
+    case ConvertOp::Kind::kHeapObject:
+      return os << "HeapObject";
     case ConvertOp::Kind::kBoolean:
       return os << "Boolean";
     case ConvertOp::Kind::kNumber:
@@ -1296,6 +1396,7 @@ std::ostream& operator<<(std::ostream& os, ConvertOp::Kind kind) {
     case ConvertOp::Kind::kSmi:
       return os << "Smi";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os,
@@ -1317,6 +1418,7 @@ std::ostream& operator<<(std::ostream& os,
     case ConvertUntaggedToJSPrimitiveOp::JSPrimitiveKind::kString:
       return os << "String";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(
@@ -1342,26 +1444,19 @@ std::ostream& operator<<(
     case ConvertUntaggedToJSPrimitiveOp::InputInterpretation::kCodePoint:
       return os << "CodePoint";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(
     std::ostream& os,
-    ConvertUntaggedToJSPrimitiveOrDeoptOp::JSPrimitiveKind kind) {
-  switch (kind) {
-    case ConvertUntaggedToJSPrimitiveOrDeoptOp::JSPrimitiveKind::kSmi:
-      return os << "Smi";
-  }
-}
-
-std::ostream& operator<<(
-    std::ostream& os, ConvertUntaggedToJSPrimitiveOrDeoptOp::InputInterpretation
-                          input_interpretation) {
+    ConvertWordToSmiOrDeoptOp::InputInterpretation input_interpretation) {
   switch (input_interpretation) {
-    case ConvertUntaggedToJSPrimitiveOrDeoptOp::InputInterpretation::kSigned:
+    case ConvertWordToSmiOrDeoptOp::InputInterpretation::kSigned:
       return os << "Signed";
-    case ConvertUntaggedToJSPrimitiveOrDeoptOp::InputInterpretation::kUnsigned:
+    case ConvertWordToSmiOrDeoptOp::InputInterpretation::kUnsigned:
       return os << "Unsigned";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os,
@@ -1377,11 +1472,10 @@ std::ostream& operator<<(std::ostream& os,
       return os << "Bit";
     case ConvertJSPrimitiveToUntaggedOp::UntaggedKind::kFloat64:
       return os << "Float64";
-#ifdef V8_ENABLE_UNDEFINED_DOUBLE
     case ConvertJSPrimitiveToUntaggedOp::UntaggedKind::kHoleyFloat64:
       return os << "HoleyFloat64";
-#endif  // V8_ENABLE_UNDEFINED_DOUBLE
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(
@@ -1392,6 +1486,8 @@ std::ostream& operator<<(
       return os << "Boolean";
     case ConvertJSPrimitiveToUntaggedOp::InputAssumptions::kSmi:
       return os << "Smi";
+    case ConvertJSPrimitiveToUntaggedOp::InputAssumptions::kSmiOrHole:
+      return os << "SmiOrHole";
     case ConvertJSPrimitiveToUntaggedOp::InputAssumptions::kNumberOrHole:
       return os << "NumberOrHole";
     case ConvertJSPrimitiveToUntaggedOp::InputAssumptions::kNumberOrOddball:
@@ -1399,6 +1495,7 @@ std::ostream& operator<<(
     case ConvertJSPrimitiveToUntaggedOp::InputAssumptions::kPlainPrimitive:
       return os << "PlainPrimitive";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(
@@ -1420,7 +1517,10 @@ std::ostream& operator<<(
 #endif  // V8_ENABLE_UNDEFINED_DOUBLE
     case ConvertJSPrimitiveToUntaggedOrDeoptOp::UntaggedKind::kArrayIndex:
       return os << "ArrayIndex";
+    case ConvertJSPrimitiveToUntaggedOrDeoptOp::UntaggedKind::kUint64:
+      return os << "Uint64";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(
@@ -1447,6 +1547,7 @@ std::ostream& operator<<(
     case ConvertJSPrimitiveToUntaggedOrDeoptOp::JSPrimitiveKind::kSmi:
       return os << "Smi";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os,
@@ -1459,6 +1560,7 @@ std::ostream& operator<<(std::ostream& os,
     case TruncateJSPrimitiveToUntaggedOp::UntaggedKind::kBit:
       return os << "Bit";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(
@@ -1467,6 +1569,8 @@ std::ostream& operator<<(
   switch (input_assumptions) {
     case TruncateJSPrimitiveToUntaggedOp::InputAssumptions::kBigInt:
       return os << "BigInt";
+    case TruncateJSPrimitiveToUntaggedOp::InputAssumptions::kSmiOrHole:
+      return os << "SmiOrHole";
     case TruncateJSPrimitiveToUntaggedOp::InputAssumptions::kNumberOrOddball:
       return os << "NumberOrOddball";
     case TruncateJSPrimitiveToUntaggedOp::InputAssumptions::
@@ -1477,15 +1581,7 @@ std::ostream& operator<<(
     case TruncateJSPrimitiveToUntaggedOp::InputAssumptions::kObject:
       return os << "Object";
   }
-}
-
-std::ostream& operator<<(
-    std::ostream& os,
-    TruncateJSPrimitiveToUntaggedOrDeoptOp::UntaggedKind kind) {
-  switch (kind) {
-    case TruncateJSPrimitiveToUntaggedOrDeoptOp::UntaggedKind::kInt32:
-      return os << "Int32";
-  }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, NewArrayOp::Kind kind) {
@@ -1495,6 +1591,7 @@ std::ostream& operator<<(std::ostream& os, NewArrayOp::Kind kind) {
     case NewArrayOp::Kind::kObject:
       return os << "Object";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, DoubleArrayMinMaxOp::Kind kind) {
@@ -1504,6 +1601,7 @@ std::ostream& operator<<(std::ostream& os, DoubleArrayMinMaxOp::Kind kind) {
     case DoubleArrayMinMaxOp::Kind::kMax:
       return os << "Max";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, BigIntBinopOp::Kind kind) {
@@ -1529,6 +1627,7 @@ std::ostream& operator<<(std::ostream& os, BigIntBinopOp::Kind kind) {
     case BigIntBinopOp::Kind::kShiftRightArithmetic:
       return os << "ShiftRightArithmetic";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, BigIntComparisonOp::Kind kind) {
@@ -1540,6 +1639,7 @@ std::ostream& operator<<(std::ostream& os, BigIntComparisonOp::Kind kind) {
     case BigIntComparisonOp::Kind::kLessThanOrEqual:
       return os << "LessThanOrEqual";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, BigIntUnaryOp::Kind kind) {
@@ -1547,6 +1647,7 @@ std::ostream& operator<<(std::ostream& os, BigIntUnaryOp::Kind kind) {
     case BigIntUnaryOp::Kind::kNegate:
       return os << "Negate";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, StringAtOp::Kind kind) {
@@ -1556,6 +1657,7 @@ std::ostream& operator<<(std::ostream& os, StringAtOp::Kind kind) {
     case StringAtOp::Kind::kCodePoint:
       return os << "CodePoint";
   }
+  UNREACHABLE();
 }
 
 #ifdef V8_INTL_SUPPORT
@@ -1566,6 +1668,7 @@ std::ostream& operator<<(std::ostream& os, StringToCaseIntlOp::Kind kind) {
     case StringToCaseIntlOp::Kind::kUpper:
       return os << "Upper";
   }
+  UNREACHABLE();
 }
 #endif  // V8_INTL_SUPPORT
 
@@ -1578,6 +1681,7 @@ std::ostream& operator<<(std::ostream& os, StringComparisonOp::Kind kind) {
     case StringComparisonOp::Kind::kLessThanOrEqual:
       return os << "LessThanOrEqual";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, ArgumentsLengthOp::Kind kind) {
@@ -1587,6 +1691,7 @@ std::ostream& operator<<(std::ostream& os, ArgumentsLengthOp::Kind kind) {
     case ArgumentsLengthOp::Kind::kRest:
       return os << "Rest";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os,
@@ -1603,6 +1708,7 @@ std::ostream& operator<<(std::ostream& os,
     case TransitionAndStoreArrayElementOp::Kind::kSignedSmallElement:
       return os << "SignedSmallElement";
   }
+  UNREACHABLE();
 }
 
 void PrintMapSet(std::ostream& os, const ZoneRefSet<Map>& maps) {
@@ -1639,6 +1745,7 @@ std::ostream& operator<<(std::ostream& os, SameValueOp::Mode mode) {
     case SameValueOp::Mode::kSameValueNumbersOnly:
       return os << "SameValueNumbersOnly";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, FindOrderedHashEntryOp::Kind kind) {
@@ -1650,6 +1757,7 @@ std::ostream& operator<<(std::ostream& os, FindOrderedHashEntryOp::Kind kind) {
     case FindOrderedHashEntryOp::Kind::kFindOrderedHashSetEntry:
       return os << "FindOrderedHashSetEntry";
   }
+  UNREACHABLE();
 }
 
 std::ostream& operator<<(std::ostream& os, JSStackCheckOp::Kind kind) {
@@ -1661,6 +1769,7 @@ std::ostream& operator<<(std::ostream& os, JSStackCheckOp::Kind kind) {
     case JSStackCheckOp::Kind::kLoop:
       return os << "loop";
   }
+  UNREACHABLE();
 }
 
 #if V8_ENABLE_WEBASSEMBLY
@@ -1701,11 +1810,15 @@ const RegisterRepresentation& RepresentationFor(wasm::ValueType type) {
     case wasm::kBottom:
       UNREACHABLE();
   }
+  UNREACHABLE();
 }
 
+#endif  // V8_ENABLE_WEBASSEMBLY
+
+#if V8_ENABLE_SIMD128
 namespace {
 template <size_t size>
-void PrintSimdValue(std::ostream& os, const uint8_t (&value)[size]) {
+void PrintSimdValue(std::ostream& os, const std::array<uint8_t, size>& value) {
   os << "0x" << std::hex << std::setfill('0');
 #ifdef V8_TARGET_BIG_ENDIAN
   for (int i = 0; i < static_cast<int>(size); i++) {
@@ -1729,6 +1842,7 @@ std::ostream& operator<<(std::ostream& os, Simd128BinopOp::Kind kind) {
     return os << #kind;
     FOREACH_SIMD_128_BINARY_OPCODE(PRINT_KIND)
   }
+  UNREACHABLE();
 #undef PRINT_KIND
 }
 
@@ -1739,6 +1853,7 @@ std::ostream& operator<<(std::ostream& os, Simd128UnaryOp::Kind kind) {
     return os << #kind;
     FOREACH_SIMD_128_UNARY_OPCODE(PRINT_KIND)
   }
+  UNREACHABLE();
 #undef PRINT_KIND
 }
 
@@ -1749,6 +1864,7 @@ std::ostream& operator<<(std::ostream& os, Simd128ReduceOp::Kind kind) {
     return os << #kind;
     FOREACH_SIMD_128_REDUCE_OPTIONAL_OPCODE(PRINT_KIND)
   }
+  UNREACHABLE();
 #undef PRINT_KIND
 }
 
@@ -1759,6 +1875,7 @@ std::ostream& operator<<(std::ostream& os, Simd128ShiftOp::Kind kind) {
     return os << #kind;
     FOREACH_SIMD_128_SHIFT_OPCODE(PRINT_KIND)
   }
+  UNREACHABLE();
 #undef PRINT_KIND
 }
 
@@ -1769,6 +1886,7 @@ std::ostream& operator<<(std::ostream& os, Simd128TestOp::Kind kind) {
     return os << #kind;
     FOREACH_SIMD_128_TEST_OPCODE(PRINT_KIND)
   }
+  UNREACHABLE();
 #undef PRINT_KIND
 }
 
@@ -1779,6 +1897,7 @@ std::ostream& operator<<(std::ostream& os, Simd128SplatOp::Kind kind) {
     return os << #kind;
     FOREACH_SIMD_128_SPLAT_OPCODE(PRINT_KIND)
   }
+  UNREACHABLE();
 #undef PRINT_KIND
 }
 
@@ -1789,6 +1908,7 @@ std::ostream& operator<<(std::ostream& os, Simd128TernaryOp::Kind kind) {
     return os << #kind;
     FOREACH_SIMD_128_TERNARY_OPCODE(PRINT_KIND)
   }
+  UNREACHABLE();
 #undef PRINT_KIND
 }
 
@@ -1826,8 +1946,9 @@ void Simd128ExtractLaneOp::PrintOptions(std::ostream& os) const {
   os << ", " << static_cast<int32_t>(lane) << ']';
 }
 
-void Simd128ReplaceLaneOp::PrintOptions(std::ostream& os) const {
-  os << '[';
+static void PrintReplaceLaneKind(Simd128ReplaceLaneOp::Kind kind,
+                                 std::ostream& os) {
+  using Kind = Simd128ReplaceLaneOp::Kind;
   switch (kind) {
     case Kind::kI8x16:
       os << "I8x16";
@@ -1851,13 +1972,25 @@ void Simd128ReplaceLaneOp::PrintOptions(std::ostream& os) const {
       os << "F64x2";
       break;
   }
+}
+
+void Simd128MoveLaneOp::PrintOptions(std::ostream& os) const {
+  os << '[';
+  PrintReplaceLaneKind(kind, os);
+  os << ", " << static_cast<int32_t>(into_lane) << ", "
+     << static_cast<int32_t>(from_lane) << ']';
+}
+
+void Simd128ReplaceLaneOp::PrintOptions(std::ostream& os) const {
+  os << '[';
+  PrintReplaceLaneKind(kind, os);
   os << ", " << static_cast<int32_t>(lane) << ']';
 }
 
 void Simd128LaneMemoryOp::PrintOptions(std::ostream& os) const {
   os << '[' << (mode == Mode::kLoad ? "Load" : "Store") << ", ";
   if (kind.maybe_unaligned) os << "unaligned, ";
-  if (kind.with_trap_handler) os << "protected, ";
+  if (kind.with_trap_handler) os << "trapping, ";
   switch (lane_kind) {
     case LaneKind::k8:
       os << '8';
@@ -1880,7 +2013,7 @@ void Simd128LaneMemoryOp::PrintOptions(std::ostream& os) const {
 void Simd128LoadTransformOp::PrintOptions(std::ostream& os) const {
   os << '[';
   if (load_kind.maybe_unaligned) os << "unaligned, ";
-  if (load_kind.with_trap_handler) os << "protected, ";
+  if (load_kind.with_trap_handler) os << "trapping, ";
 
   switch (transform_kind) {
 #define PRINT_KIND(kind)       \
@@ -1897,6 +2030,9 @@ void Simd128LoadTransformOp::PrintOptions(std::ostream& os) const {
 void Simd128ShuffleOp::PrintOptions(std::ostream& os) const {
   os << '[';
   switch (kind) {
+    case Kind::kI8x1:
+      os << "I8x1, ";
+      break;
     case Kind::kI8x2:
       os << "I8x2, ";
       break;
@@ -1914,11 +2050,10 @@ void Simd128ShuffleOp::PrintOptions(std::ostream& os) const {
   os << ']';
 }
 
-#if V8_ENABLE_WASM_DEINTERLEAVED_MEM_OPS
 void Simd128LoadPairDeinterleaveOp::PrintOptions(std::ostream& os) const {
   os << '[';
   if (load_kind.maybe_unaligned) os << "unaligned, ";
-  if (load_kind.with_trap_handler) os << "protected, ";
+  if (load_kind.with_trap_handler) os << "trapping, ";
 
   switch (kind) {
     case Kind::k8x32:
@@ -1936,9 +2071,9 @@ void Simd128LoadPairDeinterleaveOp::PrintOptions(std::ostream& os) const {
   }
   os << ']';
 }
-#endif  // V8_ENABLE_WASM_DEINTERLEAVED_MEM_OPS
+#endif  // V8_ENABLE_SIMD128
 
-#if V8_ENABLE_WASM_SIMD256_REVEC
+#if V8_ENABLE_SIMD256
 void Simd256ConstantOp::PrintOptions(std::ostream& os) const {
   PrintSimdValue(os, value);
 }
@@ -1950,7 +2085,7 @@ void Simd256Extract128LaneOp::PrintOptions(std::ostream& os) const {
 void Simd256LoadTransformOp::PrintOptions(std::ostream& os) const {
   os << '[';
   if (load_kind.maybe_unaligned) os << "unaligned, ";
-  if (load_kind.with_trap_handler) os << "protected, ";
+  if (load_kind.with_trap_handler) os << "trapping, ";
 
   switch (transform_kind) {
 #define PRINT_KIND(kind)       \
@@ -1971,6 +2106,7 @@ std::ostream& operator<<(std::ostream& os, Simd256UnaryOp::Kind kind) {
     return os << #kind;
     FOREACH_SIMD_256_UNARY_OPCODE(PRINT_KIND)
   }
+  UNREACHABLE();
 #undef PRINT_KIND
 }
 
@@ -1981,6 +2117,7 @@ std::ostream& operator<<(std::ostream& os, Simd256TernaryOp::Kind kind) {
     return os << #kind;
     FOREACH_SIMD_256_TERNARY_OPCODE(PRINT_KIND)
   }
+  UNREACHABLE();
 #undef PRINT_KIND
 }
 
@@ -1991,6 +2128,7 @@ std::ostream& operator<<(std::ostream& os, Simd256BinopOp::Kind kind) {
     return os << #kind;
     FOREACH_SIMD_256_BINARY_OPCODE(PRINT_KIND)
   }
+  UNREACHABLE();
 #undef PRINT_KIND
 }
 
@@ -2001,6 +2139,7 @@ std::ostream& operator<<(std::ostream& os, Simd256ShiftOp::Kind kind) {
     return os << #kind;
     FOREACH_SIMD_256_SHIFT_OPCODE(PRINT_KIND)
   }
+  UNREACHABLE();
 #undef PRINT_KIND
 }
 
@@ -2011,6 +2150,7 @@ std::ostream& operator<<(std::ostream& os, Simd256SplatOp::Kind kind) {
     return os << #kind;
     FOREACH_SIMD_256_SPLAT_OPCODE(PRINT_KIND)
   }
+  UNREACHABLE();
 #undef PRINT_KIND
 }
 
@@ -2030,14 +2170,21 @@ std::ostream& operator<<(std::ostream& os, Simd256UnpackOp::Kind kind) {
     return os << #kind;
     FOREACH_SIMD_256_UNPACK_OPCODE(PRINT_KIND)
   }
+  UNREACHABLE();
 #undef PRINT_KIND
 }
 #endif  // V8_TARGET_ARCH_X64
-#endif  // V8_ENABLE_WASM_SIMD256_REVEC
+#endif  // V8_ENABLE_SIMD256
+
+#if V8_ENABLE_WEBASSEMBLY
 
 void WasmAllocateArrayOp::PrintOptions(std::ostream& os) const {
-  os << '[' << array_type->element_type()
-     << ", is_shared: " << (is_shared ? "true" : "false") << "]";
+  os << '[' << array_type->element_type() << ", " << array_type->is_shared()
+     << ']';
+}
+
+void WasmAllocateStructOp::PrintOptions(std::ostream& os) const {
+  os << '[' << type_index << ']';
 }
 
 void StructGetOp::PrintOptions(std::ostream& os) const {
@@ -2064,7 +2211,8 @@ void StructSetOp::PrintOptions(std::ostream& os) const {
   } else {
     os << "non-atomic";
   }
-  os << ']';
+  os << ", " << write_barrier << ", "
+     << (kind == Kind::kInitialize ? "initialize" : "assign") << ']';
 }
 
 void ArrayGetOp::PrintOptions(std::ostream& os) const {
@@ -2076,6 +2224,7 @@ void ArrayGetOp::PrintOptions(std::ostream& os) const {
   } else {
     os << "non-atomic";
   }
+  if (shared_base) os << ", shared-base";
   os << ']';
 }
 
@@ -2086,7 +2235,8 @@ void ArraySetOp::PrintOptions(std::ostream& os) const {
   } else {
     os << "non-atomic";
   }
-  os << ']';
+  os << ", " << write_barrier << ", "
+     << (kind == Kind::kInitialize ? "initialize" : "assign") << ']';
 }
 
 #endif  // V8_ENABLE_WEBASSEBMLY
@@ -2109,7 +2259,8 @@ void SupportedOperations::Initialize() {
   MachineOperatorBuilder::Flags supported =
       InstructionSelector::SupportedMachineOperatorFlags();
 #define SET_SUPPORTED(name, machine_name) \
-  instance_.name##_ = supported & MachineOperatorBuilder::Flag::k##machine_name;
+  instance_.name##_ =                     \
+      supported.contains(MachineOperatorBuilder::Flag::k##machine_name);
 
   SUPPORTED_OPERATIONS_LIST(SET_SUPPORTED)
 #undef SET_SUPPORTED
@@ -2284,6 +2435,9 @@ bool IsUnlikelySuccessor(const Block* block, const Block* successor,
     case Opcode::kTailCall:
     case Opcode::kUnreachable:
     case Opcode::kReturn:
+#if V8_ENABLE_WEBASSEMBLY
+    case Opcode::kWasmTrap:
+#endif
       UNREACHABLE();
 
 #define NON_TERMINATOR_CASE(op) case Opcode::k##op:
@@ -2291,29 +2445,128 @@ bool IsUnlikelySuccessor(const Block* block, const Block* successor,
       UNREACHABLE();
 #undef NON_TERMINATOR_CASE
   }
+  UNREACHABLE();
 }
 
 bool Operation::IsOnlyUserOf(const Operation& value, const Graph& graph) const {
   DCHECK_GE(std::count(inputs().begin(), inputs().end(), graph.Index(value)),
             1);
-  if (value.saturated_use_count.IsOne()) return true;
-  return std::count(inputs().begin(), inputs().end(), graph.Index(value)) ==
-         value.saturated_use_count.Get();
+  if (value.saturated_use_count.Is(1)) return true;
+  size_t use_count_in_this =
+      std::count(inputs().begin(), inputs().end(), graph.Index(value));
+  return value.saturated_use_count.Is(static_cast<int>(use_count_in_this));
 }
 
 #if V8_ENABLE_WEBASSEMBLY
-bool Operation::IsProtectedLoad() const {
+bool Operation::IsTrappingLoad() const {
   if (const auto* load = TryCast<LoadOp>()) {
     return load->kind.with_trap_handler;
+#if V8_ENABLE_SANDBOX
+  } else if (const auto* load_trusted = TryCast<LoadTrustedPointerOp>()) {
+    return load_trusted->kind.with_trap_handler;
+#endif
   } else if (const auto* load_t = TryCast<Simd128LoadTransformOp>()) {
     return load_t->load_kind.with_trap_handler;
-#ifdef V8_ENABLE_WASM_DEINTERLEAVED_MEM_OPS
-  } else if (const auto* load_t = TryCast<Simd128LoadPairDeinterleaveOp>()) {
-    return load_t->load_kind.with_trap_handler;
-#endif  // V8_ENABLE_WASM_DEINTERLEAVED_MEM_OPS
+  } else if (const auto* load_pd = TryCast<Simd128LoadPairDeinterleaveOp>()) {
+    return load_pd->load_kind.with_trap_handler;
+  } else if (const auto* load_lane = TryCast<Simd128LaneMemoryOp>()) {
+    return load_lane->kind.with_trap_handler;
   }
   return false;
 }
 #endif  // V8_ENABLE_WEBASSEMBLY
+
+IsSmiDecision CombineDecisions(IsSmiDecision left, IsSmiDecision right) {
+  if (left == right) return left;
+  return IsSmiDecision::kUnknown;
+}
+IsSmiDecision DecideObjectIsSmi(const Graph& graph, V<Object> idx, int depth) {
+  constexpr int kMaxDepth = 3;
+  DCHECK_LE(depth, kMaxDepth);
+
+  const Operation& op = graph.Get(idx);
+  switch (op.opcode) {
+    case Opcode::kConstant: {
+      const ConstantOp& cst = op.Cast<ConstantOp>();
+      if (cst.kind == ConstantOp::Kind::kNumber) {
+        // For kNumber, we don't know yet whether this will turn into a Smi or
+        // a HeapNumber.
+        return IsSmiDecision::kUnknown;
+      }
+      return (cst.IsIntegral() || cst.kind == ConstantOp::Kind::kSmi)
+                 ? IsSmiDecision::kTrue
+                 : IsSmiDecision::kFalse;
+    }
+    case Opcode::kAllocate:
+      return IsSmiDecision::kFalse;
+    case Opcode::kConvert: {
+      switch (op.Cast<ConvertOp>().to) {
+        case ConvertOp::Kind::kHeapObject:
+        case ConvertOp::Kind::kBoolean:
+        case ConvertOp::Kind::kString:
+          return IsSmiDecision::kFalse;
+        case ConvertOp::Kind::kSmi:
+          return IsSmiDecision::kTrue;
+        case ConvertOp::Kind::kObject:
+        case ConvertOp::Kind::kNumber:
+        case ConvertOp::Kind::kNumberOrOddball:
+        case ConvertOp::Kind::kPlainPrimitive:
+          return IsSmiDecision::kUnknown;
+      }
+      UNREACHABLE();
+    }
+    case Opcode::kConvertUntaggedToJSPrimitive: {
+      using Kind = ConvertUntaggedToJSPrimitiveOp::JSPrimitiveKind;
+      switch (op.Cast<ConvertUntaggedToJSPrimitiveOp>().kind) {
+        case Kind::kBigInt:
+        case Kind::kBoolean:
+        case Kind::kHeapNumber:
+        case Kind::kHeapNumberOrUndefined:
+        case Kind::kString:
+          return IsSmiDecision::kFalse;
+        case Kind::kSmi:
+          return IsSmiDecision::kTrue;
+        case Kind::kNumber:
+          return IsSmiDecision::kUnknown;
+      }
+      UNREACHABLE();
+    }
+    case Opcode::kTaggedBitcast: {
+      switch (op.Cast<TaggedBitcastOp>().kind) {
+        case TaggedBitcastOp::Kind::kSmi:
+          return IsSmiDecision::kTrue;
+        case TaggedBitcastOp::Kind::kHeapObject:
+          return IsSmiDecision::kFalse;
+        case TaggedBitcastOp::Kind::kTagAndSmiBits:
+        case TaggedBitcastOp::Kind::kAny:
+          return IsSmiDecision::kUnknown;
+      }
+      UNREACHABLE();
+    }
+    case Opcode::kLoad: {
+      switch (op.Cast<LoadOp>().loaded_rep) {
+        case MemoryRepresentation::TaggedPointer():
+          return IsSmiDecision::kFalse;
+        case MemoryRepresentation::TaggedSigned():
+          return IsSmiDecision::kTrue;
+        default:
+          return IsSmiDecision::kUnknown;
+      }
+    }
+    case Opcode::kPhi:
+      if (depth == kMaxDepth) return IsSmiDecision::kUnknown;
+      return std::accumulate(
+          op.inputs().begin() + 1, op.inputs().end(),
+          DecideObjectIsSmi(graph, op.input(0), depth + 1),
+          [&](IsSmiDecision acc, OpIndex input_idx) {
+            return CombineDecisions(
+                acc, DecideObjectIsSmi(graph, input_idx, depth + 1));
+          });
+    default:
+      break;
+  }
+
+  return IsSmiDecision::kUnknown;
+}
 
 }  // namespace v8::internal::compiler::turboshaft

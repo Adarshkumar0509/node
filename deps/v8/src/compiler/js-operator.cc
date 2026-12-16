@@ -28,7 +28,8 @@ namespace {
 
 // Returns properties for the given binary op.
 constexpr Operator::Properties BinopProperties(Operator::Opcode opcode) {
-  DCHECK(JSOperator::IsBinaryWithFeedback(opcode));
+  DCHECK(JSOperator::IsBinaryWithFeedback(opcode) ||
+         JSOperator::IsBinaryWithEmbeddedFeedback(opcode));
   return opcode == IrOpcode::kJSStrictEqual ? Operator::kPure
                                             : Operator::kNoProperties;
 }
@@ -151,15 +152,13 @@ const CallRuntimeParameters& CallRuntimeParametersOf(const Operator* op) {
   return OpParameter<CallRuntimeParameters>(op);
 }
 
-
 ContextAccess::ContextAccess(size_t depth, size_t index, bool immutable)
-    : immutable_(immutable),
-      depth_(static_cast<uint16_t>(depth)),
+    : immutable_and_depth_(ImmutableField::encode(immutable) |
+                           DepthField::encode(static_cast<uint32_t>(depth))),
       index_(static_cast<uint32_t>(index)) {
-  DCHECK(depth <= std::numeric_limits<uint16_t>::max());
+  CHECK_EQ(depth, DepthField::decode(immutable_and_depth_));
   DCHECK(index <= std::numeric_limits<uint32_t>::max());
 }
-
 
 bool operator==(ContextAccess const& lhs, ContextAccess const& rhs) {
   return lhs.depth() == rhs.depth() && lhs.index() == rhs.index() &&
@@ -223,7 +222,8 @@ CreateFunctionContextParameters const& CreateFunctionContextParametersOf(
 
 bool operator==(DefineNamedOwnPropertyParameters const& lhs,
                 DefineNamedOwnPropertyParameters const& rhs) {
-  return lhs.name_.object().location() == rhs.name_.object().location() &&
+  return lhs.in_literal() == rhs.in_literal() &&
+         lhs.name_.object().location() == rhs.name_.object().location() &&
          lhs.feedback() == rhs.feedback();
 }
 
@@ -233,7 +233,7 @@ bool operator!=(DefineNamedOwnPropertyParameters const& lhs,
 }
 
 size_t hash_value(DefineNamedOwnPropertyParameters const& p) {
-  return base::hash_combine(p.name_.object().location(),
+  return base::hash_combine(p.in_literal(), p.name_.object().location(),
                             FeedbackSource::Hash()(p.feedback()));
 }
 
@@ -265,13 +265,59 @@ std::ostream& operator<<(std::ostream& os, FeedbackParameter const& p) {
 }
 
 FeedbackParameter const& FeedbackParameterOf(const Operator* op) {
-  DCHECK(JSOperator::IsUnaryWithFeedback(op->opcode()) ||
-         JSOperator::IsBinaryWithFeedback(op->opcode()) ||
+  DCHECK(JSOperator::IsBinaryWithFeedback(op->opcode()) ||
          op->opcode() == IrOpcode::kJSCreateEmptyLiteralArray ||
          op->opcode() == IrOpcode::kJSInstanceOf ||
          op->opcode() == IrOpcode::kJSDefineKeyedOwnPropertyInLiteral ||
          op->opcode() == IrOpcode::kJSStoreInArrayLiteral);
   return OpParameter<FeedbackParameter>(op);
+}
+
+bool operator==(EmbeddedHintParameter const& lhs,
+                EmbeddedHintParameter const& rhs) {
+  return lhs.hint() == rhs.hint();
+}
+
+bool operator!=(EmbeddedHintParameter const& lhs,
+                EmbeddedHintParameter const& rhs) {
+  return !(lhs == rhs);
+}
+
+size_t hash_value(EmbeddedHintParameter const& p) {
+  return std::visit(
+      [](auto const& hint) {
+        using T = std::decay_t<decltype(hint)>;
+        if constexpr (std::is_same_v<T, CompareOperationHint>) {
+          return static_cast<size_t>(hint);
+        } else if constexpr (std::is_same_v<T, BinaryOperationHint>) {
+          return static_cast<size_t>(hint);
+        } else if constexpr (std::is_same_v<T, std::monostate>) {
+          return size_t{0};
+        } else {
+          UNREACHABLE();
+        }
+      },
+      p.hint());
+}
+
+std::ostream& operator<<(std::ostream& os, EmbeddedHintParameter const& p) {
+  std::visit(
+      [&os](auto const& hint) {
+        using T = std::decay_t<decltype(hint)>;
+        if constexpr (std::is_same_v<T, std::monostate>) {
+          os << "Invalid";
+        } else {
+          os << hint;
+        }
+      },
+      p.hint());
+  return os;
+}
+
+EmbeddedHintParameter const& EmbeddedHintParameterOf(const Operator* op) {
+  DCHECK(JSOperator::IsBinaryWithEmbeddedFeedback(op->opcode()) ||
+         JSOperator::IsUnaryWithEmbeddedFeedback(op->opcode()));
+  return OpParameter<EmbeddedHintParameter>(op);
 }
 
 bool operator==(NamedAccess const& lhs, NamedAccess const& rhs) {
@@ -335,6 +381,30 @@ size_t hash_value(PropertyAccess const& p) {
                             FeedbackSource::Hash()(p.feedback()));
 }
 
+bool operator==(CreateGeneratorObjectParameters const& lhs,
+                CreateGeneratorObjectParameters const& rhs) {
+  return lhs.bytecode_array.location() == rhs.bytecode_array.location();
+}
+
+bool operator!=(CreateGeneratorObjectParameters const& lhs,
+                CreateGeneratorObjectParameters const& rhs) {
+  return !(lhs == rhs);
+}
+
+size_t hash_value(CreateGeneratorObjectParameters const& p) {
+  return base::hash_combine(p.bytecode_array.location());
+}
+
+std::ostream& operator<<(std::ostream& os,
+                         CreateGeneratorObjectParameters const& p) {
+  return os << Brief(*p.bytecode_array);
+}
+
+const CreateGeneratorObjectParameters& CreateGeneratorObjectParametersOf(
+    const Operator* op) {
+  DCHECK_EQ(IrOpcode::kJSCreateGeneratorObject, op->opcode());
+  return OpParameter<CreateGeneratorObjectParameters>(op);
+}
 
 bool operator==(LoadGlobalParameters const& lhs,
                 LoadGlobalParameters const& rhs) {
@@ -549,39 +619,6 @@ const GetTemplateObjectParameters& GetTemplateObjectParametersOf(
   return OpParameter<GetTemplateObjectParameters>(op);
 }
 
-bool operator==(CreateClosureParameters const& lhs,
-                CreateClosureParameters const& rhs) {
-  return lhs.allocation() == rhs.allocation() &&
-         lhs.code_.object().location() == rhs.code_.object().location() &&
-         lhs.shared_info_.object().location() ==
-             rhs.shared_info_.object().location();
-}
-
-
-bool operator!=(CreateClosureParameters const& lhs,
-                CreateClosureParameters const& rhs) {
-  return !(lhs == rhs);
-}
-
-
-size_t hash_value(CreateClosureParameters const& p) {
-  return base::hash_combine(p.allocation(), p.code_.object().location(),
-                            p.shared_info_.object().location());
-}
-
-
-std::ostream& operator<<(std::ostream& os, CreateClosureParameters const& p) {
-  return os << p.allocation() << ", " << Brief(*p.shared_info_.object()) << ", "
-            << Brief(*p.code_.object());
-}
-
-
-const CreateClosureParameters& CreateClosureParametersOf(const Operator* op) {
-  DCHECK_EQ(IrOpcode::kJSCreateClosure, op->opcode());
-  return OpParameter<CreateClosureParameters>(op);
-}
-
-
 bool operator==(CreateLiteralParameters const& lhs,
                 CreateLiteralParameters const& rhs) {
   return lhs.constant_.object().location() ==
@@ -689,6 +726,46 @@ size_t hash_value(GetIteratorParameters const& p) {
                             FeedbackSource::Hash()(p.callFeedback()));
 }
 
+std::ostream& operator<<(std::ostream& os, ForOfNextParameters const& p) {
+  return os << p.callFeedback();
+}
+
+bool operator==(ForOfNextParameters const& lhs,
+                ForOfNextParameters const& rhs) {
+  return lhs.callFeedback() == rhs.callFeedback();
+}
+
+bool operator!=(ForOfNextParameters const& lhs,
+                ForOfNextParameters const& rhs) {
+  return !(lhs == rhs);
+}
+
+ForOfNextParameters const& ForOfNextParametersOf(const Operator* op) {
+  DCHECK(op->opcode() == IrOpcode::kJSForOfNext);
+  return OpParameter<ForOfNextParameters>(op);
+}
+
+size_t hash_value(ForOfNextParameters const& p) {
+  return FeedbackSource::Hash()(p.callFeedback());
+}
+
+size_t hash_value(ToObjectMode mode) { return static_cast<uint8_t>(mode); }
+
+std::ostream& operator<<(std::ostream& os, ToObjectMode mode) {
+  switch (mode) {
+    case ToObjectMode::kExplicit:
+      return os << "Explicit";
+    case ToObjectMode::kForInOrWith:
+      return os << "ForInOrWith";
+  }
+  UNREACHABLE();
+}
+
+ToObjectMode ToObjectModeOf(const Operator* op) {
+  DCHECK_EQ(IrOpcode::kJSToObject, op->opcode());
+  return OpParameter<ToObjectMode>(op);
+}
+
 size_t hash_value(ForInMode const& mode) { return static_cast<uint8_t>(mode); }
 
 std::ostream& operator<<(std::ostream& os, ForInMode const& mode) {
@@ -728,13 +805,11 @@ ForInParameters const& ForInParametersOf(const Operator* op) {
 #if V8_ENABLE_WEBASSEMBLY
 JSWasmCallParameters::JSWasmCallParameters(
     wasm::NativeModule* native_module, int function_index,
-    SharedFunctionInfoRef shared_fct_info, FeedbackSource const& feedback,
-    bool receiver_is_first_param)
+    SharedFunctionInfoRef shared_fct_info, FeedbackSource const& feedback)
     : native_module_(native_module),
       function_index_(function_index),
       shared_fct_info_(shared_fct_info),
-      feedback_(feedback),
-      receiver_is_first_param_(receiver_is_first_param) {}
+      feedback_(feedback) {}
 
 JSWasmCallParameters const& JSWasmCallParametersOf(const Operator* op) {
   DCHECK_EQ(IrOpcode::kJSWasmCall, op->opcode());
@@ -743,11 +818,12 @@ JSWasmCallParameters const& JSWasmCallParametersOf(const Operator* op) {
 
 std::ostream& operator<<(std::ostream& os, JSWasmCallParameters const& p) {
   return os << p.native_module() << ", " << p.function_index() << ", "
-            << p.feedback();
+            << Brief(*p.shared_fct_info().object()) << ", " << p.feedback();
 }
 
 size_t hash_value(JSWasmCallParameters const& p) {
   return base::hash_combine(p.native_module(), p.function_index(),
+                            p.shared_fct_info().object().location(),
                             FeedbackSource::Hash()(p.feedback()));
 }
 
@@ -755,6 +831,8 @@ bool operator==(JSWasmCallParameters const& lhs,
                 JSWasmCallParameters const& rhs) {
   return lhs.native_module() == rhs.native_module() &&
          lhs.function_index() == rhs.function_index() &&
+         lhs.shared_fct_info().object().location() ==
+             rhs.shared_fct_info().object().location() &&
          lhs.feedback() == rhs.feedback();
 }
 
@@ -795,7 +873,6 @@ Type JSWasmCallNode::TypeForWasmReturnKind(wasm::ValueKind kind) {
   V(ToBigInt, Operator::kNoProperties, 1, 1)                             \
   V(ToBigIntConvertNumber, Operator::kNoProperties, 1, 1)                \
   V(ToNumeric, Operator::kNoProperties, 1, 1)                            \
-  V(ToObject, Operator::kFoldable, 1, 1)                                 \
   V(ToString, Operator::kNoProperties, 1, 1)                             \
   V(Create, Operator::kNoProperties, 2, 1)                               \
   V(CreateIterResultObject, Operator::kEliminatable, 2, 1)               \
@@ -809,6 +886,7 @@ Type JSWasmCallNode::TypeForWasmReturnKind(wasm::ValueKind kind) {
   V(HasInPrototypeChain, Operator::kNoProperties, 2, 1)                  \
   V(OrdinaryHasInstance, Operator::kNoProperties, 2, 1)                  \
   V(ForInEnumerate, Operator::kNoProperties, 1, 1)                       \
+  V(AsyncFunctionAwait, Operator::kNoDeopt, 2, 1)                        \
   V(AsyncFunctionEnter, Operator::kNoProperties, 2, 1)                   \
   V(AsyncFunctionReject, Operator::kNoDeopt | Operator::kNoThrow, 2, 1)  \
   V(AsyncFunctionResolve, Operator::kNoDeopt | Operator::kNoThrow, 2, 1) \
@@ -841,6 +919,14 @@ struct JSOperatorGlobalCache final {
   Name##Operator k##Name##Operator;
   CACHED_OP_LIST(CACHED_OP)
 #undef CACHED_OP
+
+  struct ToObjectOperator final : public Operator1<ToObjectMode> {
+    explicit ToObjectOperator(ToObjectMode mode)
+        : Operator1<ToObjectMode>(IrOpcode::kJSToObject, Operator::kFoldable,
+                                  "JSToObject", 1, 1, 1, 1, 1, 2, mode) {}
+  };
+  ToObjectOperator kToObjectExplicitOperator{ToObjectMode::kExplicit};
+  ToObjectOperator kToObjectForInOrWithOperator{ToObjectMode::kForInOrWith};
 };
 
 namespace {
@@ -857,15 +943,25 @@ JSOperatorBuilder::JSOperatorBuilder(Zone* zone)
 CACHED_OP_LIST(CACHED_OP)
 #undef CACHED_OP
 
-#define UNARY_OP(JSName, Name)                                                \
-  const Operator* JSOperatorBuilder::Name(FeedbackSource const& feedback) {   \
-    FeedbackParameter parameters(feedback);                                   \
-    return zone()->New<Operator1<FeedbackParameter>>(                         \
-        IrOpcode::k##JSName, Operator::kNoProperties, #JSName, 2, 1, 1, 1, 1, \
-        2, parameters);                                                       \
+const Operator* JSOperatorBuilder::ToObject(ToObjectMode mode) {
+  switch (mode) {
+    case ToObjectMode::kExplicit:
+      return &cache_.kToObjectExplicitOperator;
+    case ToObjectMode::kForInOrWith:
+      return &cache_.kToObjectForInOrWithOperator;
   }
-JS_UNOP_WITH_FEEDBACK(UNARY_OP)
-#undef UNARY_OP
+  UNREACHABLE();
+}
+
+#define UNOP_WITH_EMBEDDED_FEEDBACK(JSName, Name)                             \
+  const Operator* JSOperatorBuilder::Name(BinaryOperationHint hint) {         \
+    EmbeddedHintParameter hint_parameter(hint);                               \
+    return zone()->New<Operator1<EmbeddedHintParameter>>(                     \
+        IrOpcode::k##JSName, Operator::kNoProperties, #JSName, 1, 1, 1, 1, 1, \
+        2, hint_parameter);                                                   \
+  }
+JS_UNOP_WITH_EMBEDDED_FEEDBACK(UNOP_WITH_EMBEDDED_FEEDBACK)
+#undef UNOP_WITH_EMBEDDED_FEEDBACK
 
 #define BINARY_OP(JSName, Name)                                               \
   const Operator* JSOperatorBuilder::Name(FeedbackSource const& feedback) {   \
@@ -877,6 +973,29 @@ JS_UNOP_WITH_FEEDBACK(UNARY_OP)
   }
 JS_BINOP_WITH_FEEDBACK(BINARY_OP)
 #undef BINARY_OP
+
+#define COMPARE_OP_WITH_EMBEDDED_FEEDBACK(JSName, Name)                       \
+  const Operator* JSOperatorBuilder::Name(CompareOperationHint feedback) {    \
+    static constexpr auto kProperties = BinopProperties(IrOpcode::k##JSName); \
+    EmbeddedHintParameter hint_parameter(feedback);                           \
+    return zone()->New<Operator1<EmbeddedHintParameter>>(                     \
+        IrOpcode::k##JSName, kProperties, #JSName, 2, 1, 1, 1, 1,             \
+        Operator::ZeroIfNoThrow(kProperties), hint_parameter);                \
+  }
+JS_COMPARE_BINOP_COMMON_LIST(COMPARE_OP_WITH_EMBEDDED_FEEDBACK)
+#undef COMPARE_OP_WITH_EMBEDDED_FEEDBACK
+
+#define BINOP_WITH_EMBEDDED_FEEDBACK(JSName, Name)                            \
+  const Operator* JSOperatorBuilder::Name(BinaryOperationHint hint) {         \
+    static constexpr auto kProperties = BinopProperties(IrOpcode::k##JSName); \
+    EmbeddedHintParameter hint_parameter(hint);                               \
+    return zone()->New<Operator1<EmbeddedHintParameter>>(                     \
+        IrOpcode::k##JSName, kProperties, #JSName, 2, 1, 1, 1, 1,             \
+        Operator::ZeroIfNoThrow(kProperties), hint_parameter);                \
+  }
+JS_ARITH_BINOP_LIST(BINOP_WITH_EMBEDDED_FEEDBACK)
+JS_BITWISE_BINOP_LIST(BINOP_WITH_EMBEDDED_FEEDBACK)
+#undef BINOP_WITH_EMBEDDED_FEEDBACK
 
 const Operator* JSOperatorBuilder::DefineKeyedOwnPropertyInLiteral(
     const FeedbackSource& feedback) {
@@ -1110,11 +1229,14 @@ const Operator* JSOperatorBuilder::GetIterator(
       access);                                            // parameter
 }
 
-const Operator* JSOperatorBuilder::ForOfNext() {
-  return zone()->New<Operator>(                         // --
+const Operator* JSOperatorBuilder::ForOfNext(
+    FeedbackSource const& call_feedback) {
+  ForOfNextParameters access(call_feedback);
+  return zone()->New<Operator1<ForOfNextParameters>>(   // --
       IrOpcode::kJSForOfNext, Operator::kNoProperties,  // opcode
       "JSForOfNext",                                    // name
-      2, 1, 1, 2, 1, 2);                                // counts
+      3, 1, 1, 1, 1, 2,                                 // counts
+      access);                                          // parameter
 }
 
 const Operator* JSOperatorBuilder::HasProperty(FeedbackSource const& feedback) {
@@ -1219,12 +1341,12 @@ const Operator* JSOperatorBuilder::DefineKeyedOwnProperty(
 }
 
 const Operator* JSOperatorBuilder::DefineNamedOwnProperty(
-    NameRef name, FeedbackSource const& feedback) {
+    bool in_literal, NameRef name, FeedbackSource const& feedback) {
   static constexpr int kObject = 1;
   static constexpr int kValue = 1;
   static constexpr int kFeedbackVector = 1;
   static constexpr int kArity = kObject + kValue + kFeedbackVector;
-  DefineNamedOwnPropertyParameters parameters(name, feedback);
+  DefineNamedOwnPropertyParameters parameters(in_literal, name, feedback);
   return zone()->New<Operator1<DefineNamedOwnPropertyParameters>>(   // --
       IrOpcode::kJSDefineNamedOwnProperty, Operator::kNoProperties,  // opcode
       "JSDefineNamedOwnProperty",                                    // name
@@ -1239,11 +1361,14 @@ const Operator* JSOperatorBuilder::DeleteProperty() {
       3, 1, 1, 1, 1, 2);                                     // counts
 }
 
-const Operator* JSOperatorBuilder::CreateGeneratorObject() {
-  return zone()->New<Operator>(                                     // --
-      IrOpcode::kJSCreateGeneratorObject, Operator::kEliminatable,  // opcode
-      "JSCreateGeneratorObject",                                    // name
-      2, 1, 1, 1, 1, 0);                                            // counts
+const Operator* JSOperatorBuilder::CreateGeneratorObject(
+    IndirectHandle<BytecodeArray> bytecode_array) {
+  CreateGeneratorObjectParameters parameters(bytecode_array);
+  return zone()->New<Operator1<CreateGeneratorObjectParameters>>(  // --
+      IrOpcode::kJSCreateGeneratorObject, Operator::kNoThrow,      // opcode
+      "JSCreateGeneratorObject",                                   // name
+      2, 1, 1, 1, 1, 0,                                            // counts
+      parameters);                                                 // parameters
 }
 
 const Operator* JSOperatorBuilder::LoadGlobal(NameRef name,
@@ -1278,7 +1403,7 @@ const Operator* JSOperatorBuilder::HasContextExtension(size_t depth) {
       IrOpcode::kJSHasContextExtension,         // opcode
       Operator::kNoWrite | Operator::kNoThrow,  // flags
       "JSHasContextExtension",                  // name
-      0, 1, 0, 1, 1, 0,                         // counts
+      0, 1, 1, 1, 1, 0,                         // counts
       depth);                                   // parameter
 }
 
@@ -1289,7 +1414,7 @@ const Operator* JSOperatorBuilder::LoadContextNoCell(size_t depth, size_t index,
       IrOpcode::kJSLoadContextNoCell,            // opcode
       Operator::kNoWrite | Operator::kNoThrow,   // flags
       "JSLoadContextNoCell",                     // name
-      0, 1, 0, 1, 1, 0,                          // counts
+      0, 1, 1, 1, 1, 0,                          // counts
       access);                                   // parameter
 }
 
@@ -1412,16 +1537,19 @@ const Operator* JSOperatorBuilder::CreateBoundFunction(size_t arity,
 }
 
 const Operator* JSOperatorBuilder::CreateClosure(
-    SharedFunctionInfoRef shared_info, CodeRef code,
-    AllocationType allocation) {
+    SharedFunctionInfoRef shared_info) {
   static constexpr int kFeedbackCell = 1;
   static constexpr int kArity = kFeedbackCell;
-  CreateClosureParameters parameters(shared_info, code, allocation);
-  return zone()->New<Operator1<CreateClosureParameters>>(   // --
+  return zone()->New<Operator1<SharedFunctionInfoRef>>(     // --
       IrOpcode::kJSCreateClosure, Operator::kEliminatable,  // opcode
       "JSCreateClosure",                                    // name
       kArity, 1, 1, 1, 1, 0,                                // counts
-      parameters);                                          // parameter
+      shared_info);                                         // parameter
+}
+
+SharedFunctionInfoRef SharedFunctionInfoOf(const Operator* op) {
+  DCHECK_EQ(IrOpcode::kJSCreateClosure, op->opcode());
+  return OpParameter<SharedFunctionInfoRef>(op);
 }
 
 const Operator* JSOperatorBuilder::CreateLiteralArray(
@@ -1490,7 +1618,7 @@ const Operator* JSOperatorBuilder::GetTemplateObject(
   GetTemplateObjectParameters parameters(description, shared, feedback);
   return zone()->New<Operator1<GetTemplateObjectParameters>>(  // --
       IrOpcode::kJSGetTemplateObject,                          // opcode
-      Operator::kEliminatable,                                 // properties
+      Operator::kNoDeopt | Operator::kNoThrow,                 // properties
       "JSGetTemplateObject",                                   // name
       1, 1, 1, 1, 1, 0,                                        // counts
       parameters);                                             // parameter

@@ -531,7 +531,6 @@ Node* RawMachineAssembler::Parameter(size_t index) {
   return parameters_[index];
 }
 
-
 void RawMachineAssembler::Goto(RawMachineLabel* label) {
   DCHECK(current_block_ != schedule()->end());
   schedule()->AddGoto(CurrentBlock(), Use(label));
@@ -686,6 +685,16 @@ void RawMachineAssembler::Unreachable() {
   current_block_ = nullptr;
 }
 
+#ifdef V8_ENABLE_SANDBOX_HARDWARE_SUPPORT
+void RawMachineAssembler::EnterSandbox() {
+  AddNode(machine()->SwitchSandboxMode(CodeSandboxingMode::kSandboxed));
+}
+
+void RawMachineAssembler::ExitSandbox() {
+  AddNode(machine()->SwitchSandboxMode(CodeSandboxingMode::kUnsandboxed));
+}
+#endif  // V8_ENABLE_SANDBOX_HARDWARE_SUPPORT
+
 void RawMachineAssembler::Comment(const std::string& msg) {
   size_t length = msg.length() + 1;
   char* zone_buffer = zone()->AllocateArray<char>(length);
@@ -831,6 +840,18 @@ void RawMachineAssembler::SetInitialDebugInformation(
 #endif  // DEBUG
 
 bool RawMachineAssembler::InsideBlock() { return current_block_ != nullptr; }
+
+bool RawMachineAssembler::IsAtStart() const {
+  if (current_block_ != schedule_->start()) return false;
+  for (Node* node : *current_block_) {
+    if (node->opcode() == IrOpcode::kCall ||
+        node->opcode() == IrOpcode::kAllocate ||
+        node->opcode() == IrOpcode::kAllocateRaw) {
+      return false;
+    }
+  }
+  return true;
+}
 
 BasicBlock* RawMachineAssembler::CurrentBlock() {
   DCHECK(current_block_);

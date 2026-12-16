@@ -84,11 +84,28 @@
     }, { # POSIX
       'defines': [ '__POSIX__' ],
     }],
+    [ 'OS=="aix" or OS=="os400"', {
+      'cflags': [ '-mcpu=power9' ],
+    }],
+    [ 'OS=="linux" and target_arch=="ppc64"', {
+      'cflags': [ '-mcpu=power9' ],
+    }],
+    [ 'OS=="linux" and target_arch=="s390x"', {
+      'cflags': [ '-march=z14' ],
+    }],
+    [ 'v8_use_perfetto==1 and node_shared_perfetto=="false"', {
+      'dependencies': [
+        'deps/perfetto/perfetto.gyp:perfetto_sdk',
+      ],
+    }],
     [ 'node_enable_d8=="true"', {
       'dependencies': [ 'tools/v8_gypfiles/d8.gyp:d8' ],
     }],
     [ 'node_enable_v8windbg=="true"', {
       'dependencies': [ 'tools/v8_gypfiles/v8windbg.gyp:build_v8windbg' ],
+    }],
+    [ 'node_enable_v8debughelper=="true"', {
+      'dependencies': [ 'tools/v8_gypfiles/v8_debug_helper.gyp:build_v8_debug_helper' ],
     }],
     [ 'node_use_bundled_v8=="true"', {
       'dependencies': [
@@ -226,12 +243,16 @@
         'dependencies': [ 'deps/ada/ada.gyp:ada' ],
     }],
 
+    [ 'node_shared_merve=="false"', {
+        'dependencies': [ 'deps/merve/merve.gyp:merve' ],
+    }],
+
     [ 'node_shared_simdjson=="false"', {
         'dependencies': [ 'deps/simdjson/simdjson.gyp:simdjson' ],
     }],
 
-    [ 'node_shared_simdutf=="false"', {
-        'dependencies': [ 'tools/v8_gypfiles/v8.gyp:simdutf' ],
+    [ 'node_shared_simdutf=="false" and node_use_bundled_v8!="false"', {
+        'dependencies': [ 'tools/v8_gypfiles/simdutf.gyp:simdutf' ],
     }],
 
     [ 'node_shared_brotli=="false"', {
@@ -242,8 +263,13 @@
       'dependencies': [ 'deps/sqlite/sqlite.gyp:sqlite' ],
     }],
 
+    [ 'node_use_ffi=="true" and node_shared_ffi=="false"', {
+      'dependencies': [ 'deps/libffi/libffi.gyp:libffi' ],
+    }],
+
     [ 'node_shared_zstd=="false"', {
       'dependencies': [ 'deps/zstd/zstd.gyp:zstd' ],
+      'defines': [ 'NODE_BUNDLED_ZSTD' ],
     }],
 
     [ 'OS=="mac"', {
@@ -274,20 +300,24 @@
         [ 'force_load=="true"', {
           'variables': {
             'exp_filename': '<(PRODUCT_DIR)/<(_target_name).exp',
+            'expfile_extra_inputs%': [],
           },
           'actions': [
             {
               'action_name': 'expfile',
               'inputs': [
                 '<(obj_dir)',
+                '<@(expfile_extra_inputs)',
               ],
               'outputs': [
                 '<(exp_filename)',
               ],
               'action': [
                 'sh', 'tools/create_expfile.sh',
-                '<@(_inputs)',
+                '<(obj_dir)',
                 '<@(_outputs)',
+                '<(_target_name)',
+                '<@(expfile_extra_inputs)',
               ],
             }
           ],
@@ -312,8 +342,8 @@
         'NODE_PLATFORM="sunos"',
       ],
     }],
-    [ '(OS=="freebsd" or OS=="linux" or OS=="openharmony") and node_shared=="false"'
-        ' and force_load=="true"', {
+    [ 'node_use_bundled_v8=="true" and (OS=="freebsd" or OS=="linux" or OS=="openharmony") '
+        'and node_shared=="false" and force_load=="true"', {
       'ldflags': [
         '-Wl,-z,noexecstack',
         '-Wl,--whole-archive <(v8_base)',
@@ -382,7 +412,6 @@
       'defines': [ 'HAVE_OPENSSL=1' ],
       'conditions': [
         [ 'node_shared_openssl=="false"', {
-          'defines': [ 'OPENSSL_API_COMPAT=0x10100000L', ],
           'dependencies': [
             './deps/openssl/openssl.gyp:openssl',
 
@@ -439,8 +468,30 @@
     }, {
       'defines': [ 'HAVE_SQLITE=0' ]
     }],
+    [ 'node_use_ffi=="true"', {
+      'defines': [ 'HAVE_FFI=1' ],
+    }, {
+      'defines': [ 'HAVE_FFI=0' ]
+    }],
+    [ 'node_use_yaml=="true"', {
+      'defines': [ 'HAVE_YAML=1' ],
+    }, {
+      'defines': [ 'HAVE_YAML=0' ]
+    }],
+    [ 'node_shared_ffi=="true"', {
+      'defines': [ 'NODE_SHARED_FFI=1' ],
+    }, {
+      'defines': [ 'NODE_SHARED_FFI=0' ]
+    }],
+    # HAVE_DTLS changes the layout of IsolateData (via
+    # NODE_BINDINGS_WITH_PER_ISOLATE_INIT), so every target that includes
+    # Node.js internals must agree on it.
+    [ 'node_use_dtls=="true"', {
+      'defines': [ 'HAVE_DTLS=1' ],
+    }, {
+      'defines': [ 'HAVE_DTLS=0' ]
+    }],
     [ 'node_use_quic=="true"', {
-      'defines': [ 'HAVE_QUIC=1' ],
       'conditions': [
         [ 'node_shared_openssl=="false"', {
           'dependencies': [
@@ -453,8 +504,6 @@
           ],
         }],
       ],
-    }, {
-      'defines': [ 'HAVE_QUIC=0' ]
     }],
   ],
 }

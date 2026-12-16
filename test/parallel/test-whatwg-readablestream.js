@@ -15,6 +15,7 @@ const {
   ByteLengthQueuingStrategy,
   CountQueuingStrategy,
   ReadableStream,
+  ReadableStreamTee,
   ReadableStreamDefaultReader,
   ReadableStreamDefaultController,
   ReadableByteStreamController,
@@ -36,7 +37,8 @@ const {
 } = require('internal/webstreams/readablestream');
 
 const {
-  kState
+  kState,
+  Queue,
 } = require('internal/webstreams/util');
 
 const {
@@ -1306,7 +1308,7 @@ class Source {
 
   async function read(stream) {
     for await (const _ of stream.values({ preventCancel: true }))
-      return;
+      break;
   }
 
   read(stream).then(common.mustCall((data) => {
@@ -1320,7 +1322,7 @@ class Source {
 
   async function read(stream) {
     for await (const _ of stream.values({ preventCancel: false }))
-      return;
+      break;
   }
 
   read(stream).then(common.mustCall((data) => {
@@ -1335,7 +1337,6 @@ class Source {
   const error = new Error('boom');
 
   async function read(stream) {
-    // eslint-disable-next-line no-unused-vars
     for await (const _ of stream.values({ preventCancel: true }))
       throw error;
   }
@@ -1352,7 +1353,6 @@ class Source {
   const error = new Error('boom');
 
   async function read(stream) {
-    // eslint-disable-next-line no-unused-vars
     for await (const _ of stream.values({ preventCancel: false }))
       throw error;
   }
@@ -1528,6 +1528,28 @@ class Source {
 }
 
 {
+  // Test public ReadableStreamTee() cloneForBranch2 argument
+  assert.strictEqual(typeof ReadableStreamTee, 'function');
+  const chunk = new Uint8Array([65]);
+  const readable = new ReadableStream({
+    start(controller) {
+      controller.enqueue(chunk);
+      controller.close();
+    },
+  });
+  const [r1, r2] = ReadableStreamTee(readable, true);
+
+  (async () => {
+    const { value: value1 } = await r1.getReader().read();
+    assert.strictEqual(value1[0], 65);
+    value1[0] = 66;
+
+    const { value: value2 } = await r2.getReader().read();
+    assert.strictEqual(value2[0], 65);
+  })().then(common.mustCall());
+}
+
+{
   // Test tee() cloneForBranch2 argument
   const readable = new ReadableStream({
     start(controller) {
@@ -1558,7 +1580,9 @@ class Source {
     start(c) { controller = c; }
   });
 
-  controller[kState].pendingPullIntos = [{}];
+  const pendingPullIntos = new Queue();
+  pendingPullIntos.push({});
+  controller[kState].pendingPullIntos = pendingPullIntos;
   assert.throws(() => readableByteStreamControllerRespond(controller, 0), {
     code: 'ERR_INVALID_ARG_VALUE',
   });

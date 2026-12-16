@@ -16,7 +16,7 @@ describe('AbortSignal.any()', { concurrency: !process.env.TEST_PARALLEL }, () =>
       () => AbortSignal.any([AbortSignal.abort(), undefined]),
       {
         code: 'ERR_INVALID_ARG_TYPE',
-        message: 'The "signals[1]" argument must be an instance of AbortSignal. Received undefined'
+        message: 'signals[1] is not of type AbortSignal.',
       },
     );
   });
@@ -73,6 +73,25 @@ describe('AbortSignal.any()', { concurrency: !process.env.TEST_PARALLEL }, () =>
     controller.abort('reason');
     assert.ok(signal.aborted);
     assert.strictEqual(signal.reason, 'reason');
+  });
+
+  it('aborts every signal that shares a source', () => {
+    const controller = new AbortController();
+    const other = new AbortController();
+    const signals = [
+      AbortSignal.any([controller.signal]),
+      AbortSignal.any([other.signal, controller.signal]),
+      AbortSignal.any([AbortSignal.any([controller.signal]), other.signal]),
+    ];
+    for (const signal of signals) {
+      signal.addEventListener('abort', common.mustCall());
+    }
+    controller.abort('reason');
+    for (const signal of signals) {
+      assert.ok(signal.aborted);
+      assert.strictEqual(signal.reason, 'reason');
+    }
+    other.abort('other reason');
   });
 
   it('handles deeply aborted signals', async () => {

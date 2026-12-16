@@ -138,6 +138,7 @@ class V8_EXPORT ThreadIsolation {
  public:
   static bool Enabled();
   static void Initialize(ThreadIsolatedAllocator* allocator);
+  static void TearDown();
 
   enum class JitAllocationType {
     kInstructionStream,
@@ -193,28 +194,28 @@ class V8_EXPORT ThreadIsolation {
 
   static void UnregisterWasmAllocation(Address addr, size_t size);
 
-  // Check for a potential dead lock in case we want to lookup the jit
-  // allocation from inside a signal handler.
-  static bool CanLookupStartOfJitAllocationAt(Address inner_pointer);
-  static std::optional<Address> StartOfJitAllocationAt(Address inner_pointer);
+  // Try to lookup the start of a jit allocation from inside a signal handler,
+  // returning std::nullopt if a required lock is already held.
+  static std::optional<Address> TryLookupStartOfJitAllocationAt(
+      Address inner_pointer, JitAllocationType type);
+  static std::optional<Address> StartOfJitAllocationAt(Address inner_pointer,
+                                                       JitAllocationType type);
 
   // Write-protect a given range of memory. Address and size need to be page
   // aligned.
   V8_NODISCARD static bool WriteProtectMemory(
       Address addr, size_t size, PageAllocator::Permission page_permissions);
 
-  static void RegisterJitAllocationForTesting(Address obj, size_t size);
+  static void RegisterJitAllocationForTesting(Address obj, size_t size,
+                                              JitAllocationType type);
   static void UnregisterJitAllocationForTesting(Address addr, size_t size);
 
 #if V8_HAS_PKU_JIT_WRITE_PROTECT
-  static int pkey() { return trusted_data_.pkey; }
-  static bool PkeyIsAvailable() { return trusted_data_.pkey != -1; }
+  static int pkey() { return trusted_data_.pkey_; }
+  static bool PkeyIsAvailable() { return trusted_data_.pkey_ != -1; }
 #endif
 
-#if DEBUG
-  static bool initialized() { return trusted_data_.initialized; }
-  static void CheckTrackedMemoryEmpty();
-#endif
+  static bool initialized() { return trusted_data_.initialized_; }
 
   // A std::allocator implementation that wraps the ThreadIsolated allocator.
   // This is needed to create STL containers backed by ThreadIsolated memory.
@@ -263,6 +264,10 @@ class V8_EXPORT ThreadIsolation {
   class V8_EXPORT JitPageReference {
    public:
     JitPageReference(class JitPage* page, Address address);
+    JitPageReference(base::MutexGuard&& page_lock, class JitPage* page,
+                     Address address);
+    static std::optional<JitPageReference> TryLock(class JitPage* page,
+                                                   Address address);
     JitPageReference(JitPageReference&&) V8_NOEXCEPT = default;
     JitPageReference(const JitPageReference&) = delete;
     JitPageReference& operator=(const JitPageReference&) = delete;
@@ -281,9 +286,11 @@ class V8_EXPORT ThreadIsolation {
                                      const std::vector<base::Address>& addr);
     void UnregisterRange(base::Address addr, size_t size);
 
-    base::Address StartOfAllocationAt(base::Address inner_pointer);
+    std::optional<base::Address> StartOfAllocationAt(
+        base::Address inner_pointer, JitAllocationType type);
     std::pair<base::Address, JitAllocation&> AllocationContaining(
         base::Address addr);
+    base::Address EndOfLastAllocation();
 
     bool Empty() const { return jit_page_->allocations_.empty(); }
     void Shrink(class JitPage* tail);
@@ -313,13 +320,11 @@ class V8_EXPORT ThreadIsolation {
     size_t size_;
 
     friend class JitPageReference;
-    // Allow CanLookupStartOfJitAllocationAt to check if the mutex is locked.
-    friend bool ThreadIsolation::CanLookupStartOfJitAllocationAt(Address);
   };
 
  private:
   static ThreadIsolatedAllocator* allocator() {
-    return trusted_data_.allocator;
+    return trusted_data_.allocator_;
   }
 
   // We store pointers in the map since we want to use the entries without
@@ -331,18 +336,16 @@ class V8_EXPORT ThreadIsolation {
   // The TrustedData needs to be page aligned so that we can protect it using
   // per-thread memory permissions (e.g. pkeys on x64).
   struct THREAD_ISOLATION_ALIGN TrustedData {
-    ThreadIsolatedAllocator* allocator = nullptr;
+    ThreadIsolatedAllocator* allocator_ = nullptr;
 
 #if V8_HAS_PKU_JIT_WRITE_PROTECT
-    int pkey = -1;
+    int pkey_ = -1;
 #endif
 
     base::Mutex* jit_pages_mutex_;
     JitPageMap* jit_pages_;
 
-#if DEBUG
-    bool initialized = false;
-#endif
+    bool initialized_ = false;
   };
 
   static struct TrustedData trusted_data_;
@@ -366,6 +369,8 @@ class V8_EXPORT ThreadIsolation {
   static JitPageReference LookupJitPageLocked(Address addr, size_t size);
   static std::optional<JitPageReference> TryLookupJitPage(Address addr,
                                                           size_t size);
+  static std::optional<JitPageReference> TryLookupJitPageWithoutBlocking(
+      Address addr);
   // The caller needs to hold a lock of the jit_pages_mutex_
   static std::optional<JitPageReference> TryLookupJitPageLocked(Address addr,
                                                                 size_t size);
@@ -400,6 +405,11 @@ class WritableJitAllocation {
   static V8_INLINE WritableJitAllocation ForNonExecutableMemory(
       Address addr, size_t size, ThreadIsolation::JitAllocationType type);
 
+#ifdef V8_ENABLE_SPARKPLUG_PLUS
+  static V8_INLINE WritableJitAllocation ForPatchableBaselineJIT(Address addr,
+                                                                 size_t size);
+#endif
+
   // Writes a header slot either as a primitive or as a Tagged value.
   // Important: this function will not trigger a write barrier by itself,
   // since we want to keep the code running with write access to executable
@@ -418,7 +428,8 @@ class WritableJitAllocation {
   V8_INLINE void WriteProtectedPointerHeaderSlot(Tagged<T> value,
                                                  RelaxedStoreTag);
   template <typename T>
-  V8_INLINE void WriteHeaderSlot(Address address, T value, RelaxedStoreTag);
+  V8_INLINE void WriteHeaderSlot(Address address, Tagged<T> value,
+                                 RelaxedStoreTag);
 
   // CopyCode and CopyData have the same implementation at the moment, but
   // they will diverge once we implement validation.
@@ -457,6 +468,11 @@ class WritableJitAllocation {
   V8_INLINE WritableJitAllocation(Address addr, size_t size,
                                   ThreadIsolation::JitAllocationType type,
                                   bool enforce_write_api);
+
+#ifdef V8_ENABLE_SPARKPLUG_PLUS
+  // Used for patchable baseline JIT.
+  V8_INLINE WritableJitAllocation(Address addr, size_t size);
+#endif
 
   ThreadIsolation::JitPageReference& page_ref() { return page_ref_.value(); }
 

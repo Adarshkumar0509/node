@@ -45,6 +45,16 @@ macro IsContext(o: HeapObject): bool {
 }
 
 @export
+macro IsExtendedMap(o: HeapObject): bool {
+  return Is<ExtendedMap>(o);
+}
+
+@export
+macro IsJSInterceptorMap(o: HeapObject): bool {
+  return Is<JSInterceptorMap>(o);
+}
+
+@export
 macro IsCoverageInfo(o: HeapObject): bool {
   return Is<CoverageInfo>(o);
 }
@@ -72,6 +82,21 @@ macro IsFeedbackVector(o: HeapObject): bool {
 @export
 macro IsHeapNumber(o: HeapObject): bool {
   return Is<HeapNumber>(o);
+}
+
+@export
+macro IsJSModuleNamespace(o: Object): bool {
+  return Is<JSModuleNamespace>(o);
+}
+
+@export
+macro IsJSPrototype(o: HeapObject): bool {
+  return Is<JSPrototype>(o);
+}
+
+@export
+macro IsUninitializedHeapNumber(o: HeapObject): bool {
+  return Is<UninitializedHeapNumber>(o);
 }
 
 @export
@@ -119,6 +144,11 @@ macro IsSymbol(o: HeapObject): bool {
   return Is<Symbol>(o);
 }
 
+@export
+macro IsTuple2(o: HeapObject): bool {
+  return Is<Tuple2>(o);
+}
+
 extern macro TaggedToHeapObject(Object): HeapObject
     labels CastError;
 extern macro TaggedToSmi(Object): Smi
@@ -130,9 +160,6 @@ extern macro TaggedToDirectString(Object): DirectString
 extern macro HeapObjectToCallable(HeapObject): Callable
     labels CastError;
 extern macro HeapObjectToConstructor(HeapObject): Constructor
-    labels CastError;
-extern macro HeapObjectToJSFunctionWithPrototypeSlot(HeapObject):
-    JSFunctionWithPrototypeSlot
     labels CastError;
 
 macro Cast<A : type extends WeakHeapObject>(o: A|Object):
@@ -225,6 +252,16 @@ Cast<TheHole>(o: HeapObject): TheHole labels CastError {
   return Cast<TheHole>(o) otherwise CastError;
 }
 
+Cast<TdzHole>(o: Object): TdzHole labels CastError {
+  if (o == TdzHole) return %RawDownCast<TdzHole>(o);
+  goto CastError;
+}
+
+Cast<TdzHole>(o: HeapObject): TdzHole labels CastError {
+  const o: Object = o;
+  return Cast<TdzHole>(o) otherwise CastError;
+}
+
 Cast<True>(o: Object): True labels CastError {
   if (o == True) return %RawDownCast<True>(o);
   goto CastError;
@@ -309,10 +346,10 @@ Cast<JSAny>(o: Object): JSAny labels CastError {
 
 Cast<JSAny|TheHole>(o: Object): JSAny|TheHole labels CastError {
   typeswitch (o) {
-    case (o: TheHole): {
+    case (o: JSAny): {
       return o;
     }
-    case (o: JSAny): {
+    case (o: TheHole): {
       return o;
     }
     case (Object): {
@@ -323,10 +360,10 @@ Cast<JSAny|TheHole>(o: Object): JSAny|TheHole labels CastError {
 
 Cast<Number|TheHole>(o: Object): Number|TheHole labels CastError {
   typeswitch (o) {
-    case (o: TheHole): {
+    case (o: Number): {
       return o;
     }
-    case (o: Number): {
+    case (o: TheHole): {
       return o;
     }
     case (Object): {
@@ -339,13 +376,13 @@ Cast<Number|TheHole>(o: Object): Number|TheHole labels CastError {
   Cast<Number|Undefined|TheHole>(o: Object): Number|Undefined|
       TheHole labels CastError {
     typeswitch (o) {
-      case (o: TheHole): {
-        return o;
-      }
       case (o: Number): {
         return o;
       }
       case (o: Undefined): {
+        return o;
+      }
+      case (o: TheHole): {
         return o;
       }
       case (Object): {
@@ -437,11 +474,15 @@ Cast<Undefined|JSFunction>(o: HeapObject): Undefined|JSFunction
 
 macro Cast<T : type extends Symbol>(o: Symbol): T labels CastError;
 Cast<PublicSymbol>(s: Symbol): PublicSymbol labels CastError {
-  if (s.flags.is_private) goto CastError;
+  if (s.flags.private_symbol_kind != PrivateSymbolKind::kPublic) {
+    goto CastError;
+  }
   return %RawDownCast<PublicSymbol>(s);
 }
 Cast<PrivateSymbol>(s: Symbol): PrivateSymbol labels CastError {
-  if (s.flags.is_private) return %RawDownCast<PrivateSymbol>(s);
+  if (s.flags.private_symbol_kind != PrivateSymbolKind::kPublic) {
+    return %RawDownCast<PrivateSymbol>(s);
+  }
   goto CastError;
 }
 Cast<PublicSymbol>(o: HeapObject): PublicSymbol labels CastError {
@@ -463,11 +504,6 @@ Cast<Constructor>(o: HeapObject): Constructor
   return HeapObjectToConstructor(o) otherwise CastError;
 }
 
-Cast<JSFunctionWithPrototypeSlot>(o: HeapObject): JSFunctionWithPrototypeSlot
-    labels CastError {
-  return HeapObjectToJSFunctionWithPrototypeSlot(o) otherwise CastError;
-}
-
 Cast<BigInt>(o: HeapObject): BigInt labels CastError {
   if (IsBigInt(o)) return %RawDownCast<BigInt>(o);
   goto CastError;
@@ -477,6 +513,20 @@ Cast<JSRegExpResult>(implicit context: Context)(o: HeapObject): JSRegExpResult
     labels CastError {
   if (regexp::IsRegExpResult(o)) return %RawDownCast<JSRegExpResult>(o);
   goto CastError;
+}
+
+Cast<ExtendedMap>(o: HeapObject): ExtendedMap labels CastError {
+  const map = Cast<Map>(o) otherwise CastError;
+  if (!map.bit_field.is_extended_map) goto CastError;
+  return %RawDownCast<ExtendedMap>(map);
+}
+
+Cast<JSInterceptorMap>(o: HeapObject): JSInterceptorMap labels CastError {
+  const map = Cast<ExtendedMap>(o) otherwise CastError;
+  if (map.bit_field_ex.map_kind != ExtendedMapKind::kJSInterceptorMap) {
+    goto CastError;
+  }
+  return %RawDownCast<JSInterceptorMap>(map);
 }
 
 Cast<JSSloppyArgumentsObject>(
@@ -620,6 +670,7 @@ Cast<FastJSArrayForReadWithNoCustomIteration>(
   return %RawDownCast<FastJSArrayForReadWithNoCustomIteration>(a);
 }
 
+// LINT.IfChange
 Cast<JSArrayForFastToString>(
     implicit context: Context)(o: HeapObject): JSArrayForFastToString
     labels CastError {
@@ -656,9 +707,7 @@ Cast<JSArrayForFastToString>(
       goto CastError;
     }
     dcheck(TaggedEqual(
-        %RawDownCast<DescriptorArray>(map.instance_descriptors)
-            .descriptors[0]
-            .key,
+        %RawDownCast<DescriptorArray>(map.instance_descriptors).entries[0].key,
         kLengthString));
   }
 
@@ -671,6 +720,7 @@ Cast<JSArrayForFastToString>(
 
   return %RawDownCast<JSArrayForFastToString>(o);
 }
+// LINT.ThenChange(/src/builtins/builtins-string-tsa-inl.h)
 
 Cast<JSSetWithNoCustomIteration>(
     implicit context: Context)(o: HeapObject): JSSetWithNoCustomIteration
@@ -837,6 +887,20 @@ Cast<JSReceiver|Symbol>(implicit context: Context)(o: Object): JSReceiver|
   }
 }
 
+Cast<Undefined|JSPromise>(o: Object): Undefined|JSPromise labels CastError {
+  typeswitch (o) {
+    case (o: Undefined): {
+      return o;
+    }
+    case (o: JSPromise): {
+      return o;
+    }
+    case (Object): {
+      goto CastError;
+    }
+  }
+}
+
 Cast<Smi|PromiseReaction>(o: Object): Smi|PromiseReaction labels CastError {
   typeswitch (o) {
     case (o: Smi): {
@@ -907,6 +971,21 @@ Cast<FixedArray|Undefined>(o: HeapObject): FixedArray|
       return o;
     }
     case (o: FixedArray): {
+      return o;
+    }
+    case (Object): {
+      goto CastError;
+    }
+  }
+}
+
+Cast<FixedDoubleArray|Undefined>(o: HeapObject): FixedDoubleArray|
+    Undefined labels CastError {
+  typeswitch (o) {
+    case (o: Undefined): {
+      return o;
+    }
+    case (o: FixedDoubleArray): {
       return o;
     }
     case (Object): {

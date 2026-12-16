@@ -50,6 +50,10 @@
 #define V8_EXECUTION_RISCV_SIMULATOR_RISCV_H_
 
 // globals.h defines USE_SIMULATOR.
+#include <array>
+#include <functional>
+
+#include "src/base/float16.h"
 #include "src/common/globals.h"
 
 template <typename T>
@@ -74,6 +78,7 @@ typedef unsigned __uint128_t __attribute__((__mode__(__TI__)));
 // Running with a simulator.
 
 #include "src/base/hashmap.h"
+#include "src/base/unique-array.h"
 #include "src/codegen/assembler.h"
 #include "src/codegen/constants-arch.h"
 #include "src/execution/simulator-base.h"
@@ -108,6 +113,7 @@ using sfreg_t = int64_t;
 #error "Cannot detect Riscv's bitwidth"
 #endif
 
+#define sext16(x) ((sreg_t)(int16_t)(x))
 #define sext32(x) ((sreg_t)(int32_t)(x))
 #define zext32(x) ((reg_t)(uint32_t)(x))
 
@@ -161,6 +167,16 @@ inline int32_t mulhsu(int32_t a, uint32_t b) {
   return (int32_t)upper_part;
 }
 #endif
+
+#define F16_SIGN ((uint16_t)1 << 15)
+inline Float16 fsgnj16(Float16 rs1, Float16 rs2, bool n, bool x) {
+  uint16_t a = rs1.get_bits(), b = rs2.get_bits();
+  return Float16::FromBits((a & ~F16_SIGN) | ((((x)   ? a
+                                                : (n) ? F16_SIGN
+                                                      : 0) ^
+                                               b) &
+                                              F16_SIGN));
+}
 
 // Floating point helpers
 #define F32_SIGN ((uint32_t)1 << 31)
@@ -223,12 +239,17 @@ inline Float64 fsgnj64(Float64 rs1, Float64 rs2, bool n, bool x) {
   }
   return Float64::FromBits(res.u);
 }
+
+inline bool is_boxed_float16(int64_t v) {
+  return (uint16_t)((v >> 16) + 1) == 0;
+}
 inline bool is_boxed_float(int64_t v) { return (uint32_t)((v >> 32) + 1) == 0; }
 inline int64_t box_float(float v) {
   return (0xFFFFFFFF00000000 | base::bit_cast<int32_t>(v));
 }
 
 inline uint64_t box_float(uint32_t v) { return (0xFFFFFFFF00000000 | v); }
+inline uint64_t box_float16(uint16_t v) { return (0xFFFFFFFFFFFF0000 | v); }
 
 // -----------------------------------------------------------------------------
 // Utility functions
@@ -427,19 +448,22 @@ class Simulator : public SimulatorBase {
   double get_double_from_register_pair(int reg);
 
   // Same for FPURegisters.
-  void set_fpu_register(int fpureg, int64_t value);
   void set_fpu_register_word(int fpureg, int32_t value);
   void set_fpu_register_hi_word(int fpureg, int32_t value);
-  void set_fpu_register_float(int fpureg, float value);
-  void set_fpu_register_float(int fpureg, Float32 value);
-  void set_fpu_register_double(int fpureg, double value);
-  void set_fpu_register_double(int fpureg, Float64 value);
+
+  void set_fpu_register(int fpureg, int64_t value);
+  void set_fpu_register(int fpureg, uint16_t value);
+  void set_fpu_register(int fpureg, float value);
+  void set_fpu_register(int fpureg, Float32 value);
+  void set_fpu_register(int fpureg, double value);
+  void set_fpu_register(int fpureg, Float64 value);
 
   int64_t get_fpu_register(int fpureg) const;
   int32_t get_fpu_register_word(int fpureg) const;
   int32_t get_fpu_register_signed_word(int fpureg) const;
   int32_t get_fpu_register_hi_word(int fpureg) const;
   float get_fpu_register_float(int fpureg) const;
+  uint16_t get_fpu_register_Float16(int fpureg, bool check_nanbox = true) const;
   Float32 get_fpu_register_Float32(int fpureg, bool check_nanbox = true) const;
   double get_fpu_register_double(int fpureg) const;
   Float64 get_fpu_register_Float64(int fpureg) const;
@@ -474,6 +498,11 @@ class Simulator : public SimulatorBase {
     }
   }
   inline uint32_t rvv_vsew() const { return ((rvv_vtype() >> 3) & 0x7); }
+  inline uint32_t rvv_vill() const {
+    return ((rvv_vtype() >> (kRvXLEN - 1)) & 0x1);
+  }
+  inline void set_vill_ignore(bool ignored) { vill_ignore_ = ignored; }
+  inline bool get_vill_ignore() const { return vill_ignore_; }
 
   inline const char* rvv_sew_s() const {
     uint32_t vsew = rvv_vsew();
@@ -525,6 +554,18 @@ class Simulator : public SimulatorBase {
 
   template <typename T>
   T FMaxMinHelper(T a, T b, MaxMinKind kind);
+
+  // Fused multiply-add of three Float16 operands with a single rounding to
+  // Float16. The intermediate computation is done in double precision, whose
+  // 53-bit significand is far more than the 2*11+2 bits needed to make the
+  // additional rounding innocuous (avoids the double rounding that a float
+  // intermediate would introduce). Returns the canonical quiet NaN and raises
+  // the invalid operation flag for signaling NaNs / invalid operations.
+  uint16_t F16FmaHelper(Float16 a, Float16 b, Float16 c);
+
+  // IEEE 754-2019 minimum/maximum for Zfa extension (fminm/fmaxm).
+  template <typename T>
+  T FMaxMinMHelper(T a, T b, MaxMinKind kind);
 
   template <typename T>
   bool CompareFHelper(T input1, T input2, FPUCondition cc);
@@ -627,6 +668,10 @@ class Simulator : public SimulatorBase {
 
   int64_t SSMismatchCount() { return ss_mismatch_count_; }
 
+  void PushShadowStack(uintptr_t value);
+  uintptr_t PopShadowStack(uintptr_t value);
+  uintptr_t SwapShadowStack(uintptr_t value, int nest);
+
  private:
   enum special_values {
     // Known bad pc value to ensure that the simulator does not execute
@@ -676,6 +721,11 @@ class Simulator : public SimulatorBase {
     // WORD_DWORD
   };
 
+  template <typename T, typename OP, typename FormatResult = std::identity>
+  void AtomicMemoryHelper(sreg_t rs1, T value, OP f, Instruction* instr,
+                          FormatResult format_result = {});
+
+  void CheckMemoryAccess(uintptr_t address, uintptr_t stack);
   // "Probe" if an address range can be read. This is currently implemented
   // by doing a 1-byte read of the last accessed byte, since the assumption is
   // that if the last byte is accessible, also all lower bytes are accessible
@@ -684,7 +734,7 @@ class Simulator : public SimulatorBase {
   // signal which was then handled by the trap handler (also see
   // {trap_handler::ProbeMemory}). If the access raises a signal which is not
   // handled by the trap handler (e.g. because the current PC is not registered
-  // as a protected instruction), the signal will propagate and make the process
+  // as a trapping instruction), the signal will propagate and make the process
   // crash. If no trap handler is available, this always returns true.
   bool ProbeMemory(uintptr_t address, uintptr_t access_size);
 
@@ -693,13 +743,6 @@ class Simulator : public SimulatorBase {
   T ReadMem(sreg_t addr, Instruction* instr);
   template <typename T>
   void WriteMem(sreg_t addr, T value, Instruction* instr);
-  template <typename T, typename OP>
-  T amo(sreg_t addr, OP f, Instruction* instr, TraceType t) {
-    auto lhs = ReadMem<T>(addr, instr);
-    // TODO(RISCV): trace memory read for AMO
-    WriteMem<T>(addr, (T)f(lhs), instr);
-    return lhs;
-  }
 
   // Helper for debugging memory access.
   inline void DieOrDebug();
@@ -726,6 +769,8 @@ class Simulator : public SimulatorBase {
   // RISCV utlity API to access register value
   inline int32_t rs1_reg() const { return instr_.Rs1Value(); }
   inline sreg_t rs1() const { return get_register(rs1_reg()); }
+  inline uint16_t hrs1() const { return get_fpu_register_Float16(rs1_reg()); }
+  inline Float16 hrs1_boxed() const { return Float16::FromBits(hrs1()); }
   inline float frs1() const { return get_fpu_register_float(rs1_reg()); }
   inline double drs1() const { return get_fpu_register_double(rs1_reg()); }
   inline Float32 frs1_boxed() const {
@@ -736,6 +781,8 @@ class Simulator : public SimulatorBase {
   }
   inline int32_t rs2_reg() const { return instr_.Rs2Value(); }
   inline sreg_t rs2() const { return get_register(rs2_reg()); }
+  inline uint16_t hrs2() const { return get_fpu_register_Float16(rs2_reg()); }
+  inline Float16 hrs2_boxed() const { return Float16::FromBits(hrs2()); }
   inline float frs2() const { return get_fpu_register_float(rs2_reg()); }
   inline double drs2() const { return get_fpu_register_double(rs2_reg()); }
   inline Float32 frs2_boxed() const {
@@ -746,6 +793,8 @@ class Simulator : public SimulatorBase {
   }
   inline int32_t rs3_reg() const { return instr_.Rs3Value(); }
   inline sreg_t rs3() const { return get_register(rs3_reg()); }
+  inline uint16_t hrs3() const { return get_fpu_register_Float16(rs3_reg()); }
+  inline Float16 hrs3_boxed() const { return Float16::FromBits(hrs3()); }
   inline float frs3() const { return get_fpu_register_float(rs3_reg()); }
   inline double drs3() const { return get_fpu_register_double(rs3_reg()); }
   inline Float32 frs3_boxed() const {
@@ -800,20 +849,28 @@ class Simulator : public SimulatorBase {
     if (trace) TraceRegWr(get_register(rd_reg()), WORD);
 #endif
   }
+
+  inline void set_hrd(Float16 value, bool trace = true) {
+    set_fpu_register(rd_reg(), value.get_bits());
+    if (trace) TraceRegWr(get_fpu_register_word(rd_reg()), FLOAT);
+  }
+  inline void set_hrd(float value, bool trace = true) {
+    set_hrd(Float16::FromFloat32(value), trace);
+  }
   inline void set_frd(float value, bool trace = true) {
-    set_fpu_register_float(rd_reg(), value);
+    set_fpu_register(rd_reg(), value);
     if (trace) TraceRegWr(get_fpu_register_word(rd_reg()), FLOAT);
   }
   inline void set_frd(Float32 value, bool trace = true) {
-    set_fpu_register_float(rd_reg(), value);
+    set_fpu_register(rd_reg(), value);
     if (trace) TraceRegWr(get_fpu_register_word(rd_reg()), FLOAT);
   }
   inline void set_drd(double value, bool trace = true) {
-    set_fpu_register_double(rd_reg(), value);
+    set_fpu_register(rd_reg(), value);
     if (trace) TraceRegWr(get_fpu_register(rd_reg()), DOUBLE);
   }
   inline void set_drd(Float64 value, bool trace = true) {
-    set_fpu_register_double(rd_reg(), value);
+    set_fpu_register(rd_reg(), value);
     if (trace) TraceRegWr(get_fpu_register(rd_reg()), DOUBLE);
   }
   inline void set_rvc_rd(sreg_t value, bool trace = true) {
@@ -841,15 +898,15 @@ class Simulator : public SimulatorBase {
 #endif
   }
   inline void set_rvc_drd(double value, bool trace = true) {
-    set_fpu_register_double(rvc_rd_reg(), value);
+    set_fpu_register(rvc_rd_reg(), value);
     if (trace) TraceRegWr(get_fpu_register(rvc_rd_reg()), DOUBLE);
   }
   inline void set_rvc_drd(Float64 value, bool trace = true) {
-    set_fpu_register_double(rvc_rd_reg(), value);
+    set_fpu_register(rvc_rd_reg(), value);
     if (trace) TraceRegWr(get_fpu_register(rvc_rd_reg()), DOUBLE);
   }
   inline void set_rvc_frd(Float32 value, bool trace = true) {
-    set_fpu_register_float(rvc_rd_reg(), value);
+    set_fpu_register(rvc_rd_reg(), value);
     if (trace) TraceRegWr(get_fpu_register(rvc_rd_reg()), DOUBLE);
   }
   inline void set_rvc_rs2s(sreg_t value, bool trace = true) {
@@ -861,16 +918,16 @@ class Simulator : public SimulatorBase {
 #endif
   }
   inline void set_rvc_drs2s(double value, bool trace = true) {
-    set_fpu_register_double(rvc_rs2s_reg(), value);
+    set_fpu_register(rvc_rs2s_reg(), value);
     if (trace) TraceRegWr(get_fpu_register(rvc_rs2s_reg()), DOUBLE);
   }
   inline void set_rvc_drs2s(Float64 value, bool trace = true) {
-    set_fpu_register_double(rvc_rs2s_reg(), value);
+    set_fpu_register(rvc_rs2s_reg(), value);
     if (trace) TraceRegWr(get_fpu_register(rvc_rs2s_reg()), DOUBLE);
   }
 
   inline void set_rvc_frs2s(Float32 value, bool trace = true) {
-    set_fpu_register_float(rvc_rs2s_reg(), value);
+    set_fpu_register(rvc_rs2s_reg(), value);
     if (trace) TraceRegWr(get_fpu_register(rvc_rs2s_reg()), FLOAT);
   }
   inline int16_t shamt6() const { return (imm12() & 0x3F); }
@@ -902,8 +959,9 @@ class Simulator : public SimulatorBase {
     for (int i = VRegisterValue::kChunks - 1; i >= 0; i--) {
       const char* format =
           i != VRegisterValue::kChunks - 1 ? "_%016" PRIx64 : "%016" PRIx64;
-      int written = SNPrintF(trace_buf_.SubVector(offset, trace_buf_.length()),
-                             format, value.chunks[i]);
+      int written = SNPrintF(
+          base::VectorOf(trace_buf_).SubVector(offset, trace_buf_.size()),
+          format, value.chunks[i]);
       offset += written;
     }
     return offset;
@@ -912,7 +970,7 @@ class Simulator : public SimulatorBase {
   inline void rvv_trace_vd() {
     if (v8_flags.trace_sim) {
       int offset = snprintf_vreg(rvv_vd_reg());
-      SNPrintF(trace_buf_.SubVector(offset, trace_buf_.length()),
+      SNPrintF(base::VectorOf(trace_buf_).SubVector(offset, trace_buf_.size()),
                " (%" PRId64 ")", icount_);
     }
   }
@@ -944,11 +1002,11 @@ class Simulator : public SimulatorBase {
 
   inline void rvv_trace_status() {
     if (v8_flags.trace_sim) {
-      int i = 0;
-      for (; i < trace_buf_.length(); i++) {
+      size_t i = 0;
+      for (; i < trace_buf_.size(); i++) {
         if (trace_buf_[i] == '\0') break;
       }
-      SNPrintF(trace_buf_.SubVector(i, trace_buf_.length()),
+      SNPrintF(base::VectorOf(trace_buf_).SubVector(i, trace_buf_.size()),
                "  sew:%s lmul:%s vstart:%" PRId64 " vl:%" PRId64, rvv_sew_s(),
                rvv_lmul_s(), rvv_vstart(), rvv_vl());
     }
@@ -1013,50 +1071,101 @@ class Simulator : public SimulatorBase {
 
   template <typename T, typename Func>
   inline T CanonicalizeFPUOp3(Func fn) {
-    static_assert(std::is_floating_point_v<T>);
-    T src1 = std::is_same_v<float, T> ? frs1() : drs1();
-    T src2 = std::is_same_v<float, T> ? frs2() : drs2();
-    T src3 = std::is_same_v<float, T> ? frs3() : drs3();
-    auto alu_out = fn(src1, src2, src3);
-    // if any input or result is NaN, the result is quiet_NaN
-    if (std::isnan(alu_out) || std::isnan(src1) || std::isnan(src2) ||
-        std::isnan(src3)) {
-      // signaling_nan sets kInvalidOperation bit
-      if (isSnan(alu_out) || isSnan(src1) || isSnan(src2) || isSnan(src3))
-        set_fflags(kInvalidOperation);
-      alu_out = std::numeric_limits<T>::quiet_NaN();
+    if constexpr (std::is_same_v<T, Float16>) {
+      Float16 src1 = Float16::FromBits(hrs1());
+      Float16 src2 = Float16::FromBits(hrs2());
+      Float16 src3 = Float16::FromBits(hrs3());
+      auto alu_out = fn(src1.ToFloat32(), src2.ToFloat32(), src3.ToFloat32());
+      // if any input or result is NaN, the result is quiet_NaN
+      if (std::isnan(alu_out) || std::isnan(src1.ToFloat32()) ||
+          std::isnan(src2.ToFloat32()) || std::isnan(src3.ToFloat32())) {
+        // signaling_nan sets kInvalidOperation bit
+        if (isSnan(alu_out) || isSnan(src1.ToFloat32()) ||
+            isSnan(src2.ToFloat32()) || isSnan(src3.ToFloat32())) {
+          set_fflags(kInvalidOperation);
+        }
+        alu_out = std::numeric_limits<float>::quiet_NaN();
+      }
+      return Float16::FromFloat32(alu_out);
+    } else {
+      static_assert(std::is_floating_point_v<T>);
+      T src1 = std::is_same_v<float, T> ? frs1() : drs1();
+      T src2 = std::is_same_v<float, T> ? frs2() : drs2();
+      T src3 = std::is_same_v<float, T> ? frs3() : drs3();
+      auto alu_out = fn(src1, src2, src3);
+      // if any input or result is NaN, the result is quiet_NaN
+      if (std::isnan(alu_out) || std::isnan(src1) || std::isnan(src2) ||
+          std::isnan(src3)) {
+        // signaling_nan sets kInvalidOperation bit
+        if (isSnan(alu_out) || isSnan(src1) || isSnan(src2) || isSnan(src3)) {
+          set_fflags(kInvalidOperation);
+        }
+        alu_out = std::numeric_limits<T>::quiet_NaN();
+      }
+      return alu_out;
     }
-    return alu_out;
   }
 
   template <typename T, typename Func>
   inline T CanonicalizeFPUOp2(Func fn) {
-    static_assert(std::is_floating_point_v<T>);
-    T src1 = std::is_same_v<float, T> ? frs1() : drs1();
-    T src2 = std::is_same_v<float, T> ? frs2() : drs2();
-    auto alu_out = fn(src1, src2);
-    // if any input or result is NaN, the result is quiet_NaN
-    if (std::isnan(alu_out) || std::isnan(src1) || std::isnan(src2)) {
-      // signaling_nan sets kInvalidOperation bit
-      if (isSnan(alu_out) || isSnan(src1) || isSnan(src2))
-        set_fflags(kInvalidOperation);
-      alu_out = std::numeric_limits<T>::quiet_NaN();
+    if constexpr (std::is_same_v<T, Float16>) {
+      Float16 src1 = Float16::FromBits(hrs1());
+      Float16 src2 = Float16::FromBits(hrs2());
+      auto alu_out = fn(src1.ToFloat32(), src2.ToFloat32());
+      // if any input or result is NaN, the result is quiet_NaN
+      if (std::isnan(alu_out) || std::isnan(src1.ToFloat32()) ||
+          std::isnan(src2.ToFloat32())) {
+        // signaling_nan sets kInvalidOperation bit
+        if (isSnan(alu_out) || isSnan(src1.ToFloat32()) ||
+            isSnan(src2.ToFloat32())) {
+          set_fflags(kInvalidOperation);
+        }
+        alu_out = std::numeric_limits<float>::quiet_NaN();
+      }
+      return Float16::FromFloat32(alu_out);
+    } else {
+      static_assert(std::is_floating_point_v<T>);
+      T src1 = std::is_same_v<float, T> ? frs1() : drs1();
+      T src2 = std::is_same_v<float, T> ? frs2() : drs2();
+      auto alu_out = fn(src1, src2);
+      // if any input or result is NaN, the result is quiet_NaN
+      if (std::isnan(alu_out) || std::isnan(src1) || std::isnan(src2)) {
+        // signaling_nan sets kInvalidOperation bit
+        if (isSnan(alu_out) || isSnan(src1) || isSnan(src2)) {
+          set_fflags(kInvalidOperation);
+        }
+        alu_out = std::numeric_limits<T>::quiet_NaN();
+      }
+      return alu_out;
     }
-    return alu_out;
   }
 
   template <typename T, typename Func>
   inline T CanonicalizeFPUOp1(Func fn) {
-    static_assert(std::is_floating_point_v<T>);
-    T src1 = std::is_same_v<float, T> ? frs1() : drs1();
-    auto alu_out = fn(src1);
-    // if any input or result is NaN, the result is quiet_NaN
-    if (std::isnan(alu_out) || std::isnan(src1)) {
-      // signaling_nan sets kInvalidOperation bit
-      if (isSnan(alu_out) || isSnan(src1)) set_fflags(kInvalidOperation);
-      alu_out = std::numeric_limits<T>::quiet_NaN();
+    if constexpr (std::is_same_v<T, Float16>) {
+      Float16 src1 = Float16::FromBits(hrs1());
+      auto alu_out = fn(src1.ToFloat32());
+      // if any input or result is NaN, the result is quiet_NaN
+      if (std::isnan(alu_out) || std::isnan(src1.ToFloat32())) {
+        // signaling_nan sets kInvalidOperation bit
+        if (isSnan(alu_out) || isSnan(src1.ToFloat32())) {
+          set_fflags(kInvalidOperation);
+        }
+        alu_out = std::numeric_limits<float>::quiet_NaN();
+      }
+      return Float16::FromFloat32(alu_out);
+    } else {
+      static_assert(std::is_floating_point_v<T>);
+      T src1 = std::is_same_v<float, T> ? frs1() : drs1();
+      auto alu_out = fn(src1);
+      // if any input or result is NaN, the result is quiet_NaN
+      if (std::isnan(alu_out) || std::isnan(src1)) {
+        // signaling_nan sets kInvalidOperation bit
+        if (isSnan(alu_out) || isSnan(src1)) set_fflags(kInvalidOperation);
+        alu_out = std::numeric_limits<T>::quiet_NaN();
+      }
+      return alu_out;
     }
-    return alu_out;
   }
 
   template <typename Func>
@@ -1076,15 +1185,15 @@ class Simulator : public SimulatorBase {
   }
 
   template <typename Func>
-  inline float CanonicalizeFloatToDoubleOperation(Func fn, float frs) {
+  inline double CanonicalizeFloatToDoubleOperation(Func fn, float frs) {
     double alu_out = fn(frs);
-    if (std::isnan(alu_out) || std::isnan(frs1()))
+    if (std::isnan(alu_out) || std::isnan(frs))
       alu_out = std::numeric_limits<double>::quiet_NaN();
     return alu_out;
   }
 
   template <typename Func>
-  inline float CanonicalizeFloatToDoubleOperation(Func fn) {
+  inline double CanonicalizeFloatToDoubleOperation(Func fn) {
     double alu_out = fn(frs1());
     if (std::isnan(alu_out) || std::isnan(frs1()))
       alu_out = std::numeric_limits<double>::quiet_NaN();
@@ -1191,11 +1300,9 @@ class Simulator : public SimulatorBase {
   // Floating-point control and status register.
   uint32_t FCSR_;
 
-  base::Vector<uintptr_t> shadow_stack_ =
-      base::Vector<uintptr_t>::New(kInitialShadowStackSize);
+  base::UniqueArray<uintptr_t> shadow_stack_ =
+      base::UniqueArray<uintptr_t>::New(kInitialShadowStackSize);
   size_t csr_ssp_ = shadow_stack_.size();  // Shadow stack pointer
-  void PushShadowStack(uintptr_t value);
-  uintptr_t PopShadowStack(uintptr_t value);
   int64_t ss_mismatch_count_ = 0;
 
 #ifdef CAN_USE_RVV_INSTRUCTIONS
@@ -1209,6 +1316,7 @@ class Simulator : public SimulatorBase {
   // 'Clean', or 'Dirty', but for the simulator we only need to know if it is
   // enabled or not.
   bool vu_enabled_ = false;
+  bool vill_ignore_ = false;
 #endif
   // Simulator support.
   // Allocate 1MB for stack.
@@ -1236,7 +1344,7 @@ class Simulator : public SimulatorBase {
   sreg_t* watch_address_ = nullptr;
   sreg_t watch_value_ = 0;
   int break_count_;
-  base::EmbeddedVector<char, 256> trace_buf_;
+  std::array<char, 256> trace_buf_;
 
   // Debugger input.
   char* last_debugger_input_;
@@ -1296,6 +1404,18 @@ class Simulator : public SimulatorBase {
 
   class GlobalMonitor {
    public:
+    class SimulatorMutex final {
+     public:
+      explicit SimulatorMutex(GlobalMonitor* global_monitor) {
+        if (!global_monitor->IsSingleThreaded()) {
+          guard.emplace(global_monitor->mutex_);
+        }
+      }
+
+     private:
+      std::optional<base::MutexGuard> guard;
+    };
+
     class LinkedAddress {
      public:
       LinkedAddress();
@@ -1322,32 +1442,32 @@ class Simulator : public SimulatorBase {
       int failure_counter_;
     };
 
-    // Exposed so it can be accessed by Simulator::{Read,Write}Ex*.
-    base::Mutex mutex;
-
     void NotifyLoadLinked_Locked(uintptr_t addr, LinkedAddress* linked_address);
     void NotifyStore_Locked(LinkedAddress* linked_address);
     bool NotifyStoreConditional_Locked(uintptr_t addr,
                                        LinkedAddress* linked_address);
 
+    // Called when the simulator is constructed.
+    void PrependLinkedAddress(LinkedAddress* linked_address);
     // Called when the simulator is destroyed.
     void RemoveLinkedAddress(LinkedAddress* linked_address);
 
     static GlobalMonitor* Get();
 
    private:
+    bool IsSingleThreaded() const { return num_linked_address_ == 1; }
     // Private constructor. Call {GlobalMonitor::Get()} to get the singleton.
     GlobalMonitor() = default;
     friend class base::LeakyObject<GlobalMonitor>;
 
-    bool IsProcessorInLinkedList_Locked(LinkedAddress* linked_address) const;
-    void PrependProcessor_Locked(LinkedAddress* linked_address);
-
     LinkedAddress* head_ = nullptr;
+    std::atomic<uint32_t> num_linked_address_ = 0;
+    base::Mutex mutex_;
   };
 
   LocalMonitor local_monitor_;
   GlobalMonitor::LinkedAddress global_monitor_thread_;
+  GlobalMonitor* global_monitor_;
 };
 }  // namespace internal
 }  // namespace v8

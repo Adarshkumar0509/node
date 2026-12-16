@@ -16,127 +16,58 @@ namespace internal {
 
 #include "src/codegen/define-code-stub-assembler-macros.inc"
 
-void JSTrampolineAssembler::TailCallJSFunction(TNode<JSFunction> function) {
+void JSTrampolineAssembler::TailCallJSFunction(
+    TNode<JSFunction> function, TNode<Uint16T> expected_parameter_count) {
   auto argc = UncheckedParameter<Int32T>(Descriptor::kActualArgumentsCount);
   auto context = Parameter<Context>(Descriptor::kContext);
   auto new_target = Parameter<Object>(Descriptor::kNewTarget);
-#ifdef V8_ENABLE_LEAPTIERING
 #ifdef V8_JS_LINKAGE_INCLUDES_DISPATCH_HANDLE
   auto dispatch_handle =
       UncheckedParameter<JSDispatchHandleT>(Descriptor::kDispatchHandle);
 #else
   TNode<JSDispatchHandleT> dispatch_handle = LoadObjectField<JSDispatchHandleT>(
-      function, JSFunction::kDispatchHandleOffset);
+      function, offsetof(JSFunction, dispatch_handle_));
 #endif
-  CSA_DCHECK(this,
-             Word32Equal(dispatch_handle,
-                         LoadObjectField<JSDispatchHandleT>(
-                             function, JSFunction::kDispatchHandleOffset)));
-#else  // V8_ENABLE_LEAPTIERING
-  auto dispatch_handle = InvalidDispatchHandleConstant();
-#endif  // V8_ENABLE_LEAPTIERING
+  CSA_DCHECK(
+      this, Word32Equal(dispatch_handle,
+                        LoadObjectField<JSDispatchHandleT>(
+                            function, offsetof(JSFunction, dispatch_handle_))));
 
-  // TailCallJSCode will load the code from the dispatch table or function
-  // according to V8_ENABLE_LEAPTIERING state.
-  TailCallJSCode(context, function, new_target, argc, dispatch_handle);
+  // TailCallJSCode will load the code from the dispatch table.
+  TailCallJSCode(context, function, new_target, argc, dispatch_handle,
+                 expected_parameter_count);
 }
 
-#ifndef V8_ENABLE_LEAPTIERING
-
-void JSTrampolineAssembler::TailCallJSCode(TNode<Code> code,
-                                           TNode<JSFunction> function) {
-  auto argc = UncheckedParameter<Int32T>(Descriptor::kActualArgumentsCount);
-  auto context = Parameter<Context>(Descriptor::kContext);
-  auto new_target = Parameter<Object>(Descriptor::kNewTarget);
+TNode<Uint16T> JSTrampolineAssembler::LoadIncomingParameterCount() {
 #ifdef V8_JS_LINKAGE_INCLUDES_DISPATCH_HANDLE
+  // TODO(crbug.com/465487205): Until incoming JSDispatchHandles are kept alive
+  // via the stack, the parameter count must be loaded at the very start of the
+  // builtin before any runtime call or stack check can trigger a GC and sweep
+  // an unrooted dispatch table entry.
+  DCHECK(IsAtStart());
   auto dispatch_handle =
       UncheckedParameter<JSDispatchHandleT>(Descriptor::kDispatchHandle);
+  return LoadParameterCountFromJSDispatchTable(dispatch_handle);
 #else
-  auto dispatch_handle = InvalidDispatchHandleConstant();
+  CHECK(!V8_ENABLE_SANDBOX_BOOL);
+  return Uint16Constant(0);
 #endif
-  TailCallJSCode(code, context, function, new_target, argc, dispatch_handle);
 }
 
-void JSTrampolineAssembler::TailCallReturnedCode(
-    Runtime::FunctionId function_id, TNode<JSFunction> function) {
+TF_BUILTIN(CompileLazy, JSTrampolineAssembler) {
+  TNode<Uint16T> expected_parameter_count = LoadIncomingParameterCount();
+
+  auto function = Parameter<JSFunction>(Descriptor::kTarget);
   auto context = Parameter<Context>(Descriptor::kContext);
-  TNode<Code> code = CAST(CallRuntime(function_id, context, function));
-  TailCallJSCode(code, function);
-}
 
-void JSTrampolineAssembler::MaybeTailCallOptimizedCodeSlot(
-    TNode<JSFunction> function, TNode<FeedbackVector> feedback_vector) {
-  Label fallthrough(this), may_have_optimized_code(this),
-      maybe_needs_logging(this);
-
-  TNode<Uint16T> flags =
-      LoadObjectField<Uint16T>(feedback_vector, FeedbackVector::kFlagsOffset);
-
-  // Fall through if no optimization trigger or optimized code.
-  constexpr uint32_t kFlagMask =
-      FeedbackVector::FlagMaskForNeedsProcessingCheckFrom(
-          CodeKind::INTERPRETED_FUNCTION);
-  GotoIfNot(IsSetWord32(flags, kFlagMask), &fallthrough);
-
-  GotoIfNot(
-      IsSetWord32(flags, FeedbackVector::kFlagsTieringStateIsAnyRequested),
-      &maybe_needs_logging);
-  TailCallReturnedCode(Runtime::kCompileOptimized, function);
-
-  BIND(&maybe_needs_logging);
-  {
-    GotoIfNot(IsSetWord32(flags, FeedbackVector::kFlagsLogNextExecution),
-              &may_have_optimized_code);
-    TailCallReturnedCode(Runtime::kFunctionLogNextExecution, function);
-  }
-
-  BIND(&may_have_optimized_code);
-  {
-    Label heal_optimized_code_slot(this);
-    TNode<MaybeObject> maybe_optimized_code_entry = LoadMaybeWeakObjectField(
-        feedback_vector, FeedbackVector::kMaybeOptimizedCodeOffset);
-
-    // Optimized code slot is a weak reference to Code object.
-    TNode<CodeWrapper> code_wrapper = CAST(GetHeapObjectAssumeWeak(
-        maybe_optimized_code_entry, &heal_optimized_code_slot));
-    TNode<Code> optimized_code =
-        LoadCodePointerFromObject(code_wrapper, CodeWrapper::kCodeOffset);
-
-    // Check if the optimized code is marked for deopt. If it is, call the
-    // runtime to clear it.
-    GotoIf(IsMarkedForDeoptimization(optimized_code),
-           &heal_optimized_code_slot);
-
-    // Optimized code is good, get it into the closure and link the closure into
-    // the optimized functions list, then tail call the optimized code.
-    StoreCodePointerField(function, JSFunction::kCodeOffset, optimized_code);
-    Comment("MaybeTailCallOptimizedCodeSlot::TailCallJSCode");
-    TailCallJSCode(optimized_code, function);
-
-    // Optimized code slot contains deoptimized code, or the code is cleared
-    // and tiering state hasn't yet been updated. Evict the code, update the
-    // state and re-enter the closure's code.
-    BIND(&heal_optimized_code_slot);
-    TailCallReturnedCode(Runtime::kHealOptimizedCodeSlot, function);
-  }
-
-  // Fall-through if the optimized code cell is clear and the tiering state is
-  // kNone.
-  BIND(&fallthrough);
-}
-
-#endif  // !V8_ENABLE_LEAPTIERING
-
-void JSTrampolineAssembler::CompileLazy(TNode<JSFunction> function,
-                                        TNode<Context> context) {
   // First lookup code, maybe we don't need to compile!
   Label compile_function(this, Label::kDeferred);
 
   // Check the code object for the SFI. If SFI's code entry points to
   // CompileLazy, then we need to lazy compile regardless of the function or
   // tiering state.
-  TNode<SharedFunctionInfo> shared =
-      CAST(LoadObjectField(function, JSFunction::kSharedFunctionInfoOffset));
+  TNode<SharedFunctionInfo> shared = CAST(
+      LoadObjectField(function, offsetof(JSFunction, shared_function_info_)));
   TVARIABLE(Uint16T, sfi_data_type);
   TNode<Code> sfi_code =
       GetSharedFunctionInfoCode(shared, &sfi_data_type, &compile_function);
@@ -149,11 +80,6 @@ void JSTrampolineAssembler::CompileLazy(TNode<JSFunction> function,
   CSA_DCHECK(this, SafeNotEqual(sfi_code, HeapConstantNoHole(BUILTIN_CODE(
                                               isolate(), CompileLazy))));
   USE(sfi_code);
-#ifndef V8_ENABLE_LEAPTIERING
-  // In the leaptiering case, the code is installed below, through the
-  // InstallSFICode runtime function.
-  StoreCodePointerField(function, JSFunction::kCodeOffset, sfi_code);
-#endif  // V8_ENABLE_LEAPTIERING
 
   Label maybe_use_sfi_code(this);
   // If there is no feedback, don't check for optimized code.
@@ -163,10 +89,6 @@ void JSTrampolineAssembler::CompileLazy(TNode<JSFunction> function,
   // If it isn't undefined or fixed array it must be a feedback vector.
   CSA_DCHECK(this, IsFeedbackVector(feedback_cell_value));
 
-#ifndef V8_ENABLE_LEAPTIERING
-  // Is there a tiering state or optimized code in the feedback vector?
-  MaybeTailCallOptimizedCodeSlot(function, CAST(feedback_cell_value));
-#endif  // !V8_ENABLE_LEAPTIERING
   Goto(&maybe_use_sfi_code);
 
   // At this point we have a candidate InstructionStream object. It's *not* a
@@ -174,54 +96,22 @@ void JSTrampolineAssembler::CompileLazy(TNode<JSFunction> function,
   // A usual case would be the InterpreterEntryTrampoline to start executing
   // existing bytecode.
   BIND(&maybe_use_sfi_code);
-#ifdef V8_ENABLE_LEAPTIERING
   // In the leaptiering case, we now simply install the code of the SFI on the
   // function's dispatch table entry and call it. Installing the code is
   // necessary as the dispatch table entry may still contain the CompileLazy
   // builtin at this point (we can only update dispatch table code from C++).
   CallRuntime(Runtime::kInstallSFICode, context, function);
-  TailCallJSFunction(function);
-#else
-  Label tailcall_code(this), baseline(this);
-  TVARIABLE(Code, code);
-
-  // Check if we have baseline code.
-  GotoIf(InstanceTypeEqual(sfi_data_type.value(), CODE_TYPE), &baseline);
-
-  code = sfi_code;
-  Goto(&tailcall_code);
-
-  BIND(&baseline);
-  // Ensure we have a feedback vector.
-  code = Select<Code>(
-      IsFeedbackVector(feedback_cell_value), [=]() { return sfi_code; },
-      [=, this]() {
-        return CAST(CallRuntime(Runtime::kInstallBaselineCode,
-                                Parameter<Context>(Descriptor::kContext),
-                                function));
-      });
-  Goto(&tailcall_code);
-
-  BIND(&tailcall_code);
-  TailCallJSCode(code.value(), function);
-#endif  // V8_ENABLE_LEAPTIERING
+  TailCallJSFunction(function, expected_parameter_count);
 
   BIND(&compile_function);
   CallRuntime(Runtime::kCompileLazy, context, function);
-  TailCallJSFunction(function);
+  TailCallJSFunction(function, expected_parameter_count);
 }
-
-TF_BUILTIN(CompileLazy, JSTrampolineAssembler) {
-  auto function = Parameter<JSFunction>(Descriptor::kTarget);
-  auto context = Parameter<Context>(Descriptor::kContext);
-
-  CompileLazy(function, context);
-}
-
-#ifdef V8_ENABLE_LEAPTIERING
 
 template <typename Function>
 void JSTrampolineAssembler::TieringBuiltinImpl(const Function& Impl) {
+  TNode<Uint16T> expected_parameter_count = LoadIncomingParameterCount();
+
   auto function = Parameter<JSFunction>(Descriptor::kTarget);
   auto context = Parameter<Context>(Descriptor::kContext);
   auto argc = UncheckedParameter<Int32T>(Descriptor::kActualArgumentsCount);
@@ -231,24 +121,24 @@ void JSTrampolineAssembler::TieringBuiltinImpl(const Function& Impl) {
   auto dispatch_handle =
       UncheckedParameter<JSDispatchHandleT>(Descriptor::kDispatchHandle);
 #else
-  CHECK(!V8_ENABLE_SANDBOX_BOOL);
   auto dispatch_handle = LoadObjectField<JSDispatchHandleT>(
-      function, JSFunction::kDispatchHandleOffset);
+      function, offsetof(JSFunction, dispatch_handle_));
 #endif
 
   // Apply the actual tiering. This function must uninstall the tiering builtin.
   Impl(context, function);
 
   // The dispatch handle of the function shouldn't change.
-  CSA_DCHECK(this,
-             Word32Equal(dispatch_handle,
-                         LoadObjectField<JSDispatchHandleT>(
-                             function, JSFunction::kDispatchHandleOffset)));
+  CSA_DCHECK(
+      this, Word32Equal(dispatch_handle,
+                        LoadObjectField<JSDispatchHandleT>(
+                            function, offsetof(JSFunction, dispatch_handle_))));
 
   // TailCallJSCode will load the code from the dispatch table to guarantee
   // that the signature of the code matches with the number of arguments
   // passed when calling into this trampoline.
-  TailCallJSCode(context, function, new_target, argc, dispatch_handle);
+  TailCallJSCode(context, function, new_target, argc, dispatch_handle,
+                 expected_parameter_count);
 }
 
 TF_BUILTIN(FunctionLogNextExecution, JSTrampolineAssembler) {
@@ -283,30 +173,24 @@ TF_BUILTIN(OptimizeTurbofanEager, JSTrampolineAssembler) {
 
 TF_BUILTIN(MarkLazyDeoptimized, JSTrampolineAssembler) {
   TieringBuiltinImpl([&](TNode<Context> context, TNode<JSFunction> function) {
-    CallRuntime(Runtime::kMarkLazyDeoptimized, context, function,
+    CallRuntime(Runtime::kMarkLazyDeoptimizedOrFlushed, context, function,
                 /* reoptimize */ SmiConstant(false));
   });
 }
 
 TF_BUILTIN(MarkReoptimizeLazyDeoptimized, JSTrampolineAssembler) {
   TieringBuiltinImpl([&](TNode<Context> context, TNode<JSFunction> function) {
-    CallRuntime(Runtime::kMarkLazyDeoptimized, context, function,
+    CallRuntime(Runtime::kMarkLazyDeoptimizedOrFlushed, context, function,
                 /* reoptimize */ SmiConstant(true));
   });
 }
 
-#else
-
-TF_BUILTIN(CompileLazyDeoptimizedCode, JSTrampolineAssembler) {
-  auto function = Parameter<JSFunction>(Descriptor::kTarget);
-
-  TNode<Code> code = HeapConstantNoHole(BUILTIN_CODE(isolate(), CompileLazy));
-  // Set the code slot inside the JSFunction to CompileLazy.
-  StoreCodePointerField(function, JSFunction::kCodeOffset, code);
-  TailCallJSCode(code, function);
+TF_BUILTIN(MarkFlushed, JSTrampolineAssembler) {
+  TieringBuiltinImpl([&](TNode<Context> context, TNode<JSFunction> function) {
+    CallRuntime(Runtime::kMarkLazyDeoptimizedOrFlushed, context, function,
+                /* reoptimize */ SmiConstant(false));
+  });
 }
-
-#endif  // V8_ENABLE_LEAPTIERING
 
 #include "src/codegen/undef-code-stub-assembler-macros.inc"
 

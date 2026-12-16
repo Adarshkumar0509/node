@@ -3,6 +3,7 @@
 require('../common');
 const assert = require('assert');
 const { spawnSync } = require('child_process');
+const { spawnSyncAndAssert } = require('../common/child_process');
 const { join } = require('path');
 const fixtures = require('../common/fixtures');
 const testFixtures = fixtures.path('test-runner');
@@ -62,10 +63,29 @@ for (const isolation of ['none', 'process']) {
     assert.doesNotMatch(stdout, /ok 4 - this should pass/);
   }
 
-  for (const type of ['strip', 'transform']) {
+  {
+    // A directory argument is searched for the default test files within it,
+    // both bare and with a trailing separator.
+    // Refs: https://github.com/nodejs/node/issues/64555
+    for (const dir of ['matching-patterns', 'matching-patterns/']) {
+      const args = ['--test', '--test-reporter=tap',
+                    '--no-experimental-strip-types',
+                    `--test-isolation=${isolation}`, dir];
+      spawnSyncAndAssert(process.execPath, args, { cwd: testFixtures }, {
+        stderr: '',
+        stdout(output) {
+          assert.match(output, /ok 1 - this should pass/);
+          assert.match(output, /ok 2 - this should pass/);
+          assert.match(output, /ok 3 - this should pass/);
+        },
+      });
+    }
+  }
+
+  {
     // Should match files with "-test.(c|m)(t|j)s" suffix when typescript support is enabled
     const args = ['--test', '--test-reporter=tap', '--no-warnings',
-                  `--experimental-${type}-types`, `--test-isolation=${isolation}`];
+                  '--experimental-strip-types', `--test-isolation=${isolation}`];
     const child = spawnSync(process.execPath, args, { cwd: join(testFixtures, 'matching-patterns') });
 
     if (!process.config.variables.node_use_amaro) {
@@ -263,10 +283,10 @@ for (const isolation of ['none', 'process']) {
 }
 
 {
-  // Use test with --loader and --require.
+  // Use test with --import and --require.
   // This case is common since vscode uses --require to load the debugger.
   const args = ['--no-warnings',
-                '--experimental-loader', 'data:text/javascript,',
+                '--import', 'data:text/javascript,',
                 '--require', fixtures.path('empty.js'),
                 '--test', join(testFixtures, 'default-behavior', 'index.test.js')];
   const child = spawnSync(process.execPath, args);
@@ -431,30 +451,39 @@ for (const isolation of ['none', 'process']) {
 }
 
 {
-  // Should not propagate --experimental-config-file option to sub test in isolation process
+  // Should not propagate config file options to sub tests in isolation process.
   const fixturePath = join(testFixtures, 'options-propagation');
-  const args = [
-    '--test-reporter=tap',
-    '--no-warnings',
-    `--experimental-config-file=node.config.json`,
-    '--expose-internals',
-    '--test',
+  const configFlagVariants = [
+    ['--config-file=node.config.json'],
+    ['--config-file'],
+    ['--experimental-config-file=node.config.json'],
+    ['--experimental-config-file'],
+    ['--experimental-default-config-file'],
   ];
-  const child = spawnSync(process.execPath, args, { cwd: fixturePath });
 
-  assert.strictEqual(child.stderr.toString(), '');
-  const stdout = child.stdout.toString();
+  for (const configArgs of configFlagVariants) {
+    const args = [
+      '--test-reporter=tap',
+      '--no-warnings',
+      ...configArgs,
+      '--expose-internals',
+      '--test',
+    ];
+    const child = spawnSync(process.execPath, args, { cwd: fixturePath });
 
-  assert.match(stdout, /tests 1/);
-  assert.match(stdout, /suites 0/);
-  assert.match(stdout, /pass 1/);
-  assert.match(stdout, /fail 0/);
-  assert.match(stdout, /cancelled 0/);
-  assert.match(stdout, /skipped 0/);
-  assert.match(stdout, /todo 0/);
+    assert.strictEqual(child.stderr.toString(), '');
+    const stdout = child.stdout.toString();
 
+    assert.match(stdout, /tests 1/);
+    assert.match(stdout, /suites 0/);
+    assert.match(stdout, /pass 1/);
+    assert.match(stdout, /fail 0/);
+    assert.match(stdout, /cancelled 0/);
+    assert.match(stdout, /skipped 0/);
+    assert.match(stdout, /todo 0/);
 
-  assert.strictEqual(child.status, 0);
+    assert.strictEqual(child.status, 0);
+  }
 }
 
 {
@@ -465,7 +494,7 @@ for (const isolation of ['none', 'process']) {
     const args = [
       '--test-reporter=tap',
       '--no-warnings',
-      `--experimental-config-file=node.config.json`,
+      `--config-file=node.config.json`,
       '--expose-internals',
       '--test',
     ];

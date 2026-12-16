@@ -5,9 +5,11 @@
 #ifndef V8_MAGLEV_MAGLEV_IR_H_
 #define V8_MAGLEV_MAGLEV_IR_H_
 
+#include <bit>
 #include <optional>
 #include <type_traits>
 
+#include "include/v8config.h"
 #include "src/base/bit-field.h"
 #include "src/base/bits.h"
 #include "src/base/bounds.h"
@@ -40,9 +42,17 @@
 #include "src/interpreter/bytecode-flags-and-tokens.h"
 #include "src/interpreter/bytecode-register.h"
 #include "src/maglev/maglev-compilation-unit.h"
+#include "src/maglev/maglev-node-type.h"
+#include "src/maglev/maglev-range.h"
 #include "src/maglev/maglev-regalloc-node-info.h"
 #include "src/objects/arguments.h"
 #include "src/objects/heap-number.h"
+#include "src/objects/js-array-buffer.h"
+#include "src/objects/js-collection-iterator.h"
+#include "src/objects/js-collection.h"
+#include "src/objects/js-generator.h"
+#include "src/objects/js-promise.h"
+#include "src/objects/js-proxy.h"
 #include "src/objects/property-details.h"
 #include "src/objects/smi.h"
 #include "src/objects/tagged-index.h"
@@ -51,6 +61,12 @@
 #include "src/sandbox/js-dispatch-table.h"
 #include "src/utils/utils.h"
 #include "src/zone/zone.h"
+
+#ifdef V8_INTL_SUPPORT
+#define IF_NOT_INTL(Macro, ...)
+#else
+#define IF_NOT_INTL(Macro, ...) Macro(__VA_ARGS__)
+#endif  // V8_INTL_SUPPORT
 
 #ifdef V8_ENABLE_UNDEFINED_DOUBLE
 #define IF_UD(Macro, ...) Macro(__VA_ARGS__)
@@ -63,6 +79,8 @@
 namespace v8 {
 namespace internal {
 
+class AsyncResumeTask;
+
 enum Condition : int;
 
 namespace maglev {
@@ -72,7 +90,6 @@ class ProcessingState;
 class MaglevAssembler;
 class MaglevCodeGenState;
 class MaglevCompilationUnit;
-class MaglevGraphBuilder;
 class MaglevVregAllocationState;
 class CompactInterpreterFrameState;
 class MergePointInterpreterFrameState;
@@ -109,6 +126,14 @@ class ExceptionHandlerInfo;
   V(GenericGreaterThan)                 \
   V(GenericGreaterThanOrEqual)
 
+// TODO(jgruber): These are currently implemented using *NoThrow builtin
+// variants, both in Maglev and downstream in Turboshaft. Consider using
+// throwing builtins instead once we've switched over to the Turbolev pipeline.
+#define BIGINT_OPERATIONS_NODE_LIST(V) \
+  V(BigIntBinaryOperation)             \
+  V(BigIntCompare)                     \
+  V(BigIntNegate)
+
 #define INT32_BITWISE_BINARY_OPERATIONS_NODE_LIST(V) \
   V(Int32BitwiseAnd)                                 \
   V(Int32BitwiseOr)                                  \
@@ -142,17 +167,20 @@ class ExceptionHandlerInfo;
 #define FLOAT64_OPERATIONS_NODE_LIST(V) \
   V(Float64Abs)                         \
   V(Float64Add)                         \
+  V(Float64SpeculateSafeAdd)            \
   V(Float64Subtract)                    \
   V(Float64Multiply)                    \
   V(Float64Divide)                      \
   V(Float64Exponentiate)                \
   V(Float64Modulus)                     \
   V(Float64Negate)                      \
+  V(Float64Max)                         \
+  V(Float64Min)                         \
+  V(Float64RoundToFloat32)              \
   V(Float64Round)                       \
   V(Float64Compare)                     \
+  V(Float64SameValue)                   \
   V(Float64ToBoolean)                   \
-  V(Float64Min)                         \
-  V(Float64Max)                         \
   V(Float64Ieee754Unary)                \
   V(Float64Ieee754Binary)               \
   V(Float64Sqrt)
@@ -161,9 +189,11 @@ class ExceptionHandlerInfo;
   V(CheckedSmiIncrement)            \
   V(CheckedSmiDecrement)
 
+// LINT.IfChange
 #define CONSTANT_VALUE_NODE_LIST(V) \
-  V(Constant)                       \
+  V(HeapConstant)                   \
   V(Float64Constant)                \
+  V(HoleyFloat64Constant)           \
   V(Int32Constant)                  \
   V(Uint32Constant)                 \
   V(IntPtrConstant)                 \
@@ -171,187 +201,225 @@ class ExceptionHandlerInfo;
   V(SmiConstant)                    \
   V(TaggedIndexConstant)            \
   V(TrustedConstant)
+// clang-format off
+// LINT.ThenChange(/src/maglev/maglev-graph-processor.h:maglev_constant_nodes, /src/maglev/maglev-graph-processor.h:maglev_backward_constant_nodes, /src/maglev/maglev-regalloc.cc:maglev_constant_nodes)
+// clang-format on
 
-#define INLINE_BUILTIN_NODE_LIST(V)              \
-  V(BuiltinStringFromCharCode)                   \
-  V(BuiltinStringPrototypeCharCodeOrCodePointAt) \
-  V(BuiltinSeqOneByteStringCharCodeAt)
+#define INLINE_BUILTIN_NODE_LIST(V) \
+  V(BuiltinStringFromCharCode)      \
+  V(BuiltinStringPrototypeCharCodeOrCodePointAt)
 
 #define TURBOLEV_VALUE_NODE_LIST(V) \
   V(CreateFastArrayElements)        \
   V(NewConsString)                  \
   V(MapPrototypeGet)                \
   V(MapPrototypeGetInt32Key)        \
-  V(SetPrototypeHas)
+  V(SetPrototypeHas)                \
+  V(WeakMapPrototypeGet)            \
+  V(ObjectIsArray)                  \
+  V(ProcessWasmArgument)
 
-#define TURBOLEV_NON_VALUE_NODE_LIST(V) V(TransitionAndStoreArrayElement)
+#define TURBOLEV_NON_VALUE_NODE_LIST(V) \
+  V(TransitionAndStoreArrayElement)     \
+  V(TurbofanStaticAssert)               \
+  V(AssertPeeled)                       \
+  V(AssertEscapeAnalysisElided)         \
+  V(AssumeMap)                          \
+  V(AssumeType)
 
-#define VALUE_NODE_LIST(V)                                            \
-  V(Identity)                                                         \
-  V(AllocationBlock)                                                  \
-  V(ArgumentsElements)                                                \
-  V(ArgumentsLength)                                                  \
-  V(RestLength)                                                       \
-  V(Call)                                                             \
-  V(CallBuiltin)                                                      \
-  V(CallCPPBuiltin)                                                   \
-  V(CallForwardVarargs)                                               \
-  V(CallRuntime)                                                      \
-  V(CallWithArrayLike)                                                \
-  V(CallWithSpread)                                                   \
-  V(CallKnownApiFunction)                                             \
-  V(CallKnownJSFunction)                                              \
-  V(CallSelf)                                                         \
-  V(Construct)                                                        \
-  V(CheckConstructResult)                                             \
-  V(CheckDerivedConstructResult)                                      \
-  V(ConstructWithSpread)                                              \
-  V(ConvertReceiver)                                                  \
-  V(ConvertHoleToUndefined)                                           \
-  V(CreateArrayLiteral)                                               \
-  V(CreateShallowArrayLiteral)                                        \
-  V(CreateObjectLiteral)                                              \
-  V(CreateShallowObjectLiteral)                                       \
-  V(CreateFunctionContext)                                            \
-  V(CreateClosure)                                                    \
-  V(FastCreateClosure)                                                \
-  V(CreateRegExpLiteral)                                              \
-  V(DeleteProperty)                                                   \
-  V(EnsureWritableFastElements)                                       \
-  V(ExtendPropertiesBackingStore)                                     \
-  V(InlinedAllocation)                                                \
-  V(ForInPrepare)                                                     \
-  V(ForInNext)                                                        \
-  V(GeneratorRestoreRegister)                                         \
-  V(GetIterator)                                                      \
-  V(GetSecondReturnedValue)                                           \
-  V(GetTemplateObject)                                                \
-  V(HasInPrototypeChain)                                              \
-  V(InitialValue)                                                     \
-  V(LoadTaggedField)                                                  \
-  V(LoadContextSlotNoCells)                                           \
-  V(LoadContextSlot)                                                  \
-  V(LoadFloat64)                                                      \
-  V(LoadInt32)                                                        \
-  V(LoadTaggedFieldByFieldIndex)                                      \
-  V(LoadFixedArrayElement)                                            \
-  V(LoadFixedDoubleArrayElement)                                      \
-  V(LoadHoleyFixedDoubleArrayElement)                                 \
-  V(LoadHoleyFixedDoubleArrayElementCheckedNotHole)                   \
-  IF_UD(V, LoadHoleyFixedDoubleArrayElementCheckedNotUndefinedOrHole) \
-  V(LoadSignedIntDataViewElement)                                     \
-  V(LoadDoubleDataViewElement)                                        \
-  V(LoadTypedArrayLength)                                             \
-  V(LoadSignedIntTypedArrayElement)                                   \
-  V(LoadUnsignedIntTypedArrayElement)                                 \
-  V(LoadDoubleTypedArrayElement)                                      \
-  V(LoadSignedIntConstantTypedArrayElement)                           \
-  V(LoadUnsignedIntConstantTypedArrayElement)                         \
-  V(LoadDoubleConstantTypedArrayElement)                              \
-  V(LoadEnumCacheLength)                                              \
-  V(LoadGlobal)                                                       \
-  V(LoadNamedGeneric)                                                 \
-  V(LoadNamedFromSuperGeneric)                                        \
-  V(MaybeGrowFastElements)                                            \
-  V(MigrateMapIfNeeded)                                               \
-  V(SetNamedGeneric)                                                  \
-  V(DefineNamedOwnGeneric)                                            \
-  V(StoreInArrayLiteralGeneric)                                       \
-  V(StoreGlobal)                                                      \
-  V(GetKeyedGeneric)                                                  \
-  V(SetKeyedGeneric)                                                  \
-  V(DefineKeyedOwnGeneric)                                            \
-  V(Phi)                                                              \
-  V(RegisterInput)                                                    \
-  V(CheckedSmiSizedInt32)                                             \
-  V(CheckedSmiTagInt32)                                               \
-  V(CheckedSmiTagUint32)                                              \
-  V(CheckedSmiTagIntPtr)                                              \
-  V(UnsafeSmiTagInt32)                                                \
-  V(UnsafeSmiTagUint32)                                               \
-  V(UnsafeSmiTagIntPtr)                                               \
-  V(CheckedSmiUntag)                                                  \
-  V(UnsafeSmiUntag)                                                   \
-  V(CheckedInternalizedString)                                        \
-  V(CheckedObjectToIndex)                                             \
-  V(TruncateCheckedNumberOrOddballToInt32)                            \
-  V(TruncateUnsafeNumberOrOddballToInt32)                             \
-  V(CheckedInt32ToUint32)                                             \
-  V(CheckedIntPtrToUint32)                                            \
-  V(UnsafeInt32ToUint32)                                              \
-  V(CheckedUint32ToInt32)                                             \
-  V(CheckedIntPtrToInt32)                                             \
-  V(ChangeInt32ToFloat64)                                             \
-  V(ChangeUint32ToFloat64)                                            \
-  V(ChangeIntPtrToFloat64)                                            \
-  V(CheckedHoleyFloat64ToInt32)                                       \
-  V(UnsafeHoleyFloat64ToInt32)                                        \
-  V(CheckedHoleyFloat64ToUint32)                                      \
-  V(TruncateHoleyFloat64ToInt32)                                      \
-  V(TruncateUint32ToInt32)                                            \
-  V(UnsafeUint32ToInt32)                                              \
-  V(Int32ToUint8Clamped)                                              \
-  V(Uint32ToUint8Clamped)                                             \
-  V(Float64ToUint8Clamped)                                            \
-  V(CheckedNumberToUint8Clamped)                                      \
-  V(Int32ToNumber)                                                    \
-  V(Uint32ToNumber)                                                   \
-  V(Int32CountLeadingZeros)                                           \
-  V(TaggedCountLeadingZeros)                                          \
-  V(Float64CountLeadingZeros)                                         \
-  V(IntPtrToBoolean)                                                  \
-  V(IntPtrToNumber)                                                   \
-  V(Float64ToTagged)                                                  \
-  V(Float64ToHeapNumberForField)                                      \
-  V(HoleyFloat64ToTagged)                                             \
-  V(CheckedSmiTagFloat64)                                             \
-  V(CheckedNumberToInt32)                                             \
-  V(CheckedNumberToFloat64)                                           \
-  V(CheckedNumberOrOddballToFloat64)                                  \
-  V(UncheckedNumberToFloat64)                                         \
-  V(UncheckedNumberOrOddballToFloat64)                                \
-  V(CheckedNumberOrOddballToHoleyFloat64)                             \
-  V(CheckedHoleyFloat64ToFloat64)                                     \
-  V(UnsafeHoleyFloat64ToFloat64)                                      \
-  V(HoleyFloat64ToMaybeNanFloat64)                                    \
-  V(Float64ToHoleyFloat64)                                            \
-  IF_UD(V, ConvertHoleNanToUndefinedNan)                              \
-  IF_UD(V, HoleyFloat64IsUndefinedOrHole)                             \
-  IF_NOT_UD(V, HoleyFloat64IsHole)                                    \
-  V(HoleyFloat64SilenceNumberNans)                                    \
-  V(LogicalNot)                                                       \
-  V(SetPendingMessage)                                                \
-  V(StringAt)                                                         \
-  V(StringEqual)                                                      \
-  V(StringLength)                                                     \
-  V(StringConcat)                                                     \
-  V(SeqOneByteStringAt)                                               \
-  V(ConsStringMap)                                                    \
-  V(UnwrapStringWrapper)                                              \
-  V(ToBoolean)                                                        \
-  V(ToBooleanLogicalNot)                                              \
-  V(AllocateElementsArray)                                            \
-  V(TaggedEqual)                                                      \
-  V(TaggedNotEqual)                                                   \
-  V(TestInstanceOf)                                                   \
-  V(TestUndetectable)                                                 \
-  V(TestTypeOf)                                                       \
-  V(ToName)                                                           \
-  V(ToNumberOrNumeric)                                                \
-  V(ToObject)                                                         \
-  V(ToString)                                                         \
-  V(TransitionElementsKind)                                           \
-  V(NumberToString)                                                   \
-  V(UpdateJSArrayLength)                                              \
-  V(VirtualObject)                                                    \
-  V(GetContinuationPreservedEmbedderData)                             \
-  V(ReturnedValue)                                                    \
-  CONSTANT_VALUE_NODE_LIST(V)                                         \
-  INT32_OPERATIONS_NODE_LIST(V)                                       \
-  FLOAT64_OPERATIONS_NODE_LIST(V)                                     \
-  SMI_OPERATIONS_NODE_LIST(V)                                         \
-  GENERIC_OPERATIONS_NODE_LIST(V)                                     \
-  INLINE_BUILTIN_NODE_LIST(V)                                         \
+#define CONVERSION_NODE_LIST(V)         \
+  V(ChangeInt32ToFloat64)               \
+  V(ChangeInt32ToHoleyFloat64)          \
+  V(ChangeIntPtrToFloat64)              \
+  V(ChangeUint32ToFloat64)              \
+  V(ChangeUint32ToHoleyFloat64)         \
+  V(ChangeFloat64ToHoleyFloat64)        \
+  V(CheckedFloat64ToInt32)              \
+  V(CheckedFloat64ToUint32)             \
+  V(CheckedFloat64ToSmiSizedInt32)      \
+  V(CheckedHoleyFloat64ToSmiSizedInt32) \
+  V(CheckedHoleyFloat64ToInt32)         \
+  V(CheckedHoleyFloat64ToUint32)        \
+  V(CheckedHoleyFloat64ToFloat64)       \
+  V(CheckedInt32ToUint32)               \
+  V(CheckedIntPtrToInt32)               \
+  V(CheckedIntPtrToUint32)              \
+  V(CheckedObjectToIndex)               \
+  V(CheckedNumberToInt32)               \
+  V(CheckedNumberToFloat64)             \
+  V(CheckedSmiSizedInt32)               \
+  V(CheckedSmiTagFloat64)               \
+  V(CheckedSmiTagHoleyFloat64)          \
+  V(CheckedSmiTagInt32)                 \
+  V(CheckedSmiTagIntPtr)                \
+  V(CheckedSmiTagUint32)                \
+  V(CheckedSmiUntag)                    \
+  V(CheckedUint32ToInt32)               \
+  V(Float64ToTagged)                    \
+  V(HoleyFloat64ToTagged)               \
+  V(Int32ToNumber)                      \
+  V(IntPtrToNumber)                     \
+  V(Uint32ToNumber)                     \
+  V(UnsafeFloat64ToInt32)               \
+  V(UnsafeHoleyFloat64ToInt32)          \
+  V(UnsafeInt32ToUint32)                \
+  V(UnsafeNumberToFloat64)              \
+  V(UnsafeSmiTagInt32)                  \
+  V(UnsafeSmiTagFloat64)                \
+  V(UnsafeSmiTagHoleyFloat64)           \
+  V(UnsafeSmiTagIntPtr)                 \
+  V(UnsafeSmiTagUint32)                 \
+  V(UnsafeSmiUntag)
+
+#define VALUE_NODE_LIST(V)                    \
+  V(Identity)                                 \
+  V(DeadValue)                                \
+  V(AllocationBlock)                          \
+  V(ArgumentsElements)                        \
+  V(ArgumentsLength)                          \
+  V(RestLength)                               \
+  V(Call)                                     \
+  V(CallBuiltin)                              \
+  V(CallForwardVarargs)                       \
+  V(CallRuntime)                              \
+  V(CallWithArrayLike)                        \
+  V(CallWithSpread)                           \
+  V(CallKnownApiFunction)                     \
+  V(CallKnownBuiltin)                         \
+  V(CallKnownJSFunction)                      \
+  V(CallSelf)                                 \
+  V(Construct)                                \
+  V(ConstructForwardVarargs)                  \
+  V(CheckConstructResult)                     \
+  V(CheckDerivedConstructResult)              \
+  V(ConstructWithSpread)                      \
+  V(ConvertReceiver)                          \
+  V(ConvertHoleToUndefined)                   \
+  V(CreateArrayLiteral)                       \
+  V(CreateShallowArrayLiteral)                \
+  V(CreateObjectLiteral)                      \
+  V(CreateShallowObjectLiteral)               \
+  V(CreateFunctionContext)                    \
+  V(CreateClosure)                            \
+  V(FastCreateClosure)                        \
+  V(CreateRegExpLiteral)                      \
+  V(DeleteProperty)                           \
+  V(EnsureWritableFastElements)               \
+  V(ExtendPropertiesBackingStore)             \
+  V(InlinedAllocation)                        \
+  V(ForInPrepare)                             \
+  V(ForInNext)                                \
+  V(GeneratorRestoreRegister)                 \
+  V(GetIterator)                              \
+  V(GetSecondReturnedValue)                   \
+  V(GetTemplateObject)                        \
+  V(HasInPrototypeChain)                      \
+  V(InitialValue)                             \
+  V(LoadTaggedField)                          \
+  V(LoadContextSlotNoCells)                   \
+  V(LoadContextSlot)                          \
+  V(LoadFloat64)                              \
+  V(LoadInt32)                                \
+  V(LoadTaggedFieldByFieldIndex)              \
+  V(LoadFixedArrayElement)                    \
+  V(LoadFixedDoubleArrayElement)              \
+  V(LoadHoleyFixedDoubleArrayElement)         \
+  V(LoadInt32DataViewElement)                 \
+  V(LoadUint32DataViewElement)                \
+  V(LoadDoubleDataViewElement)                \
+  V(LoadTypedArrayLength)                     \
+  V(LoadDataViewByteLength)                   \
+  V(LoadDataViewDataPointer)                  \
+  V(LoadSignedIntTypedArrayElement)           \
+  V(LoadUnsignedIntTypedArrayElement)         \
+  V(LoadDoubleTypedArrayElement)              \
+  V(LoadSignedIntConstantTypedArrayElement)   \
+  V(LoadUnsignedIntConstantTypedArrayElement) \
+  V(LoadDoubleConstantTypedArrayElement)      \
+  V(LoadEnumCacheLength)                      \
+  V(LoadGlobal)                               \
+  V(LoadNamedGeneric)                         \
+  V(LoadNamedFromSuperGeneric)                \
+  V(LoadDictionaryField)                      \
+  V(MaybeGrowFastElements)                    \
+  V(MigrateMapIfNeeded)                       \
+  V(SetNamedGeneric)                          \
+  V(DefineNamedOwnGeneric)                    \
+  V(StoreInArrayLiteralGeneric)               \
+  V(StoreGlobal)                              \
+  V(GetKeyedGeneric)                          \
+  V(SetKeyedGeneric)                          \
+  V(DefineKeyedOwnGeneric)                    \
+  V(Phi)                                      \
+  V(RegisterInput)                            \
+  V(CheckedInternalizedString)                \
+  V(TruncateCheckedNumberAsSafeIntToInt32)    \
+  V(TruncateUnsafeNumberAsSafeIntToInt32)     \
+  V(TruncateFloat64AsSafeIntToInt32)          \
+  V(TruncateHoleyFloat64AsSafeIntToInt32)     \
+  V(TruncateCheckedNumberOrOddballToInt32)    \
+  V(TruncateUnsafeNumberOrOddballToInt32)     \
+  V(TruncateFloat64ToInt32)                   \
+  V(TruncateHoleyFloat64ToInt32)              \
+  V(TruncateUint32ToInt32)                    \
+  V(Int32ToUint8Clamped)                      \
+  V(Uint32ToUint8Clamped)                     \
+  V(Float64ToUint8Clamped)                    \
+  V(CheckedNumberOrOddballToUint8Clamped)     \
+  V(Int32CountLeadingZeros)                   \
+  V(TaggedCountLeadingZeros)                  \
+  V(Float64CountLeadingZeros)                 \
+  V(IntPtrToBoolean)                          \
+  V(CheckedNumberOrOddballToFloat64)          \
+  V(CheckedNumberOrOddballToHoleyFloat64)     \
+  V(UnsafeNumberOrOddballToFloat64)           \
+  V(UnsafeNumberOrOddballToHoleyFloat64)      \
+  V(UnsafeHoleyFloat64ToFloat64)              \
+  V(UnsafeFloat64ToHoleyFloat64)              \
+  V(Float64ToSilencedFloat64)                 \
+  IF_UD(V, HoleyFloat64IsUndefinedOrHole)     \
+  IF_NOT_UD(V, HoleyFloat64IsHole)            \
+  V(LogicalNot)                               \
+  V(SetPendingMessage)                        \
+  V(StringAt)                                 \
+  V(StringEqual)                              \
+  V(StringLength)                             \
+  V(StringConcat)                             \
+  V(StringIndexOf)                            \
+  IF_INTL(V, StringLocaleCompareIntl)         \
+  V(ConsStringMap)                            \
+  V(UnwrapStringWrapper)                      \
+  V(ToBoolean)                                \
+  V(ToBooleanLogicalNot)                      \
+  V(AllocateElementsArray)                    \
+  V(TaggedEqual)                              \
+  V(TaggedNotEqual)                           \
+  V(TestInstanceOf)                           \
+  V(TestUndetectable)                         \
+  V(TestTypeOf)                               \
+  V(ToName)                                   \
+  V(ToNumberOrNumeric)                        \
+  V(ToObject)                                 \
+  V(ToString)                                 \
+  V(TransitionElementsKind)                   \
+  V(Int32ToString)                            \
+  V(Float64ToString)                          \
+  V(SmiToString)                              \
+  V(NumberToString)                           \
+  V(UpdateJSArrayLength)                      \
+  V(VirtualObject)                            \
+  V(GetContinuationPreservedEmbedderData)     \
+  V(ReturnedValue)                            \
+  V(StringSlice)                              \
+  V(StringSubstring)                          \
+  CONSTANT_VALUE_NODE_LIST(V)                 \
+  CONVERSION_NODE_LIST(V)                     \
+  INT32_OPERATIONS_NODE_LIST(V)               \
+  FLOAT64_OPERATIONS_NODE_LIST(V)             \
+  SMI_OPERATIONS_NODE_LIST(V)                 \
+  GENERIC_OPERATIONS_NODE_LIST(V)             \
+  BIGINT_OPERATIONS_NODE_LIST(V)              \
+  INLINE_BUILTIN_NODE_LIST(V)                 \
   TURBOLEV_VALUE_NODE_LIST(V)
 
 #define GAP_MOVE_NODE_LIST(V) \
@@ -360,29 +428,33 @@ class ExceptionHandlerInfo;
 
 #define NON_VALUE_NODE_LIST(V)                \
   V(AssertInt32)                              \
+  V(AssertRangeInt32)                         \
+  V(AssertRangeFloat64)                       \
   V(CheckDynamicValue)                        \
   V(CheckInt32IsSmi)                          \
   V(CheckUint32IsSmi)                         \
   V(CheckIntPtrIsSmi)                         \
+  V(CheckFloat64IsSmi)                        \
   V(CheckHoleyFloat64IsSmi)                   \
   V(CheckHeapObject)                          \
   V(CheckInt32Condition)                      \
   V(CheckCacheIndicesNotCleared)              \
   V(CheckJSDataViewBounds)                    \
   V(CheckTypedArrayBounds)                    \
-  V(CheckTypedArrayNotDetached)               \
+  V(CheckTypedArrayValid)                     \
   V(CheckMaps)                                \
+  V(CheckHomomorphicMap)                      \
   V(CheckMapsWithMigrationAndDeopt)           \
   V(CheckMapsWithMigration)                   \
   V(CheckMapsWithAlreadyLoadedMap)            \
   V(CheckDetectableCallable)                  \
   V(CheckJSReceiverOrNullOrUndefined)         \
   V(CheckNotHole)                             \
+  V(CheckNotUndefined)                        \
   V(CheckHoleyFloat64NotHoleOrUndefined)      \
   V(CheckNumber)                              \
   V(CheckSmi)                                 \
   V(CheckString)                              \
-  V(CheckSeqOneByteString)                    \
   V(CheckStringOrStringWrapper)               \
   V(CheckStringOrOddball)                     \
   V(CheckSymbol)                              \
@@ -393,36 +465,44 @@ class ExceptionHandlerInfo;
   V(CheckInstanceType)                        \
   V(Dead)                                     \
   V(DebugBreak)                               \
-  V(Throw)                                    \
+  V(Retain)                                   \
+  V(MajorGCForCompilerTesting)                \
   V(FunctionEntryStackCheck)                  \
   V(GeneratorStore)                           \
-  V(TryOnStackReplacement)                    \
   V(StoreMap)                                 \
   V(StoreFixedArrayElementWithWriteBarrier)   \
   V(StoreFixedArrayElementNoWriteBarrier)     \
   V(StoreFixedDoubleArrayElement)             \
+  V(StoreFixedDoubleArrayHole)                \
+  V(StoreFixedHoleyDoubleArrayElement)        \
   V(StoreInt32)                               \
   V(StoreFloat64)                             \
   V(StoreIntTypedArrayElement)                \
   V(StoreDoubleTypedArrayElement)             \
   V(StoreIntConstantTypedArrayElement)        \
   V(StoreDoubleConstantTypedArrayElement)     \
-  V(StoreSignedIntDataViewElement)            \
+  V(StoreInt32DataViewElement)                \
   V(StoreDoubleDataViewElement)               \
   V(StoreTaggedFieldNoWriteBarrier)           \
   V(StoreTaggedFieldWithWriteBarrier)         \
+  V(StoreSmiContextCell)                      \
+  V(StoreInt32ContextCell)                    \
+  V(StoreFloat64ContextCell)                  \
   V(StoreContextSlotWithWriteBarrier)         \
   V(StoreTrustedPointerFieldWithWriteBarrier) \
   V(HandleNoHeapWritesInterrupt)              \
   V(ReduceInterruptBudgetForLoop)             \
   V(ReduceInterruptBudgetForReturn)           \
-  V(ThrowReferenceErrorIfHole)                \
-  V(ThrowSuperNotCalledIfHole)                \
-  V(ThrowSuperAlreadyCalledIfNotHole)         \
+  V(ThrowReferenceErrorIfTdzHole)             \
+  V(ThrowSuperNotCalledIfTdzHole)             \
+  V(ThrowSuperAlreadyCalledIfNotTdzHole)      \
   V(ThrowIfNotCallable)                       \
   V(ThrowIfNotSuperConstructor)               \
   V(TransitionElementsKindOrCheckMap)         \
   V(SetContinuationPreservedEmbedderData)     \
+  V(FulfillPromise)                           \
+  V(CheckMaglevType)                          \
+  V(Trap)                                     \
   GAP_MOVE_NODE_LIST(V)                       \
   TURBOLEV_NON_VALUE_NODE_LIST(V)
 
@@ -435,8 +515,10 @@ class ExceptionHandlerInfo;
   V(BranchIfRootConstant)                    \
   V(BranchIfToBooleanTrue)                   \
   V(BranchIfInt32ToBooleanTrue)              \
+  V(BranchIfInt32BitwiseAndNonZero)          \
   V(BranchIfIntPtrToBooleanTrue)             \
   V(BranchIfFloat64ToBooleanTrue)            \
+  V(BranchIfHoleyFloat64ToBooleanTrue)       \
   V(BranchIfFloat64IsHole)                   \
   IF_UD(V, BranchIfFloat64IsUndefinedOrHole) \
   V(BranchIfReferenceEqual)                  \
@@ -446,7 +528,7 @@ class ExceptionHandlerInfo;
   V(BranchIfUndefinedOrNull)                 \
   V(BranchIfUndetectable)                    \
   V(BranchIfJSReceiver)                      \
-  V(BranchIfTypeOf)
+  V(BranchIfTypedArrayBounds)
 
 #define CONDITIONAL_CONTROL_NODE_LIST(V) \
   V(Switch)                              \
@@ -460,7 +542,8 @@ class ExceptionHandlerInfo;
 #define TERMINAL_CONTROL_NODE_LIST(V) \
   V(Abort)                            \
   V(Return)                           \
-  V(Deopt)
+  V(Deopt)                            \
+  V(Throw)
 
 #define CONTROL_NODE_LIST(V)       \
   TERMINAL_CONTROL_NODE_LIST(V)    \
@@ -481,7 +564,7 @@ static constexpr Opcode kFirstOpcode = static_cast<Opcode>(0);
 static constexpr Opcode kLastOpcode = static_cast<Opcode>(kOpcodeCount - 1);
 #undef PLUS_ONE
 
-const char* OpcodeToString(Opcode opcode);
+V8_EXPORT_PRIVATE const char* OpcodeToString(Opcode opcode);
 inline std::ostream& operator<<(std::ostream& os, Opcode opcode) {
   return os << OpcodeToString(opcode);
 }
@@ -499,6 +582,11 @@ static constexpr Opcode kFirstGapMoveNodeOpcode =
     std::min({GAP_MOVE_NODE_LIST(V) kLastOpcode});
 static constexpr Opcode kLastGapMoveNodeOpcode =
     std::max({GAP_MOVE_NODE_LIST(V) kFirstOpcode});
+
+static constexpr Opcode kFirstConversionNodeOpcode =
+    std::min({CONVERSION_NODE_LIST(V) kLastOpcode});
+static constexpr Opcode kLastConversionNodeOpcode =
+    std::max({CONVERSION_NODE_LIST(V) kFirstOpcode});
 
 static constexpr Opcode kFirstNodeOpcode = std::min({NODE_LIST(V) kLastOpcode});
 static constexpr Opcode kLastNodeOpcode = std::max({NODE_LIST(V) kFirstOpcode});
@@ -529,6 +617,9 @@ static constexpr Opcode kLastControlNodeOpcode =
     std::max({CONTROL_NODE_LIST(V) kFirstOpcode});
 #undef V
 
+constexpr bool IsNode(Opcode opcode) {
+  return kFirstNodeOpcode <= opcode && opcode <= kLastNodeOpcode;
+}
 constexpr bool IsValueNode(Opcode opcode) {
   return kFirstValueNodeOpcode <= opcode && opcode <= kLastValueNodeOpcode;
 }
@@ -536,9 +627,14 @@ constexpr bool IsConstantNode(Opcode opcode) {
   return kFirstConstantNodeOpcode <= opcode &&
          opcode <= kLastConstantNodeOpcode;
 }
+constexpr bool IsConversionNode(Opcode opcode) {
+  return kFirstConversionNodeOpcode <= opcode &&
+         opcode <= kLastConversionNodeOpcode;
+}
 constexpr bool IsCommutativeNode(Opcode opcode) {
   switch (opcode) {
     case Opcode::kFloat64Add:
+    case Opcode::kFloat64SpeculateSafeAdd:
     case Opcode::kFloat64Min:
     case Opcode::kFloat64Max:
     case Opcode::kFloat64Multiply:
@@ -562,7 +658,8 @@ constexpr bool IsCommutativeNode(Opcode opcode) {
 constexpr bool IsZeroCostNode(Opcode opcode) {
   switch (opcode) {
     case Opcode::kTruncateUint32ToInt32:
-    case Opcode::kUnsafeUint32ToInt32:
+    case Opcode::kUnsafeFloat64ToHoleyFloat64:
+    case Opcode::kUnsafeHoleyFloat64ToFloat64:
     case Opcode::kIdentity:
       return true;
     default:
@@ -613,22 +710,64 @@ constexpr bool IsSimpleFieldStore(Opcode opcode) {
          opcode == Opcode::kStoreFixedArrayElementWithWriteBarrier ||
          opcode == Opcode::kStoreFixedArrayElementNoWriteBarrier ||
          opcode == Opcode::kStoreFixedDoubleArrayElement ||
-         opcode == Opcode::kStoreTrustedPointerFieldWithWriteBarrier;
+         opcode == Opcode::kStoreFixedDoubleArrayHole ||
+         opcode == Opcode::kStoreFixedHoleyDoubleArrayElement ||
+         opcode == Opcode::kStoreTrustedPointerFieldWithWriteBarrier ||
+         opcode == Opcode::kStoreContextSlotWithWriteBarrier ||
+         opcode == Opcode::kStoreSmiContextCell ||
+         opcode == Opcode::kStoreInt32ContextCell ||
+         opcode == Opcode::kStoreFloat64ContextCell;
 }
 constexpr bool IsElementsArrayWrite(Opcode opcode) {
   return opcode == Opcode::kMaybeGrowFastElements ||
          opcode == Opcode::kEnsureWritableFastElements;
 }
+// Writes that cannot mutate the payload of an existing FixedArray:
+// double-array stores write a FixedDoubleArray (a heap object cannot be
+// both), and elements-kind transitions write the object's map/elements
+// fields and, when the representation changes, copy into a freshly
+// allocated backing store.
+constexpr bool PreservesTaggedKeyedProperties(Opcode opcode) {
+  return opcode == Opcode::kStoreFixedDoubleArrayElement ||
+         opcode == Opcode::kStoreFixedDoubleArrayHole ||
+         opcode == Opcode::kStoreFixedHoleyDoubleArrayElement ||
+         opcode == Opcode::kTransitionElementsKind ||
+         opcode == Opcode::kTransitionElementsKindOrCheckMap;
+}
 constexpr bool IsTypedArrayStore(Opcode opcode) {
   return opcode == Opcode::kStoreIntTypedArrayElement ||
-         opcode == Opcode::kStoreDoubleTypedArrayElement;
+         opcode == Opcode::kStoreDoubleTypedArrayElement ||
+         opcode == Opcode::kStoreIntConstantTypedArrayElement ||
+         opcode == Opcode::kStoreDoubleConstantTypedArrayElement ||
+         opcode == Opcode::kStoreInt32DataViewElement ||
+         opcode == Opcode::kStoreDoubleDataViewElement;
+}
+
+constexpr bool IsTruncatingToInt32(Opcode opcode) {
+  switch (opcode) {
+    case Opcode::kTruncateUint32ToInt32:
+    case Opcode::kTruncateFloat64ToInt32:
+    case Opcode::kTruncateHoleyFloat64ToInt32:
+    case Opcode::kTruncateCheckedNumberAsSafeIntToInt32:
+    case Opcode::kTruncateUnsafeNumberAsSafeIntToInt32:
+    case Opcode::kTruncateFloat64AsSafeIntToInt32:
+    case Opcode::kTruncateHoleyFloat64AsSafeIntToInt32:
+    case Opcode::kTruncateCheckedNumberOrOddballToInt32:
+    case Opcode::kTruncateUnsafeNumberOrOddballToInt32:
+      return true;
+    default:
+      return false;
+  }
 }
 
 constexpr bool CanTriggerTruncationPass(Opcode opcode) {
   if (IsInt32BitwiseBinaryOperationNode(opcode)) return true;
   switch (opcode) {
+    case Opcode::kTruncateFloat64ToInt32:
     case Opcode::kTruncateHoleyFloat64ToInt32:
+    case Opcode::kCheckedFloat64ToInt32:
     case Opcode::kCheckedHoleyFloat64ToInt32:
+    case Opcode::kUnsafeFloat64ToInt32:
     case Opcode::kUnsafeHoleyFloat64ToInt32:
       return true;
     default:
@@ -651,9 +790,35 @@ constexpr bool CanBeStoreToNonEscapedObject(Opcode opcode) {
   }
 }
 
-constexpr bool HasRangeType(Opcode opcode) {
+constexpr bool CanBeHoleValue(RootIndex hole_index, Opcode opcode) {
+  DCHECK(hole_index == RootIndex::kTheHoleValue ||
+         hole_index == RootIndex::kTdzHoleValue);
+  switch (opcode) {
+    // TODO(victorgomes): Should we have a list of builtins that could
+    // return the hole?
+    case Opcode::kCallBuiltin:
+    case Opcode::kIdentity:
+    case Opcode::kLoadTaggedField:
+    case Opcode::kPhi:
+    case Opcode::kRootConstant:
+      return true;
+    case Opcode::kCallRuntime:
+    case Opcode::kLoadFixedArrayElement:
+      return hole_index == RootIndex::kTheHoleValue;
+    case Opcode::kGeneratorRestoreRegister:
+    case Opcode::kInitialValue:
+    case Opcode::kLoadContextSlot:
+    case Opcode::kLoadContextSlotNoCells:
+      return hole_index == RootIndex::kTdzHoleValue;
+    default:
+      return false;
+  }
+}
+
+constexpr bool HasRangeField(Opcode opcode) {
   switch (opcode) {
     case Opcode::kFloat64Add:
+    case Opcode::kFloat64SpeculateSafeAdd:
     case Opcode::kFloat64Subtract:
     case Opcode::kFloat64Multiply:
     case Opcode::kFloat64Divide:
@@ -745,6 +910,16 @@ class UnconditionalControlNode;
 class TerminalControlNode;
 class ValueNode;
 
+enum class Tribool {
+  kTrue,
+  kFalse,
+  kMaybe,
+};
+
+inline constexpr Tribool ToTribool(bool b) {
+  return b ? Tribool::kTrue : Tribool::kFalse;
+}
+
 enum class ValueRepresentation : uint8_t {
   kTagged,
   kInt32,
@@ -752,28 +927,9 @@ enum class ValueRepresentation : uint8_t {
   kFloat64,
   kHoleyFloat64,
   kIntPtr,
+  kRawPtr,
   kNone,
 };
-
-inline constexpr bool IsInt64Representable(double value) {
-  constexpr double min = -9223372036854775808.0;  // -2^63.
-  // INT64_MAX (2^63 - 1) is not representable to double, but 2^63 is, so we
-  // check if it is strictly below it.
-  constexpr double max_bound = 9223372036854775808.0;  // 2^63.
-  return value >= min && value < max_bound;
-}
-
-inline constexpr bool IsSafeInteger(int64_t value) {
-  return value >= kMinSafeInteger && value <= kMaxSafeInteger;
-}
-
-inline constexpr bool IsSafeInteger(double value) {
-  if (!std::isfinite(value)) return false;
-  if (value != std::trunc(value)) return false;
-  double max = static_cast<double>(kMaxSafeInteger);
-  double min = static_cast<double>(kMinSafeInteger);
-  return value >= min && value <= max;
-}
 
 inline constexpr bool IsDoubleRepresentation(ValueRepresentation repr) {
   return repr == ValueRepresentation::kFloat64 ||
@@ -781,8 +937,8 @@ inline constexpr bool IsDoubleRepresentation(ValueRepresentation repr) {
 }
 
 inline constexpr bool IsZeroExtendedRepresentation(ValueRepresentation repr) {
-#if defined(V8_TARGET_ARCH_RISCV64)
-  // on RISC-V int32 are always sign-extended
+#if defined(V8_TARGET_ARCH_RISCV64) || defined(V8_TARGET_ARCH_LOONG64)
+  // on RISC-V and LoongArch64, 32-bit values are always sign-extended.
   return false;
 #else
   return (repr == ValueRepresentation::kUint32 ||
@@ -792,9 +948,7 @@ inline constexpr bool IsZeroExtendedRepresentation(ValueRepresentation repr) {
 
 inline bool ValueRepresentationIs(ValueRepresentation got,
                                   ValueRepresentation expected) {
-  // Allow Float64 values to be inputs when HoleyFloat64 is expected.
-  return (got == expected) || (got == ValueRepresentation::kFloat64 &&
-                               expected == ValueRepresentation::kHoleyFloat64);
+  return got == expected;
 }
 
 // ValueRepresentation doesn't distinguish between Int32 and TruncatedInt32:
@@ -805,497 +959,24 @@ inline bool ValueRepresentationIs(ValueRepresentation got,
 // cannot deopt). We thus use a UseRepresentation to record use hints for Phis.
 enum class UseRepresentation : uint8_t {
   kTagged,
+  kTaggedForNumberToString,  // This is a tagged use to NumberToString, we can
+                             // cheaply change the use to Int32 or Float64.
   kInt32,
   kTruncatedInt32,
   kUint32,
   kFloat64,
   kHoleyFloat64,
-  kLast = kHoleyFloat64
+  kNonTruncated,  // Hint-only use (e.g. a value referenced by a deopt frame):
+                  // the value must survive as a non-truncated representation,
+                  // but any reversible untagging (Int32/Float64/HoleyFloat64)
+                  // is fine since it can be re-materialized.
+  kLast = kNonTruncated
 };
 
 std::ostream& operator<<(std::ostream& os, UseRepresentation repr);
 
 typedef base::EnumSet<ValueRepresentation, int8_t> ValueRepresentationSet;
 typedef base::EnumSet<UseRepresentation, int8_t> UseRepresentationSet;
-
-// TODO(olivf): Rename Unknown to Any.
-
-/* Every object should belong to exactly one of these.*/
-#define LEAF_NODE_TYPE_LIST(V)                      \
-  V(Smi, (1 << 0))                                  \
-  V(HeapNumber, (1 << 1))                           \
-  V(Null, (1 << 2))                                 \
-  V(Undefined, (1 << 3))                            \
-  V(Boolean, (1 << 4))                              \
-  V(Symbol, (1 << 5))                               \
-  /* String Venn diagram:                        */ \
-  /* ┌String───────────────────────────────────┐ */ \
-  /* │                            OtherString  │ */ \
-  /* │┌InternalizedString───┐                  │ */ \
-  /* ││                     │                  │ */ \
-  /* ││OtherInternalized    │                  │ */ \
-  /* ││String               │                  │ */ \
-  /* │├─────────────────────┼─SeqOneByteString┐│ */ \
-  /* ││                     │                 ││ */ \
-  /* ││OtherSeqInternalized │ OtherSeqOneByte ││ */ \
-  /* ││OneByteString        │ String          ││ */ \
-  /* │├──────────────────┐  │                 ││ */ \
-  /* ││ROSeqInternalized │  │                 ││ */ \
-  /* ││OneByteString     │  │                 ││ */ \
-  /* │└──────────────────┴──┴─────────────────┘│ */ \
-  /* └─────────────────────────────────────────┘ */ \
-  V(ROSeqInternalizedOneByteString, (1 << 6))       \
-  V(OtherSeqInternalizedOneByteString, (1 << 7))    \
-  V(OtherInternalizedString, (1 << 8))              \
-  V(OtherSeqOneByteString, (1 << 9))                \
-  V(OtherString, (1 << 10))                         \
-                                                    \
-  V(Context, (1 << 11))                             \
-  V(StringWrapper, (1 << 12))                       \
-  V(JSArray, (1 << 13))                             \
-  V(JSFunction, (1 << 14))                          \
-  V(OtherCallable, (1 << 15))                       \
-  V(OtherHeapObject, (1 << 16))                     \
-  V(OtherJSReceiver, (1 << 17))
-
-#define COUNT(...) +1
-static constexpr int kNumberOfLeafNodeTypes = 0 LEAF_NODE_TYPE_LIST(COUNT);
-#undef COUNT
-
-#define COMBINED_NODE_TYPE_LIST(V)                                        \
-  /* A value which has all the above bits set */                          \
-  V(Unknown, ((1 << kNumberOfLeafNodeTypes) - 1))                         \
-  /* All bits cleared, useful as initial value when combining types. */   \
-  V(None, 0)                                                              \
-  V(Callable, kJSFunction | kOtherCallable)                               \
-  V(NullOrUndefined, kNull | kUndefined)                                  \
-  V(Oddball, kNullOrUndefined | kBoolean)                                 \
-  V(Number, kSmi | kHeapNumber)                                           \
-  V(NumberOrBoolean, kNumber | kBoolean)                                  \
-  V(NumberOrUndefined, kNumber | kUndefined)                              \
-  V(NumberOrOddball, kNumber | kOddball)                                  \
-  V(InternalizedString, kROSeqInternalizedOneByteString |                 \
-                            kOtherSeqInternalizedOneByteString |          \
-                            kOtherInternalizedString)                     \
-  V(SeqOneByteString, kROSeqInternalizedOneByteString |                   \
-                          kOtherSeqInternalizedOneByteString |            \
-                          kOtherSeqOneByteString)                         \
-  V(String, kInternalizedString | kSeqOneByteString | kOtherString)       \
-  V(StringOrStringWrapper, kString | kStringWrapper)                      \
-  V(StringOrOddball, kString | kOddball)                                  \
-  V(Name, kString | kSymbol)                                              \
-  /* TODO(jgruber): Add kBigInt and kSymbol once they exist. */           \
-  V(JSPrimitive, kNumber | kString | kBoolean | kNullOrUndefined)         \
-  V(JSReceiver, kJSArray | kCallable | kStringWrapper | kOtherJSReceiver) \
-  V(JSReceiverOrNullOrUndefined, kJSReceiver | kNullOrUndefined)          \
-  V(AnyHeapObject, kUnknown - kSmi)
-
-#define NODE_TYPE_LIST(V) \
-  LEAF_NODE_TYPE_LIST(V)  \
-  COMBINED_NODE_TYPE_LIST(V)
-
-enum class NodeType : uint32_t {
-#define DEFINE_NODE_TYPE(Name, Value) k##Name = Value,
-  NODE_TYPE_LIST(DEFINE_NODE_TYPE)
-#undef DEFINE_NODE_TYPE
-};
-using NodeTypeInt = std::underlying_type_t<NodeType>;
-
-// Some leaf node types only exist to complement other leaf node types in a
-// combined type. We never expect to see these as standalone types.
-inline constexpr bool NodeTypeIsNeverStandalone(NodeType type) {
-  switch (type) {
-    // "Other" string types should be considered internal and never appear as
-    // standalone leaf types.
-    case NodeType::kOtherCallable:
-    case NodeType::kOtherInternalizedString:
-    case NodeType::kOtherSeqInternalizedOneByteString:
-    case NodeType::kOtherSeqOneByteString:
-    case NodeType::kOtherString:
-      return true;
-    default:
-      return false;
-  }
-}
-
-inline constexpr NodeType EmptyNodeType() { return static_cast<NodeType>(0); }
-
-inline constexpr NodeType IntersectType(NodeType left, NodeType right) {
-  DCHECK(!NodeTypeIsNeverStandalone(left));
-  DCHECK(!NodeTypeIsNeverStandalone(right));
-  return static_cast<NodeType>(static_cast<NodeTypeInt>(left) &
-                               static_cast<NodeTypeInt>(right));
-}
-inline constexpr NodeType UnionType(NodeType left, NodeType right) {
-  DCHECK(!NodeTypeIsNeverStandalone(left));
-  DCHECK(!NodeTypeIsNeverStandalone(right));
-  return static_cast<NodeType>(static_cast<NodeTypeInt>(left) |
-                               static_cast<NodeTypeInt>(right));
-}
-inline constexpr bool NodeTypeIs(NodeType type, NodeType to_check) {
-  DCHECK(!NodeTypeIsNeverStandalone(type));
-  DCHECK(!NodeTypeIsNeverStandalone(to_check));
-  NodeTypeInt right = static_cast<NodeTypeInt>(to_check);
-  return (static_cast<NodeTypeInt>(type) & (~right)) == 0;
-}
-inline constexpr bool NodeTypeIsForPrinting(NodeType type, NodeType to_check) {
-  // Like NodeTypeIs, but without the DCHECKs, since non-standalone types can be
-  // part of larger types and we still need to print them individually, which
-  // will trigger the DCHECKs of NodeTypeIs.
-  NodeTypeInt right = static_cast<NodeTypeInt>(to_check);
-  return (static_cast<NodeTypeInt>(type) & (~right)) == 0;
-}
-inline constexpr bool NodeTypeCanBe(NodeType type, NodeType to_check) {
-  DCHECK(!NodeTypeIsNeverStandalone(type));
-  DCHECK(!NodeTypeIsNeverStandalone(to_check));
-  NodeTypeInt right = static_cast<NodeTypeInt>(to_check);
-  return (static_cast<NodeTypeInt>(type) & (right)) != 0;
-}
-
-static_assert(!NodeTypeCanBe(NodeType::kJSPrimitive, NodeType::kJSReceiver));
-
-inline constexpr bool NodeTypeIsUnstable(NodeType type) {
-  DCHECK(!NodeTypeIsNeverStandalone(type));
-  // Any type that can be a string might be unstable, if the string part of the
-  // type is unstable.
-  if (NodeTypeCanBe(type, NodeType::kString)) {
-    // Extract out the string part of the node type.
-    NodeType string_type = IntersectType(type, NodeType::kString);
-    // RO-space strings are ok, since they can't change.
-    if (string_type == NodeType::kROSeqInternalizedOneByteString) return false;
-    // The generic internalized string type is ok, since it doesn't consider
-    // seqness and internalized strings stay internalized.
-    if (string_type == NodeType::kInternalizedString) return false;
-    // The generic string type is ok, since it defines all strings.
-    if (string_type == NodeType::kString) return false;
-    // Otherwise, a string can get in-place externalized, or in-place converted
-    // to thin if not already internalized, both of which lose seq-ness.
-    // TODO(leszeks): We could probably consider byteness of internalized
-    // strings to be stable, since we can't change byteness with in-place
-    // externalization.
-    return true;
-  }
-  // All other node types are stable.
-  return false;
-}
-// Seq strings are unstable because they could be in-place converted to thin
-// strings.
-static_assert(NodeTypeIsUnstable(NodeType::kSeqOneByteString));
-// Internalized strings are stable because they have to stay internalized.
-static_assert(!NodeTypeIsUnstable(NodeType::kInternalizedString));
-// RO internalized strings are stable because they are read-only.
-static_assert(!NodeTypeIsUnstable(NodeType::kROSeqInternalizedOneByteString));
-// The generic string type is stable because we've already erased any
-// information about it.
-static_assert(!NodeTypeIsUnstable(NodeType::kString));
-// A type which contains an unstable string should also be unstable.
-static_assert(NodeTypeIsUnstable(UnionType(NodeType::kNumber,
-                                           NodeType::kSeqOneByteString)));
-// A type which contains a stable string should also be stable.
-static_assert(!NodeTypeIsUnstable(UnionType(NodeType::kNumber,
-                                            NodeType::kInternalizedString)));
-
-inline constexpr NodeType MakeTypeStable(NodeType type) {
-  DCHECK(!NodeTypeIsNeverStandalone(type));
-  if (!NodeTypeIsUnstable(type)) return type;
-  // Strings can be in-place internalized, turned into thin strings, and
-  // in-place externalized, and byteness can change from one->two byte (because
-  // of internalized external strings with two-byte encoding of one-byte data)
-  // or two->one byte (because of internalizing a two-byte slice with one-byte
-  // data). The only invariant that we can preserve is that internalized strings
-  // stay internalized.
-  DCHECK(NodeTypeCanBe(type, NodeType::kString));
-  // Extract out the string part of the node type.
-  NodeType string_type = IntersectType(type, NodeType::kString);
-  if (NodeTypeIs(string_type, NodeType::kInternalizedString)) {
-    // Strings that can't be anything but internalized become generic
-    // internalized.
-    type = UnionType(type, NodeType::kInternalizedString);
-  } else {
-    // All other strings become fully generic.
-    type = UnionType(type, NodeType::kString);
-  }
-  DCHECK(!NodeTypeIsUnstable(type));
-  return type;
-}
-// Seq strings become normal strings with unspecified byteness when made stable,
-// because they could have been internalized into a two-byte external string.
-static_assert(MakeTypeStable(NodeType::kSeqOneByteString) == NodeType::kString);
-// Generic internalized strings stay as they are.
-static_assert(MakeTypeStable(NodeType::kInternalizedString) ==
-              NodeType::kInternalizedString);
-// Read-only seq internalized strings become generic.
-static_assert(MakeTypeStable(NodeType::kROSeqInternalizedOneByteString) ==
-              NodeType::kROSeqInternalizedOneByteString);
-// Stabilizing a type which is partially an unstable string should generalize
-// the string part of the type
-static_assert(MakeTypeStable(UnionType(NodeType::kNumber,
-                                       NodeType::kSeqOneByteString)) ==
-              UnionType(NodeType::kNumber, NodeType::kString));
-
-// Assert that the Unknown type is constructed correctly.
-#define ADD_STATIC_ASSERT(Name, Value)                          \
-  static_assert(NodeTypeIsNeverStandalone(NodeType::k##Name) || \
-                NodeTypeIs(NodeType::k##Name, NodeType::kUnknown));
-LEAF_NODE_TYPE_LIST(ADD_STATIC_ASSERT)
-#undef ADD_STATIC_ASSERT
-
-inline NodeType StaticTypeForMap(compiler::MapRef map,
-                                 compiler::JSHeapBroker* broker) {
-  if (map.IsHeapNumberMap()) return NodeType::kHeapNumber;
-  if (map.IsStringMap()) {
-    if (map.IsInternalizedStringMap()) {
-      return NodeType::kInternalizedString;
-    }
-    if (map.IsSeqStringMap() && map.IsOneByteStringMap()) {
-      return NodeType::kSeqOneByteString;
-    }
-    return NodeType::kString;
-  }
-  if (map.IsStringWrapperMap()) return NodeType::kStringWrapper;
-  if (map.IsSymbolMap()) return NodeType::kSymbol;
-  if (map.IsBooleanMap(broker)) return NodeType::kBoolean;
-  if (map.IsOddballMap()) {
-    // Oddball but not a Boolean.
-    return NodeType::kNullOrUndefined;
-  }
-  if (map.IsContextMap()) return NodeType::kContext;
-  if (map.IsJSArrayMap()) return NodeType::kJSArray;
-  if (map.IsJSFunctionMap()) return NodeType::kJSFunction;
-  if (map.is_callable()) {
-    return NodeType::kCallable;
-  }
-  if (map.IsJSReceiverMap()) {
-    // JSReceiver but not any of the above.
-    return NodeType::kOtherJSReceiver;
-  }
-  return NodeType::kOtherHeapObject;
-}
-
-inline constexpr bool IsEmptyNodeType(NodeType type) {
-  // No bits are set.
-  return static_cast<int>(type) == 0;
-}
-
-inline NodeType StaticTypeForConstant(compiler::JSHeapBroker* broker,
-                                      compiler::ObjectRef ref) {
-  if (ref.IsSmi()) return NodeType::kSmi;
-  if (ref.HoleType() != compiler::HoleType::kNone)
-    return NodeType::kOtherHeapObject;
-  NodeType type = StaticTypeForMap(ref.AsHeapObject().map(broker), broker);
-  DCHECK(!IsEmptyNodeType(type));
-  if (type == NodeType::kInternalizedString && ref.is_read_only()) {
-    if (ref.AsString().IsSeqString() &&
-        ref.AsString().IsOneByteRepresentation()) {
-      type = NodeType::kROSeqInternalizedOneByteString;
-    }
-  }
-  return type;
-}
-
-inline bool IsInstanceOfLeafNodeType(compiler::MapRef map, NodeType type,
-                                     compiler::JSHeapBroker* broker) {
-  switch (type) {
-    case NodeType::kSmi:
-      return false;
-    case NodeType::kHeapNumber:
-      return map.IsHeapNumberMap();
-    case NodeType::kNull:
-      return map.IsNullMap(broker);
-    case NodeType::kUndefined:
-      return map.IsUndefinedMap(broker);
-    case NodeType::kBoolean:
-      return map.IsBooleanMap(broker);
-    case NodeType::kSymbol:
-      return map.IsSymbolMap();
-    case NodeType::kOtherString:
-      // This doesn't exclude other string leaf types, which means one should
-      // never test for this node type alone.
-      return map.IsStringMap();
-    case NodeType::kOtherSeqOneByteString:
-      return map.IsSeqStringMap() && map.IsOneByteStringMap();
-    // We can't prove with a map alone that an object is in RO-space, but
-    // these maps will be potential candidates.
-    case NodeType::kROSeqInternalizedOneByteString:
-    case NodeType::kOtherSeqInternalizedOneByteString:
-      return map.IsInternalizedStringMap() && map.IsSeqStringMap() &&
-             map.IsOneByteStringMap();
-    case NodeType::kOtherInternalizedString:
-      return map.IsInternalizedStringMap();
-    case NodeType::kStringWrapper:
-      return map.IsStringWrapperMap();
-    case NodeType::kContext:
-      return map.IsContextMap();
-    case NodeType::kJSArray:
-      return map.IsJSArrayMap();
-    case NodeType::kJSFunction:
-      return map.IsJSFunctionMap();
-    case NodeType::kCallable:
-      return map.is_callable();
-    case NodeType::kOtherCallable:
-      return map.is_callable() && !map.IsJSFunctionMap();
-    case NodeType::kOtherJSReceiver:
-      return map.IsJSReceiverMap() && !map.IsJSArrayMap() &&
-             !map.is_callable() && !map.IsStringWrapperMap();
-    case NodeType::kOtherHeapObject:
-      return !map.IsHeapNumberMap() && !map.IsOddballMap() &&
-             !map.IsContextMap() && !map.IsSymbolMap() && !map.IsStringMap() &&
-             !map.IsJSReceiverMap();
-    default:
-      UNREACHABLE();
-  }
-}
-
-inline bool IsInstanceOfNodeType(compiler::MapRef map, NodeType type,
-                                 compiler::JSHeapBroker* broker) {
-  DCHECK(!NodeTypeIsNeverStandalone(type));
-
-  // Early return for any heap object.
-  if (NodeTypeIs(NodeType::kAnyHeapObject, type)) {
-    // Unknown types will be handled here too.
-    static_assert(NodeTypeIs(NodeType::kAnyHeapObject, NodeType::kUnknown));
-    return true;
-  }
-
-  // Iterate over each leaf type bit in the type bitmask, and check if the map
-  // matches it.
-  NodeTypeInt type_bits = static_cast<NodeTypeInt>(type);
-  while (type_bits != 0) {
-    NodeTypeInt current_bit =
-        1 << base::bits::CountTrailingZerosNonZero(type_bits);
-    NodeType leaf_type = static_cast<NodeType>(current_bit);
-    if (IsInstanceOfLeafNodeType(map, leaf_type, broker)) return true;
-    type_bits = base::bits::ClearLsb(type_bits);
-  }
-  return false;
-}
-
-inline std::ostream& operator<<(std::ostream& out, const NodeType& type) {
-  if (IsEmptyNodeType(type)) {
-    out << "Empty";
-    return out;
-  }
-  switch (type) {
-#define CASE(Name, _)     \
-  case NodeType::k##Name: \
-    out << #Name;         \
-    break;
-    NODE_TYPE_LIST(CASE)
-#undef CASE
-    default:
-#define CASE(Name, _)                                        \
-  if (NodeTypeIsForPrinting(NodeType::k##Name, type)) {      \
-    if constexpr (NodeType::k##Name != NodeType::kUnknown) { \
-      out << #Name "|";                                      \
-    }                                                        \
-  }
-      LEAF_NODE_TYPE_LIST(CASE)
-#undef CASE
-  }
-  return out;
-}
-
-#define DEFINE_NODE_TYPE_CHECK(Type, _)         \
-  inline bool NodeTypeIs##Type(NodeType type) { \
-    return NodeTypeIs(type, NodeType::k##Type); \
-  }
-NODE_TYPE_LIST(DEFINE_NODE_TYPE_CHECK)
-#undef DEFINE_NODE_TYPE_CHECK
-
-inline bool NodeTypeMayBeNullOrUndefined(NodeType type) {
-  return (static_cast<int>(type) &
-          static_cast<int>(NodeType::kNullOrUndefined)) != 0;
-}
-
-struct RangeType {
-  RangeType() = default;
-  RangeType(int64_t min, int64_t max) : is_valid_(true), min_(min), max_(max) {
-    DCHECK(min <= max);
-  }
-  explicit RangeType(int64_t value) : RangeType(value, value) {}
-
-  bool is_valid() const { return is_valid_; }
-
-  int64_t max() const {
-    DCHECK(is_valid_);
-    return max_;
-  }
-
-  int64_t min() const {
-    DCHECK(is_valid_);
-    return min_;
-  }
-
-  static RangeType Join(base::FunctionRef<double(double, double)> op,
-                        RangeType left, RangeType right) {
-    double results[4];
-    results[0] =
-        op(static_cast<double>(left.min()), static_cast<double>(right.min()));
-    results[1] =
-        op(static_cast<double>(left.min()), static_cast<double>(right.max()));
-    results[2] =
-        op(static_cast<double>(left.max()), static_cast<double>(right.min()));
-    results[3] =
-        op(static_cast<double>(left.max()), static_cast<double>(right.max()));
-    double min = *std::min_element(std::begin(results), std::end(results));
-    double max = *std::max_element(std::begin(results), std::end(results));
-    if (!IsInt64Representable(min) || !IsInt64Representable(max)) return {};
-    return RangeType(static_cast<int64_t>(min), static_cast<int64_t>(max));
-  }
-
-  bool IsSafeIntegerRange() {
-    if (!is_valid_) return false;
-    return min_ >= kMinSafeInteger && max_ <= kMaxSafeInteger;
-  }
-
- private:
-  bool is_valid_ = false;
-  int64_t min_ = 0;
-  int64_t max_ = 0;
-};
-
-inline std::ostream& operator<<(std::ostream& os, const RangeType& range) {
-  if (!range.is_valid()) {
-    os << "[-inf, +inf]";
-    return os;
-  }
-  os << "[" << range.min() << ", " << range.max() << "]";
-  return os;
-}
-
-enum class TaggedToFloat64ConversionType : uint8_t {
-  kOnlyNumber,
-  kNumberOrUndefined,
-  kNumberOrBoolean,
-  kNumberOrOddball,
-};
-
-constexpr TaggedToFloat64ConversionType GetTaggedToFloat64ConversionType(
-    NodeType type) {
-  if (NodeTypeIs(type, NodeType::kNumber)) {
-    return TaggedToFloat64ConversionType::kOnlyNumber;
-  }
-  if (NodeTypeIs(type, NodeType::kNumberOrBoolean)) {
-    return TaggedToFloat64ConversionType::kNumberOrBoolean;
-  }
-  DCHECK(NodeTypeIs(type, NodeType::kNumberOrOddball));
-  return TaggedToFloat64ConversionType::kNumberOrOddball;
-}
-
-constexpr NodeType GetAllowedTypeFromConversionType(
-    TaggedToFloat64ConversionType conversion) {
-  switch (conversion) {
-    case TaggedToFloat64ConversionType::kOnlyNumber:
-      return NodeType::kNumber;
-    case TaggedToFloat64ConversionType::kNumberOrUndefined:
-      return NodeType::kNumberOrUndefined;
-    case TaggedToFloat64ConversionType::kNumberOrBoolean:
-      return NodeType::kNumberOrBoolean;
-    case TaggedToFloat64ConversionType::kNumberOrOddball:
-      return NodeType::kNumberOrOddball;
-  }
-  UNREACHABLE();
-}
 
 constexpr Condition ConditionFor(Operation cond);
 constexpr Condition ConditionForNaN();
@@ -1318,23 +999,12 @@ inline std::ostream& operator<<(std::ostream& os,
       return os << "HoleyFloat64";
     case ValueRepresentation::kIntPtr:
       return os << "IntPtr";
+    case ValueRepresentation::kRawPtr:
+      return os << "RawPtr";
     case ValueRepresentation::kNone:
       return os << "None";
   }
-}
-
-inline std::ostream& operator<<(
-    std::ostream& os, const TaggedToFloat64ConversionType& conversion_type) {
-  switch (conversion_type) {
-    case TaggedToFloat64ConversionType::kOnlyNumber:
-      return os << "Number";
-    case TaggedToFloat64ConversionType::kNumberOrUndefined:
-      return os << "NumberOrUndefined";
-    case TaggedToFloat64ConversionType::kNumberOrBoolean:
-      return os << "NumberOrBoolean";
-    case TaggedToFloat64ConversionType::kNumberOrOddball:
-      return os << "NumberOrOddball";
-  }
+  UNREACHABLE();
 }
 
 inline bool HasOnlyJSTypedArrayMaps(base::Vector<const compiler::MapRef> maps) {
@@ -1500,16 +1170,21 @@ class OpProperties {
   }
   constexpr bool is_any_call() const { return is_call() || is_deferred_call(); }
   constexpr bool can_eager_deopt() const {
-    return kAttachedDeoptInfoBits::decode(bitfield_) ==
-           AttachedDeoptInfo::kEager;
+    AttachedDeoptInfo info = kAttachedDeoptInfoBits::decode(bitfield_);
+    return info == AttachedDeoptInfo::kEager ||
+           info == AttachedDeoptInfo::kEagerAndLazy;
   }
   constexpr bool can_lazy_deopt() const {
-    return kAttachedDeoptInfoBits::decode(bitfield_) ==
-           AttachedDeoptInfo::kLazy;
+    AttachedDeoptInfo info = kAttachedDeoptInfoBits::decode(bitfield_);
+    return info == AttachedDeoptInfo::kLazy ||
+           info == AttachedDeoptInfo::kEagerAndLazy;
   }
   constexpr bool is_deopt_checkpoint() const {
     return kAttachedDeoptInfoBits::decode(bitfield_) ==
            AttachedDeoptInfo::kCheckpoint;
+  }
+  constexpr bool has_eager_deopt_info() const {
+    return can_eager_deopt() || is_deopt_checkpoint();
   }
   constexpr bool can_deopt() const {
     return can_eager_deopt() || can_lazy_deopt();
@@ -1624,6 +1299,10 @@ class OpProperties {
     return OpProperties(
         kValueRepresentationBits::encode(ValueRepresentation::kIntPtr));
   }
+  static constexpr OpProperties RawPtr() {
+    return OpProperties(
+        kValueRepresentationBits::encode(ValueRepresentation::kRawPtr));
+  }
   static constexpr OpProperties TrustedPointer() {
     return OpProperties(
         kValueRepresentationBits::encode(ValueRepresentation::kTagged));
@@ -1670,16 +1349,22 @@ class OpProperties {
   }
 
  private:
-  enum class AttachedDeoptInfo { kNone, kEager, kLazy, kCheckpoint };
+  enum class AttachedDeoptInfo {
+    kNone,
+    kEager,
+    kLazy,
+    kEagerAndLazy,
+    kCheckpoint
+  };
   using kIsCallBit = base::BitField<bool, 0, 1>;
-  using kAttachedDeoptInfoBits = kIsCallBit::Next<AttachedDeoptInfo, 2>;
+  using kAttachedDeoptInfoBits = kIsCallBit::Next<AttachedDeoptInfo, 3>;
   using kCanThrowBit = kAttachedDeoptInfoBits::Next<bool, 1>;
   using kCanReadBit = kCanThrowBit::Next<bool, 1>;
   using kCanWriteBit = kCanReadBit::Next<bool, 1>;
   using kCanAllocateBit = kCanWriteBit::Next<bool, 1>;
   using kNotIdempotentBit = kCanAllocateBit::Next<bool, 1>;
   using kValueRepresentationBits =
-      kNotIdempotentBit::Next<ValueRepresentation, 3>;
+      kNotIdempotentBit::Next<ValueRepresentation, 4>;
   using kIsConversionBit = kValueRepresentationBits::Next<bool, 1>;
   using kNeedsRegisterSnapshotBit = kIsConversionBit::Next<bool, 1>;
 
@@ -1775,7 +1460,7 @@ class DeoptFrame {
 
   struct InterpretedFrameData {
     const MaglevCompilationUnit& unit;
-    const CompactInterpreterFrameState* frame_state;
+    CompactInterpreterFrameState* frame_state;
     ValueNode* closure;
     VirtualObject* last_virtual_object;
     const BytecodeOffset bytecode_position;
@@ -1851,7 +1536,7 @@ class DeoptFrame {
 class InterpretedDeoptFrame : public DeoptFrame {
  public:
   InterpretedDeoptFrame(const MaglevCompilationUnit& unit,
-                        const CompactInterpreterFrameState* frame_state,
+                        CompactInterpreterFrameState* frame_state,
                         ValueNode* closure, VirtualObject* last_vo,
                         BytecodeOffset bytecode_position,
                         SourcePosition source_position, DeoptFrame* parent)
@@ -1869,6 +1554,9 @@ class InterpretedDeoptFrame : public DeoptFrame {
   SourcePosition source_position() const { return data().source_position; }
   VirtualObject* last_virtual_object() const {
     return data().last_virtual_object;
+  }
+  void set_last_virtual_object(VirtualObject* last_vobj) {
+    data().last_virtual_object = last_vobj;
   }
 
   int ComputeReturnOffset(interpreter::Register result_location,
@@ -1992,6 +1680,9 @@ class BuiltinContinuationDeoptFrame : public DeoptFrame {
     return data().maybe_js_target.value();
   }
 
+  // Number of parameters in the deopt translation.
+  int translation_height() const;
+
  private:
   BuiltinContinuationFrameData& data() {
     return data_.get<BuiltinContinuationFrameData>();
@@ -2026,6 +1717,7 @@ inline bool DeoptFrame::IsJsFrame() const {
     case FrameType::kInlinedArgumentsFrame:
       return false;
   }
+  UNREACHABLE();
 }
 
 inline const MaglevCompilationUnit& DeoptFrame::GetCompilationUnit() const {
@@ -2039,6 +1731,7 @@ inline const MaglevCompilationUnit& DeoptFrame::GetCompilationUnit() const {
     case DeoptFrame::FrameType::kBuiltinContinuationFrame:
       return parent()->GetCompilationUnit();
   }
+  UNREACHABLE();
 }
 
 inline BytecodeOffset DeoptFrame::GetBytecodeOffset() const {
@@ -2054,6 +1747,7 @@ inline BytecodeOffset DeoptFrame::GetBytecodeOffset() const {
       return Builtins::GetContinuationBytecodeOffset(
           as_builtin_continuation().builtin_id());
   }
+  UNREACHABLE();
 }
 
 inline SourcePosition DeoptFrame::GetSourcePosition() const {
@@ -2069,6 +1763,7 @@ inline SourcePosition DeoptFrame::GetSourcePosition() const {
       DCHECK_NOT_NULL(parent());
       return parent()->GetSourcePosition();
   }
+  UNREACHABLE();
 }
 
 inline compiler::SharedFunctionInfoRef DeoptFrame::GetSharedFunctionInfo()
@@ -2082,12 +1777,16 @@ inline compiler::BytecodeArrayRef DeoptFrame::GetBytecodeArray() const {
 
 class DeoptInfo {
  protected:
-  DeoptInfo(Zone* zone, DeoptFrame* top_frame,
-            compiler::FeedbackSource feedback_to_update);
+  V8_EXPORT_PRIVATE DeoptInfo(Zone* zone, DeoptFrame* top_frame,
+                              compiler::FeedbackSource feedback_to_update);
 
  public:
   DeoptFrame& top_frame() { return *top_frame_; }
   const DeoptFrame& top_frame() const { return *top_frame_; }
+  void set_top_frame(DeoptFrame* frame) {
+    DCHECK_NULL(input_locations_);
+    top_frame_ = frame;
+  }
   const compiler::FeedbackSource& feedback_to_update() const {
     return feedback_to_update_;
   }
@@ -2152,7 +1851,9 @@ class LazyDeoptInfo : public DeoptInfo {
         result_location_(result_location),
         bitfield_(
             DeoptingCallReturnPcField::encode(kUninitializedCallReturnPc) |
-            ResultSizeField::encode(result_size)) {}
+            ResultSizeField::encode(result_size)) {
+    DCHECK(IsConsideredForResultLocation());
+  }
 
   interpreter::Register result_location() const {
     DCHECK(IsConsideredForResultLocation());
@@ -2194,29 +1895,20 @@ class LazyDeoptInfo : public DeoptInfo {
 
   inline void Unwrap();
 
+  std::tuple<DeoptFrame*, interpreter::Register, int> GetFrameForCloning() {
+    return {&top_frame(), result_location_,
+            ResultSizeField::decode(bitfield_)};
+  }
+
  private:
 #ifdef DEBUG
   bool IsConsideredForResultLocation() const {
-    switch (top_frame().type()) {
-      case DeoptFrame::FrameType::kInterpretedFrame:
-        // Interpreted frames obviously need a result location.
-        return true;
-      case DeoptFrame::FrameType::kInlinedArgumentsFrame:
-      case DeoptFrame::FrameType::kConstructInvokeStubFrame:
-        return false;
-      case DeoptFrame::FrameType::kBuiltinContinuationFrame:
-        // Normally if the function is going to be deoptimized then the top
-        // frame should be an interpreted one, except for LazyDeoptContinuation
-        // builtin.
-        switch (top_frame().as_builtin_continuation().builtin_id()) {
-          case Builtin::kGenericLazyDeoptContinuation:
-          case Builtin::kGetIteratorWithFeedbackLazyDeoptContinuation:
-          case Builtin::kCallIteratorWithFeedbackLazyDeoptContinuation:
-            return true;
-          default:
-            return false;
-        }
-    }
+    // Deopt continuation builtins don't consider the result location or size
+    // encoded in the deopt data; they behave like function calls and return
+    // into the accumulator.
+    return top_frame().type() == DeoptFrame::FrameType::kInterpretedFrame ||
+           (result_location_ == interpreter::Register::virtual_accumulator() &&
+            ResultSizeField::decode(bitfield_) == 1);
   }
 #endif  // DEBUG
 
@@ -2242,7 +1934,6 @@ class LazyDeoptInfo : public DeoptInfo {
 
 class ExceptionHandlerInfo {
  public:
-  using List = base::ThreadedList<ExceptionHandlerInfo>;
   enum Mode {
     kNoExceptionHandler = -1,
     kLazyDeopt = -2,
@@ -2288,12 +1979,6 @@ class ExceptionHandlerInfo {
   Label trampoline_entry_;
   int depth_;
   int pc_offset_;
-
-  ExceptionHandlerInfo* next_ = nullptr;
-  ExceptionHandlerInfo** next() { return &next_; }
-
-  friend List;
-  friend base::ThreadedListTraits<ExceptionHandlerInfo>;
 };
 
 // Dummy type for the initial raw allocation.
@@ -2330,16 +2015,16 @@ constexpr const T* ObjectPtrBeforeAddress(const void* address) {
 
 }  // namespace detail
 
-#define DEOPTIMIZE_REASON_FIELD                                             \
- private:                                                                   \
-  using ReasonField =                                                       \
-      NextBitField<DeoptimizeReason, base::bits::WhichPowerOfTwo<size_t>(   \
-                                         base::bits::RoundUpToPowerOfTwo32( \
-                                             kDeoptimizeReasonCount))>;     \
-                                                                            \
- public:                                                                    \
-  DeoptimizeReason deoptimize_reason() const {                              \
-    return ReasonField::decode(bitfield());                                 \
+#define DEOPTIMIZE_REASON_FIELD                                           \
+ private:                                                                 \
+  using ReasonField =                                                     \
+      NextBitField<DeoptimizeReason,                                      \
+                   base::bits::WhichPowerOfTwo<size_t>(                   \
+                       std::bit_ceil<uint32_t>(kDeoptimizeReasonCount))>; \
+                                                                          \
+ public:                                                                  \
+  DeoptimizeReason deoptimize_reason() const {                            \
+    return ReasonField::decode(bitfield());                               \
   }
 
 class KnownNodeAspects;
@@ -2397,6 +2082,52 @@ class NodeBase : public ZoneObject {
     return node;
   }
 
+  template <class Derived>
+  static Derived* CloneRaw(Derived* src, Zone* zone) {
+    static_assert(NodeBase::opcode_of<Derived> != Opcode::kPhi);
+    // TODO(victorgomes): this prefix-size computation is duplicated with
+    // Allocate(); hoist it into a shared helper so the two can't drift apart.
+    constexpr size_t size_before_inputs =
+        ExceptionHandlerInfoSize(Derived::kProperties) +
+        RegisterSnapshotSize(Derived::kProperties) +
+        EagerDeoptInfoSize(Derived::kProperties) +
+        LazyDeoptInfoSize(Derived::kProperties);
+    size_t input_bytes = src->input_count() * sizeof(ValueNode*);
+    size_t size_before_node;
+    if constexpr (Is64()) {
+      size_before_node = size_before_inputs + input_bytes;
+    } else {
+      size_before_node =
+          RoundUp<alignof(Derived)>(size_before_inputs + input_bytes);
+    }
+    const size_t total = size_before_node + sizeof(Derived);
+    intptr_t raw =
+        reinterpret_cast<intptr_t>(zone->Allocate<NodeWithInlineInputs>(total));
+    intptr_t src_lo = reinterpret_cast<intptr_t>(src) - size_before_node;
+    memcpy(reinterpret_cast<void*>(raw), reinterpret_cast<const void*>(src_lo),
+           total);
+    Derived* clone = reinterpret_cast<Derived*>(raw + size_before_node);
+    // The cloned node is not yet attached to a block and has no regalloc
+    // info. Reset the union to a clean state.
+#ifdef DEBUG
+    clone->state_ = kNull;
+#endif
+    clone->owner_ = nullptr;
+    // Inputs have been byte-copied from `src`, so they currently point at
+    // the source's input nodes WITHOUT having added a use to those nodes
+    // for the clone. Zero them so the caller can use set_input(), which
+    // will manage use counts correctly.
+    for (int i = 0; i < clone->input_count(); ++i) {
+      *(clone->input_base() - i) = nullptr;
+    }
+    // For ValueNode clones, the byte copy also duplicates `use_count_`
+    // from the source. Reset it: the clone has no users yet.
+    if constexpr (std::is_base_of_v<ValueNode, Derived>) {
+      clone->reset_use();
+    }
+    return clone;
+  }
+
   // Overwritten by subclasses.
   static constexpr OpProperties kProperties =
       OpProperties::Pure() | OpProperties::TaggedValue();
@@ -2407,6 +2138,11 @@ class NodeBase : public ZoneObject {
   }
   void set_properties(OpProperties properties) {
     bitfield_ = OpPropertiesField::update(bitfield_, properties);
+  }
+
+  constexpr bool is_conversion() const {
+    DCHECK_EQ(properties().is_conversion(), IsConversionNode(opcode()));
+    return properties().is_conversion();
   }
 
   template <class T>
@@ -2466,6 +2202,12 @@ class NodeBase : public ZoneObject {
                                  [&](int i) { return input(i); });
   }
 
+  //  for (ConstInput input : node->inputs()) { ... }
+  auto inputs() const {
+    return std::views::transform(std::views::iota(0, input_count()),
+                                 [&](int i) { return input(i); });
+  }
+
   RegallocNodeInfo* regalloc_info() const {
     DCHECK_EQ(state_, kRegallocInfo);
     return regalloc_info_;
@@ -2512,17 +2254,31 @@ class NodeBase : public ZoneObject {
   // For GDB: Print any Node with `print node->Print()`.
   void Print() const;
 
+  bool IsStructurallyEqualTo(const NodeBase* other) const;
+
   EagerDeoptInfo* eager_deopt_info() {
-    DCHECK(properties().can_eager_deopt() ||
-           properties().is_deopt_checkpoint());
-    DCHECK(!properties().can_lazy_deopt());
+    DCHECK(properties().has_eager_deopt_info());
     return reinterpret_cast<EagerDeoptInfo*>(deopt_info_address());
+  }
+  const EagerDeoptInfo* eager_deopt_info() const {
+    DCHECK(properties().has_eager_deopt_info());
+    return reinterpret_cast<const EagerDeoptInfo*>(deopt_info_address());
   }
 
   LazyDeoptInfo* lazy_deopt_info() {
     DCHECK(properties().can_lazy_deopt());
-    DCHECK(!properties().can_eager_deopt());
-    return reinterpret_cast<LazyDeoptInfo*>(deopt_info_address());
+    size_t offset = properties().has_eager_deopt_info()
+                        ? EagerDeoptInfoSize(properties())
+                        : 0;
+    return reinterpret_cast<LazyDeoptInfo*>(deopt_info_address() + offset);
+  }
+  const LazyDeoptInfo* lazy_deopt_info() const {
+    DCHECK(properties().can_lazy_deopt());
+    size_t offset = properties().has_eager_deopt_info()
+                        ? EagerDeoptInfoSize(properties())
+                        : 0;
+    return reinterpret_cast<const LazyDeoptInfo*>(deopt_info_address() +
+                                                  offset);
   }
 
   const RegisterSnapshot& register_snapshot() const {
@@ -2533,6 +2289,21 @@ class NodeBase : public ZoneObject {
   ExceptionHandlerInfo* exception_handler_info() {
     DCHECK(properties().can_throw());
     return reinterpret_cast<ExceptionHandlerInfo*>(exception_handler_address());
+  }
+  const ExceptionHandlerInfo* exception_handler_info() const {
+    DCHECK(properties().can_throw());
+    return reinterpret_cast<const ExceptionHandlerInfo*>(
+        exception_handler_address());
+  }
+
+  // Returns the catch block this node throws to, or nullptr if it cannot throw
+  // or if it lazy deopts instead of dispatching to a handler.
+  BasicBlock* GetLiveCatchBlock() {
+    if (!properties().can_throw()) return nullptr;
+    ExceptionHandlerInfo* info = exception_handler_info();
+    if (!info->HasExceptionHandler()) return nullptr;
+    if (info->ShouldLazyDeopt()) return nullptr;
+    return info->catch_block();
   }
 
   void set_register_snapshot(RegisterSnapshot snapshot) {
@@ -2560,10 +2331,18 @@ class NodeBase : public ZoneObject {
   void SetEagerDeoptInfo(Zone* zone, DeoptFrame* deopt_frame,
                          compiler::FeedbackSource feedback_to_update =
                              compiler::FeedbackSource()) {
-    DCHECK(properties().can_eager_deopt() ||
-           properties().is_deopt_checkpoint());
+    DCHECK(properties().has_eager_deopt_info());
     new (eager_deopt_info())
         EagerDeoptInfo(zone, deopt_frame, feedback_to_update);
+  }
+
+  void SetLazyDeoptInfo(Zone* zone, DeoptFrame* deopt_frame,
+                        interpreter::Register result_location, int result_size,
+                        compiler::FeedbackSource feedback_to_update =
+                            compiler::FeedbackSource()) {
+    DCHECK(properties().can_lazy_deopt());
+    new (lazy_deopt_info()) LazyDeoptInfo(zone, deopt_frame, result_location,
+                                          result_size, feedback_to_update);
   }
 
   inline void ClearInputs();
@@ -2581,9 +2360,11 @@ class NodeBase : public ZoneObject {
   template <typename NodeT, typename... Args>
   NodeT* OverwriteWith(Args&&... args);
 
-  inline void UnwrapDeoptFrames();
   inline void OverwriteWithIdentityTo(ValueNode* node);
   inline void OverwriteWithReturnValue(ValueNode* node);
+
+  void CheckInputIs(int idx, ValueRepresentation expected) const;
+  void CheckInputIs(int idx, Opcode opcode) const;
 
   auto options() const { return std::tuple{}; }
 
@@ -2692,13 +2473,6 @@ class NodeBase : public ZoneObject {
 
   template <class Derived, typename... Args>
   static Derived* Allocate(Zone* zone, size_t input_count, Args&&... args) {
-    static_assert(
-        !Derived::kProperties.can_eager_deopt() ||
-            !Derived::kProperties.can_lazy_deopt(),
-        "The current deopt info representation, at the end of inputs, requires "
-        "that we cannot have both lazy and eager deopts on a node. If we ever "
-        "need this, we have to update accessors to check node->properties() "
-        "for which deopts are active.");
     constexpr size_t size_before_inputs =
         ExceptionHandlerInfoSize(Derived::kProperties) +
         RegisterSnapshotSize(Derived::kProperties) +
@@ -2744,9 +2518,7 @@ class NodeBase : public ZoneObject {
 
   static constexpr size_t EagerDeoptInfoSize(OpProperties properties) {
     return RoundUp<alignof(ValueNode*)>(
-        (properties.can_eager_deopt() || properties.is_deopt_checkpoint())
-            ? sizeof(EagerDeoptInfo)
-            : 0);
+        (properties.has_eager_deopt_info()) ? sizeof(EagerDeoptInfo) : 0);
   }
 
   static constexpr size_t LazyDeoptInfoSize(OpProperties properties) {
@@ -2757,7 +2529,6 @@ class NodeBase : public ZoneObject {
   // Returns the position of deopt info if it exists, otherwise returns
   // its position as if DeoptInfo size were zero.
   Address deopt_info_address() const {
-    DCHECK(!properties().can_eager_deopt() || !properties().can_lazy_deopt());
     size_t extra =
         EagerDeoptInfoSize(properties()) + LazyDeoptInfoSize(properties());
     return last_input_address() - extra;
@@ -2804,6 +2575,10 @@ constexpr bool NodeBase::Is() const {
 
 // Specialized sub-hierarchy type checks.
 template <>
+constexpr bool NodeBase::Is<Node>() const {
+  return IsNode(opcode());
+}
+template <>
 constexpr bool NodeBase::Is<ValueNode>() const {
   return IsValueNode(opcode());
 }
@@ -2827,9 +2602,6 @@ template <>
 constexpr bool NodeBase::Is<TerminalControlNode>() const {
   return IsTerminalControlNode(opcode());
 }
-
-void CheckValueInputIs(const NodeBase* node, int i,
-                       ValueRepresentation expected);
 
 // The Node class hierarchy contains all non-control nodes.
 class alignas(8) Node : public NodeBase {
@@ -2875,17 +2647,23 @@ class ValueNode : public Node {
   bool is_used() const { return use_count_ > 0; }
   bool unused_inputs_were_visited() const { return use_count_ == -1; }
   void add_use() {
-    // Make sure a saturated use count won't overflow.
-    DCHECK_LT(use_count_, kMaxInt);
+    // Make sure a saturated use count won't overflow. Note that this is a CHECK
+    // rather than a DCHECK: hitting this requires building a huge maglev graph
+    // with a huge amount of deopt, and hitting this in a legitimate graph seems
+    // highly unlikely. If we see this CHECK failing, then we should instead use
+    // a proper saturated counter (like turboshaft::SaturatedUint8).
+    CHECK_LT(use_count_, kMaxInt);
     use_count_++;
   }
   inline void remove_use();
+  void reset_use() { use_count_ = 0; }
   // Avoid revisiting nodes when processing an unused node's inputs, by marking
   // it as visited.
   void mark_unused_inputs_visited() {
     DCHECK_EQ(use_count_, 0);
     use_count_ = -1;
   }
+  void AddDeoptUse(const VirtualObjectList& virtual_objects);
 
   // Used by the register allocator. Only available at the backend.
   void SetHint(compiler::InstructionOperand hint);
@@ -2893,8 +2671,10 @@ class ValueNode : public Node {
   // For constants only.
   void LoadToRegister(MaglevAssembler*, Register) const;
   void LoadToRegister(MaglevAssembler*, DoubleRegister) const;
-  void DoLoadToRegister(MaglevAssembler*, Register) const;
-  void DoLoadToRegister(MaglevAssembler*, DoubleRegister) const;
+  // Whether loading this constant produces an all-zero bit pattern, so that
+  // an architecture with a zero register (MaglevAssembler::HasZeroRegister())
+  // can store that register instead.
+  bool MaterializesToZero() const;
   DirectHandle<Object> Reify(LocalIsolate* isolate) const;
 
   bool has_valid_live_range() const {
@@ -2910,7 +2690,6 @@ class ValueNode : public Node {
   constexpr bool use_double_register() const {
     return IsDoubleRepresentation(properties().value_representation());
   }
-
   constexpr bool is_tagged() const {
     return (properties().value_representation() ==
             ValueRepresentation::kTagged);
@@ -2933,6 +2712,12 @@ class ValueNode : public Node {
   constexpr bool is_float64_or_holey_float64() const {
     return is_float64() || is_holey_float64();
   }
+
+  // Whether the bits of this value could be one of the NaN patterns that
+  // HoleyFloat64 gives a meaning to. Only false if that is provably not the
+  // case, so that whoever writes those bits somewhere they would regain that
+  // meaning (a double array, mainly) can skip canonicalizing them.
+  V8_EXPORT_PRIVATE bool MayBeHoleOrUndefinedNan() const;
 
 #ifdef V8_COMPRESS_POINTERS
   constexpr bool decompresses_tagged_result() const {
@@ -2980,6 +2765,7 @@ class ValueNode : public Node {
       case ValueRepresentation::kUint32:
         return MachineRepresentation::kWord32;
       case ValueRepresentation::kIntPtr:
+      case ValueRepresentation::kRawPtr:
         return MachineType::PointerRepresentation();
       case ValueRepresentation::kFloat64:
         return MachineRepresentation::kFloat64;
@@ -2988,18 +2774,22 @@ class ValueNode : public Node {
       case ValueRepresentation::kNone:
         UNREACHABLE();
     }
+    UNREACHABLE();
   }
-
-  RangeType GetRange() const;
 
   compiler::OptionalHeapObjectRef TryGetConstant(
       compiler::JSHeapBroker* broker);
 
-  NodeType GetStaticType(compiler::JSHeapBroker* broker);
+  V8_EXPORT_PRIVATE NodeType GetStaticType(compiler::JSHeapBroker* broker);
+  V8_EXPORT_PRIVATE Range GetStaticRange() const;
 
   bool StaticTypeIs(compiler::JSHeapBroker* broker, NodeType type) {
     return NodeTypeIs(GetStaticType(broker), type);
   }
+
+  Tribool IsHole(RootIndex hole_index) const;
+  Tribool IsTheHole() const { return IsHole(RootIndex::kTheHoleValue); }
+  Tribool IsTdzHole() const { return IsHole(RootIndex::kTdzHoleValue); }
 
   inline void MaybeRecordUseReprHint(UseRepresentationSet repr);
   inline void MaybeRecordUseReprHint(UseRepresentation repr);
@@ -3007,8 +2797,23 @@ class ValueNode : public Node {
   ValueNode* UnwrapIdentities();
   const ValueNode* UnwrapIdentities() const;
 
+  // Like UnwrapIdentities, but also unwraps phis with a single input (which are
+  // not exception phis or resumable loop phis), since the optimizer replaces
+  // those with their input.
+  // TODO(dmercadier): Remove this if https://crrev.com/c/7117478 ever lands.
+  ValueNode* UnwrapIdentitiesAndPhis();
+
   // Unwrap identities and conversions.
   ValueNode* Unwrap();
+
+  // Like Unwrap, but also unwraps single-input phis (cf.
+  // UnwrapIdentitiesAndPhis).
+  ValueNode* UnwrapForDeopt();
+
+  ValueNode* UnwrapIdentitiesAndUpdateUseCountForDeopt(
+      const VirtualObjectList& virtual_objects);
+  ValueNode* UnwrapAndUpdateUseCountForDeopt(
+      const VirtualObjectList& virtual_objects);
 
   RegallocValueNodeInfo* regalloc_info() const {
     DCHECK_EQ(state_, kRegallocInfo);
@@ -3085,17 +2890,73 @@ inline const ValueNode* ValueNode::UnwrapIdentities() const {
 
 inline ValueNode* ValueNode::Unwrap() {
   ValueNode* node = this;
-  while (node->Is<Identity>() || node->properties().is_conversion()) {
+  while (node->Is<Identity>() || node->Is<ReturnedValue>() ||
+         node->is_conversion()) {
     node = node->input(0).node();
   }
   return node;
 }
 
+// Unwraps identities on the current node and, if unwrapping succeeds,
+// decrements its use-count and increments the use-count of the unwrapped node.
+inline ValueNode* ValueNode::UnwrapIdentitiesAndUpdateUseCountForDeopt(
+    const VirtualObjectList& virtual_objects) {
+  ValueNode* unwrapped = UnwrapIdentities();
+  if (unwrapped != this) {
+    // TODO(dmercadier): instead of a simple `remove_use` here, we could instead
+    // recursively remove uses in VirtualObjects (basically doing the oppositve
+    // of AddDeoptUse).
+    this->remove_use();
+    unwrapped->AddDeoptUse(virtual_objects);
+  }
+  return unwrapped;
+}
+
+// Unwraps the current node and, if unwrapping succeeds, decrements its
+// use-count and increments the use-count of the unwrapped node.
+inline ValueNode* ValueNode::UnwrapAndUpdateUseCountForDeopt(
+    const VirtualObjectList& virtual_objects) {
+  ValueNode* unwrapped = UnwrapForDeopt();
+  if (unwrapped != this) {
+    // TODO(dmercadier): instead of a simple `remove_use` here, we could instead
+    // recursively remove uses in VirtualObjects (basically doing the oppositve
+    // of AddDeoptUse).
+    this->remove_use();
+    unwrapped->AddDeoptUse(virtual_objects);
+  }
+  return unwrapped;
+}
+
+namespace detail {
+template <typename NodeT>
+concept HasOptions = requires(NodeT node) { node.options(); };
+
+template <class... T, size_t... I>
+static void PrintOptionsHelper(std::ostream& os,
+                               const std::tuple<T...>& options,
+                               std::index_sequence<I...>) {
+  os << "[";
+  bool first = true;
+  USE(first);
+  ((first ? (first = false, os << std::get<I>(options))
+          : os << ", " << std::get<I>(options)),
+   ...);
+  os << "]";
+}
+}  // namespace detail
+
 // Mixin for a node with known class (and therefore known opcode and static
 // properties), but possibly unknown numbers of inputs.
-template <typename Base, typename Derived>
-class NodeTMixin : public Base {
+template <typename BaseNode, typename Derived>
+class NodeTMixin : public BaseNode {
  public:
+  // Enable concise base access in derived nodes.
+  using Base = NodeTMixin;
+
+  // Checking that the opcodes of ValueNodes are indeed declared as ValueNodes.
+  static_assert(!std::is_same_v<BaseNode, ValueNode> ||
+                IsValueNode(NodeBase::opcode_of<Derived>));
+
   // Shadowing for static knowledge.
   constexpr Opcode opcode() const { return NodeBase::opcode_of<Derived>; }
   constexpr const OpProperties& properties() const {
@@ -3112,10 +2973,23 @@ class NodeTMixin : public Base {
     return NodeBase::New<Derived>(zone, input_count, std::forward<Args>...);
   }
 
+  void PrintParams(std::ostream& os) const {
+    if constexpr (detail::HasOptions<Derived>) {
+      const auto& options = static_cast<const Derived*>(this)->options();
+      constexpr size_t options_count =
+          std::tuple_size<std::remove_reference_t<decltype(options)>>::value;
+      if (options_count == 0) {
+        return;
+      }
+      detail::PrintOptionsHelper(os, options,
+                                 std::make_index_sequence<options_count>());
+    }
+  }
+
  protected:
   template <typename... Args>
   explicit NodeTMixin(uint64_t bitfield, Args&&... args)
-      : Base(bitfield, std::forward<Args>(args)...) {
+      : BaseNode(bitfield, std::forward<Args>(args)...) {
     DCHECK_EQ(this->NodeBase::opcode(), NodeBase::opcode_of<Derived>);
     DCHECK_EQ(this->NodeBase::properties(), Derived::kProperties);
   }
@@ -3133,15 +3007,19 @@ class ArrayWrapper : public std::array<ValueRepresentation, Size> {
     static_assert(sizeof...(args) == Size);
   }
 };
-struct YouNeedToDefineAnInputTypesArrayInYourDerivedClass {};
+struct YouNeedToDefineAnInputRepresentationsArrayInYourDerivedClass {};
 }  // namespace detail
 
 // Mixin for a node with known class (and therefore known opcode and static
 // properties), and known numbers of inputs.
-template <size_t InputCount, typename Base, typename Derived>
-class FixedInputNodeTMixin : public NodeTMixin<Base, Derived> {
+template <size_t InputCount, typename BaseT, typename Derived>
+class FixedInputNodeTMixin : public NodeTMixin<BaseT, Derived> {
  public:
+  // Enable concise base access in derived nodes.
+  using Base = FixedInputNodeTMixin;
+
   static constexpr size_t kInputCount = InputCount;
+  static constexpr size_t kFixedInputCount = kInputCount;
 
   // Shadowing for static knowledge.
   constexpr bool has_inputs() const { return input_count() > 0; }
@@ -3152,11 +3030,11 @@ class FixedInputNodeTMixin : public NodeTMixin<Base, Derived> {
 
   void VerifyInputs() const {
     if constexpr (kInputCount != 0) {
-      static_assert(
-          std::is_same_v<const InputTypes, decltype(Derived::kInputTypes)>);
-      static_assert(kInputCount == Derived::kInputTypes.size());
+      static_assert(std::is_same_v<const InputRepresentations,
+                                   decltype(Derived::kInputRepresentations)>);
+      static_assert(kInputCount == Derived::kInputRepresentations.size());
       for (int i = 0; i < static_cast<int>(kInputCount); ++i) {
-        CheckValueInputIs(this, i, Derived::kInputTypes[i]);
+        Base::CheckInputIs(i, Derived::kInputRepresentations[i]);
       }
     }
   }
@@ -3164,11 +3042,11 @@ class FixedInputNodeTMixin : public NodeTMixin<Base, Derived> {
 #ifdef V8_COMPRESS_POINTERS
   void MarkTaggedInputsAsDecompressing() {
     if constexpr (kInputCount != 0) {
-      static_assert(
-          std::is_same_v<const InputTypes, decltype(Derived::kInputTypes)>);
-      static_assert(kInputCount == Derived::kInputTypes.size());
+      static_assert(std::is_same_v<const InputRepresentations,
+                                   decltype(Derived::kInputRepresentations)>);
+      static_assert(kInputCount == Derived::kInputRepresentations.size());
       for (int i = 0; i < static_cast<int>(kInputCount); ++i) {
-        if (Derived::kInputTypes[i] == ValueRepresentation::kTagged) {
+        if (Derived::kInputRepresentations[i] == ValueRepresentation::kTagged) {
           ValueNode* input_node = this->input(i).node();
           input_node->SetTaggedResultNeedsDecompress();
         }
@@ -3178,16 +3056,106 @@ class FixedInputNodeTMixin : public NodeTMixin<Base, Derived> {
 #endif
 
  protected:
-  using InputTypes = detail::ArrayWrapper<kInputCount>;
-  static constexpr detail::YouNeedToDefineAnInputTypesArrayInYourDerivedClass
-      kInputTypes = {};
+  using InputRepresentations = detail::ArrayWrapper<kInputCount>;
+  static constexpr detail::
+      YouNeedToDefineAnInputRepresentationsArrayInYourDerivedClass
+          kInputRepresentations = {};
 
   template <typename... Args>
   explicit FixedInputNodeTMixin(uint64_t bitfield, Args&&... args)
-      : NodeTMixin<Base, Derived>(bitfield, std::forward<Args>(args)...) {
+      : NodeTMixin<BaseT, Derived>(bitfield, std::forward<Args>(args)...) {
     DCHECK_EQ(this->NodeBase::input_count(), kInputCount);
   }
 };
+
+template <size_t FixedInputCount, class BaseT, class Derived>
+class VarargsNodeTMixin : public NodeTMixin<BaseT, Derived> {
+ public:
+  // Enable concise base access in derived nodes.
+  using Base = VarargsNodeTMixin;
+
+  static constexpr size_t kFixedInputCount = FixedInputCount;
+
+  // We need enough inputs to have these fixed inputs plus the maximum arguments
+  // to a function call.
+  static_assert(Base::kMaxInputs >= kFixedInputCount + Code::kMaxArguments);
+
+  int num_args() const { return Base::input_count() - kFixedInputCount; }
+
+  Input arg(int i) { return Base::input(i + kFixedInputCount); }
+  void set_arg(int i, ValueNode* node) {
+    Base::set_input(i + kFixedInputCount, node);
+  }
+
+  auto args_from_to(int start, int end) {
+    DCHECK_GE(start, 0);
+    DCHECK_LE(end, num_args());
+    return std::views::transform(std::views::iota(start, end),
+                                 [&](int i) { return arg(i); });
+  }
+
+  auto args() { return args_from_to(0, num_args()); }
+
+  // It assumes all inputs are Tagged, if that's not the case, the Derived class
+  // needs to override this method.
+  void VerifyInputs() const {
+    for (int i = 0; i < Base::input_count(); i++) {
+      Base::CheckInputIs(i, ValueRepresentation::kTagged);
+    }
+  }
+
+#ifdef V8_COMPRESS_POINTERS
+  // It assumes all tagged inputs need decompressing, if that's not the case,
+  // the Derived class needs to override this method.
+  void MarkTaggedInputsAsDecompressing() {
+    for (int i = 0; i < Base::input_count(); i++) {
+      Base::input(i).node()->SetTaggedResultNeedsDecompress();
+    }
+  }
+#endif
+
+ protected:
+  template <typename... Args>
+  explicit VarargsNodeTMixin(uint64_t bitfield, Args&&... args)
+      : NodeTMixin<BaseT, Derived>(bitfield, std::forward<Args>(args)...) {}
+};
+
+#define DEFINE_INPUT_FUNC(name, idx)                          \
+  static_assert(idx <= Base::kFixedInputCount);               \
+  static constexpr int k##name##Index = idx;                  \
+  Input name##Input() { return Base::input(idx); }            \
+  ConstInput name##Input() const { return Base::input(idx); } \
+  bool Is##name##InputConstant() const {                      \
+    return IsConstantNode(Base::input(idx).node()->opcode()); \
+  }
+
+#define MACRO_APPLY_1(F, a) F(a, 0)
+#define MACRO_APPLY_2(F, a, b) F(a, 0) F(b, 1)
+#define MACRO_APPLY_3(F, a, b, c) F(a, 0) F(b, 1) F(c, 2)
+#define MACRO_APPLY_4(F, a, b, c, d) F(a, 0) F(b, 1) F(c, 2) F(d, 3)
+#define MACRO_APPLY_5(F, a, b, c, d, e) F(a, 0) F(b, 1) F(c, 2) F(d, 3) F(e, 4)
+
+#define GET_MACRO(_1, _2, _3, _4, _5, NAME, ...) NAME
+#define SELECT_MACRO(...)                                             \
+  GET_MACRO(__VA_ARGS__, MACRO_APPLY_5, MACRO_APPLY_4, MACRO_APPLY_3, \
+            MACRO_APPLY_2, MACRO_APPLY_1)
+
+#define DECLARE_INPUTS(...) \
+  SELECT_MACRO(__VA_ARGS__)(DEFINE_INPUT_FUNC, __VA_ARGS__)
+
+#define VALUE_REPRESENTATION(x, idx) ValueRepresentation::k##x,
+
+#define DECLARE_INPUT_TYPES(...)                                              \
+  static constexpr typename Base::InputRepresentations kInputRepresentations{ \
+      SELECT_MACRO(__VA_ARGS__)(VALUE_REPRESENTATION, __VA_ARGS__)};
+
+#define DECLARE_UNOP(Type) \
+  DECLARE_INPUTS(Value)    \
+  DECLARE_INPUT_TYPES(Type)
+
+#define DECLARE_BINOP(LeftType, RightType) \
+  DECLARE_INPUTS(Left, Right)              \
+  DECLARE_INPUT_TYPES(LeftType, RightType)
 
 template <class T, class = void>
 struct IsFixedInputNode : public std::false_type {};
@@ -3209,15 +3177,23 @@ template <size_t InputCount, class Derived>
 using FixedInputValueNodeT =
     FixedInputNodeTMixin<InputCount, ValueNodeT<Derived>, Derived>;
 
-class Identity : public FixedInputValueNodeT<1, Identity> {
-  using Base = FixedInputValueNodeT<1, Identity>;
+template <size_t FixedInputCount, class Derived>
+using VarargsNodeT =
+    VarargsNodeTMixin<FixedInputCount, NodeT<Derived>, Derived>;
 
+template <size_t FixedInputCount, class Derived>
+using VarargsValueNodeT =
+    VarargsNodeTMixin<FixedInputCount, ValueNodeT<Derived>, Derived>;
+
+class Identity : public FixedInputValueNodeT<1, Identity> {
  public:
   static constexpr OpProperties kProperties =
       OpProperties::Pure() |
       OpProperties::ForValueRepresentation(ValueRepresentation::kNone);
 
   explicit Identity(uint64_t bitfield) : Base(bitfield) {}
+
+  Range range() const { return input_node(0)->GetStaticRange(); }
 
   void VerifyInputs() const {
     // Identity is valid for all input types.
@@ -3231,106 +3207,204 @@ class Identity : public FixedInputValueNodeT<1, Identity> {
 #endif
   void SetValueLocationConstraints() { UNREACHABLE(); }
   void GenerateCode(MaglevAssembler*, const ProcessingState&) { UNREACHABLE(); }
-  void PrintParams(std::ostream&) const {}
+};
+
+class DeadValue : public FixedInputValueNodeT<0, DeadValue> {
+ public:
+  static constexpr OpProperties kProperties = OpProperties::Pure();
+
+  explicit DeadValue(uint64_t bitfield,
+                     ValueRepresentation repr = ValueRepresentation::kTagged)
+      : Base(bitfield | OpProperties::ForValueRepresentation(repr)) {}
+
+  void SetValueLocationConstraints() { UNREACHABLE(); }
+  void GenerateCode(MaglevAssembler*, const ProcessingState&) { UNREACHABLE(); }
 };
 
 template <class Derived, Operation kOperation>
-class UnaryWithFeedbackNode : public FixedInputValueNodeT<1, Derived> {
+class UnaryWithEmbeddedFeedbackNode : public FixedInputValueNodeT<1, Derived> {
   using Base = FixedInputValueNodeT<1, Derived>;
 
  public:
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_UNOP(Tagged)
 
-  static constexpr int kOperandIndex = 0;
-  Input operand_input() { return Node::input(kOperandIndex); }
-  compiler::FeedbackSource feedback() const { return feedback_; }
+  compiler::EmbeddedFeedbackSource feedback() const { return feedback_; }
 
  protected:
-  explicit UnaryWithFeedbackNode(uint64_t bitfield,
-                                 const compiler::FeedbackSource& feedback)
+  explicit UnaryWithEmbeddedFeedbackNode(
+      uint64_t bitfield, const compiler::EmbeddedFeedbackSource& feedback)
       : Base(bitfield), feedback_(feedback) {}
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
-  const compiler::FeedbackSource feedback_;
+  const compiler::EmbeddedFeedbackSource feedback_;
 };
 
 template <class Derived, Operation kOperation>
-class BinaryWithFeedbackNode : public FixedInputValueNodeT<2, Derived> {
+class BinaryWithEmbeddedFeedbackNode : public FixedInputValueNodeT<2, Derived> {
   using Base = FixedInputValueNodeT<2, Derived>;
 
  public:
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
+  DECLARE_BINOP(Tagged, Tagged)
 
-  static constexpr int kLeftIndex = 0;
-  static constexpr int kRightIndex = 1;
-  Input left_input() { return Node::input(kLeftIndex); }
-  Input right_input() { return Node::input(kRightIndex); }
-  compiler::FeedbackSource feedback() const { return feedback_; }
+  compiler::EmbeddedFeedbackSource feedback() const { return feedback_; }
 
  protected:
-  BinaryWithFeedbackNode(uint64_t bitfield,
-                         const compiler::FeedbackSource& feedback)
+  explicit BinaryWithEmbeddedFeedbackNode(
+      uint64_t bitfield, const compiler::EmbeddedFeedbackSource& feedback)
       : Base(bitfield), feedback_(feedback) {}
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
-  const compiler::FeedbackSource feedback_;
+  const compiler::EmbeddedFeedbackSource feedback_;
 };
 
-#define DEF_OPERATION_WITH_FEEDBACK_NODE(Name, Super, OpName)         \
-  class Name : public Super<Name, Operation::k##OpName> {             \
-    using Base = Super<Name, Operation::k##OpName>;                   \
-                                                                      \
-   public:                                                            \
-    Name(uint64_t bitfield, const compiler::FeedbackSource& feedback) \
-        : Base(bitfield, feedback) {}                                 \
-    int MaxCallStackArgs() const { return 0; }                        \
-    void SetValueLocationConstraints();                               \
-    void GenerateCode(MaglevAssembler*, const ProcessingState&);      \
-    void PrintParams(std::ostream&) const {}                          \
+#define DEF_OPERATION_WITH_EMBEDDED_FEEDBACK_NODE(Name, Super, OpName)        \
+  class Name : public Super<Name, Operation::k##OpName> {                     \
+    using Base = Super<Name, Operation::k##OpName>;                           \
+                                                                              \
+   public:                                                                    \
+    Name(uint64_t bitfield, const compiler::EmbeddedFeedbackSource& feedback) \
+        : Base(bitfield, feedback) {}                                         \
+    int MaxCallStackArgs() const { return 0; }                                \
+    void SetValueLocationConstraints();                                       \
+    void GenerateCode(MaglevAssembler*, const ProcessingState&);              \
   };
 
-#define DEF_UNARY_WITH_FEEDBACK_NODE(Name) \
-  DEF_OPERATION_WITH_FEEDBACK_NODE(Generic##Name, UnaryWithFeedbackNode, Name)
-#define DEF_BINARY_WITH_FEEDBACK_NODE(Name) \
-  DEF_OPERATION_WITH_FEEDBACK_NODE(Generic##Name, BinaryWithFeedbackNode, Name)
+#define DEF_UNARY_WITH_FEEDBACK_NODE(Name)   \
+  DEF_OPERATION_WITH_EMBEDDED_FEEDBACK_NODE( \
+      Generic##Name, UnaryWithEmbeddedFeedbackNode, Name)
+#define DEF_BINARY_WITH_EMBEDDED_FEEDBACK_NODE(Name) \
+  DEF_OPERATION_WITH_EMBEDDED_FEEDBACK_NODE(         \
+      Generic##Name, BinaryWithEmbeddedFeedbackNode, Name)
+
 UNARY_OPERATION_LIST(DEF_UNARY_WITH_FEEDBACK_NODE)
-ARITHMETIC_OPERATION_LIST(DEF_BINARY_WITH_FEEDBACK_NODE)
-COMPARISON_OPERATION_LIST(DEF_BINARY_WITH_FEEDBACK_NODE)
+ARITHMETIC_OPERATION_LIST(DEF_BINARY_WITH_EMBEDDED_FEEDBACK_NODE)
+COMPARISON_OPERATION_LIST(DEF_BINARY_WITH_EMBEDDED_FEEDBACK_NODE)
+
 #undef DEF_UNARY_WITH_FEEDBACK_NODE
-#undef DEF_BINARY_WITH_FEEDBACK_NODE
-#undef DEF_OPERATION_WITH_FEEDBACK_NODE
+#undef DEF_BINARY_WITH_EMBEDDED_FEEDBACK_NODE
+#undef DEF_OPERATION_WITH_EMBEDDED_FEEDBACK_NODE
+
+// Number of bits needed to encode an Operation in a node's bitfield.
+#define COUNT_OPERATION(Name) +1
+inline constexpr int kNumberOfOperations = 0 OPERATION_LIST(COUNT_OPERATION);
+#undef COUNT_OPERATION
+inline constexpr int kOperationBits = 5;
+static_assert(kNumberOfOperations <= (1 << kOperationBits),
+              "Operation must fit in kOperationBits");
+
+// Arbitrary-precision BigInt arithmetic. Calls the BigInt*NoThrow builtins and
+// eager-deopts on the Smi sentinel they return (signalling BigIntTooBig,
+// DivisionByZero, or TerminationRequested), falling back to the interpreter to
+// produce the correct result or exception. Inputs are known BigInt.
+class BigIntBinaryOperation
+    : public FixedInputValueNodeT<2, BigIntBinaryOperation> {
+  using Base = FixedInputValueNodeT<2, BigIntBinaryOperation>;
+
+ public:
+  explicit BigIntBinaryOperation(uint64_t bitfield, Operation operation)
+      : Base(OperationBitField::update(bitfield, operation)) {}
+
+  // Calls the builtin (Call) which allocates the result (CanAllocate). On the
+  // Smi sentinel it either eager-deopts (BigIntTooBig / DivisionByZero,
+  // EagerDeopt) or, for the Mul/Div/Mod TerminationRequested sentinel, raises
+  // TerminateExecution in this frame; the LazyDeopt frame state lets the
+  // termination stack walk summarize this frame. The result is a pure function
+  // of the inputs, so the node stays idempotent and may be CSE'd.
+  static constexpr OpProperties kProperties =
+      OpProperties::Call() | OpProperties::CanAllocate() |
+      OpProperties::EagerDeopt() | OpProperties::LazyDeopt();
+
+  DECLARE_BINOP(Tagged, Tagged)
+
+  constexpr Operation operation() const {
+    return OperationBitField::decode(bitfield());
+  }
+
+  int MaxCallStackArgs() const;
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+
+  auto options() const { return std::tuple{operation()}; }
+  NodeType type() const { return NodeType::kBigInt; }
+
+ private:
+  using OperationBitField = NextBitField<Operation, kOperationBits>;
+};
+
+// Arbitrary-precision BigInt comparison. Calls the BigInt{Equal,LessThan,
+// LessThanOrEqual} builtins, which return a Boolean and cannot throw or deopt.
+// Inputs are known BigInt.
+class BigIntCompare : public FixedInputValueNodeT<2, BigIntCompare> {
+  using Base = FixedInputValueNodeT<2, BigIntCompare>;
+
+ public:
+  explicit BigIntCompare(uint64_t bitfield, Operation operation)
+      : Base(OperationBitField::update(bitfield, operation)) {}
+
+  // Unlike BigIntBinaryOperation, the comparison builtins return a boolean root
+  // (no allocation) and cannot fail (no deopt).
+  static constexpr OpProperties kProperties = OpProperties::Call();
+
+  DECLARE_BINOP(Tagged, Tagged)
+
+  constexpr Operation operation() const {
+    return OperationBitField::decode(bitfield());
+  }
+
+  int MaxCallStackArgs() const;
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+
+  auto options() const { return std::tuple{operation()}; }
+  NodeType type() const { return NodeType::kBoolean; }
+
+ private:
+  using OperationBitField = NextBitField<Operation, kOperationBits>;
+};
+
+// BigInt unary minus. Calls BigIntUnaryMinus, which allocates the negated
+// result but cannot overflow (negation does not change the digit length).
+// Input is known BigInt.
+class BigIntNegate : public FixedInputValueNodeT<1, BigIntNegate> {
+  using Base = FixedInputValueNodeT<1, BigIntNegate>;
+
+ public:
+  explicit BigIntNegate(uint64_t bitfield) : Base(bitfield) {}
+
+  // Allocates the negated result (CanAllocate) but cannot overflow, so unlike
+  // BigIntBinaryOperation it needs no deopt.
+  static constexpr OpProperties kProperties =
+      OpProperties::Call() | OpProperties::CanAllocate();
+
+  DECLARE_UNOP(Tagged)
+
+  int MaxCallStackArgs() const;
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+
+  NodeType type() const { return NodeType::kBigInt; }
+};
 
 template <class Derived, Operation kOperation>
 class Int32BinaryWithOverflowNode : public FixedInputValueNodeT<2, Derived> {
   using Base = FixedInputValueNodeT<2, Derived>;
 
  public:
+  DECLARE_BINOP(Int32, Int32)
+
   static constexpr OpProperties kProperties =
       OpProperties::EagerDeopt() | OpProperties::Int32();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kInt32, ValueRepresentation::kInt32};
-
-  static constexpr int kLeftIndex = 0;
-  static constexpr int kRightIndex = 1;
-  Input left_input() { return Node::input(kLeftIndex); }
-  Input right_input() { return Node::input(kRightIndex); }
 
  protected:
   explicit Int32BinaryWithOverflowNode(uint64_t bitfield) : Base(bitfield) {}
-
-  void PrintParams(std::ostream&) const {}
 };
 
 #define DEF_OPERATION_NODE(Name, Super, OpName)                  \
@@ -3341,7 +3415,6 @@ class Int32BinaryWithOverflowNode : public FixedInputValueNodeT<2, Derived> {
     explicit Name(uint64_t bitfield) : Base(bitfield) {}         \
     void SetValueLocationConstraints();                          \
     void GenerateCode(MaglevAssembler*, const ProcessingState&); \
-    void PrintParams(std::ostream&) const {}                     \
   };
 
 #define DEF_INT32_BINARY_WITH_OVERFLOW_NODE(Name)                            \
@@ -3359,14 +3432,8 @@ class Int32BinaryNode : public FixedInputValueNodeT<2, Derived> {
   using Base = FixedInputValueNodeT<2, Derived>;
 
  public:
+  DECLARE_BINOP(Int32, Int32)
   static constexpr OpProperties kProperties = OpProperties::Int32();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kInt32, ValueRepresentation::kInt32};
-
-  static constexpr int kLeftIndex = 0;
-  static constexpr int kRightIndex = 1;
-  Input left_input() { return Node::input(kLeftIndex); }
-  Input right_input() { return Node::input(kRightIndex); }
 
  protected:
   explicit Int32BinaryNode(uint64_t bitfield) : Base(bitfield) {}
@@ -3387,55 +3454,34 @@ DEF_INT32_BINARY_NODE(ShiftRight)
 
 class Int32MultiplyOverflownBits
     : public FixedInputValueNodeT<2, Int32MultiplyOverflownBits> {
-  using Base = FixedInputValueNodeT<2, Int32MultiplyOverflownBits>;
-
  public:
   explicit Int32MultiplyOverflownBits(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::Int32();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kInt32, ValueRepresentation::kInt32};
-
-  static constexpr int kLeftIndex = 0;
-  static constexpr int kRightIndex = 1;
-  Input left_input() { return Node::input(kLeftIndex); }
-  Input right_input() { return Node::input(kRightIndex); }
+  DECLARE_BINOP(Int32, Int32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class Int32BitwiseNot : public FixedInputValueNodeT<1, Int32BitwiseNot> {
-  using Base = FixedInputValueNodeT<1, Int32BitwiseNot>;
-
  public:
   explicit Int32BitwiseNot(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::Int32();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  static constexpr int kValueIndex = 0;
-  Input value_input() { return Node::input(kValueIndex); }
+  DECLARE_UNOP(Int32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 template <class Derived, Operation kOperation>
 class Int32UnaryWithOverflowNode : public FixedInputValueNodeT<1, Derived> {
   using Base = FixedInputValueNodeT<1, Derived>;
-
  public:
   static constexpr OpProperties kProperties =
       OpProperties::EagerDeopt() | OpProperties::Int32();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  static constexpr int kValueIndex = 0;
-  Input value_input() { return Node::input(kValueIndex); }
+  DECLARE_UNOP(Int32)
 
  protected:
   explicit Int32UnaryWithOverflowNode(uint64_t bitfield) : Base(bitfield) {}
@@ -3456,11 +3502,7 @@ class Int32Unary : public FixedInputValueNodeT<1, Derived> {
 
  public:
   static constexpr OpProperties kProperties = OpProperties::Int32();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  static constexpr int kValueIndex = 0;
-  Input value_input() { return Node::input(kValueIndex); }
+  DECLARE_UNOP(Int32)
 
  protected:
   explicit Int32Unary(uint64_t bitfield) : Base(bitfield) {}
@@ -3473,40 +3515,23 @@ DEF_INT32_NODE(Decrement)
 
 class Int32ShiftRightLogical
     : public FixedInputValueNodeT<2, Int32ShiftRightLogical> {
-  using Base = FixedInputValueNodeT<2, Int32ShiftRightLogical>;
-
  public:
   explicit Int32ShiftRightLogical(uint64_t bitfield) : Base(bitfield) {}
 
   // Unlike the other Int32 nodes, logical right shift returns a Uint32.
   static constexpr OpProperties kProperties = OpProperties::Uint32();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kInt32, ValueRepresentation::kInt32};
-
-  static constexpr int kLeftIndex = 0;
-  static constexpr int kRightIndex = 1;
-  Input left_input() { return Node::input(kLeftIndex); }
-  Input right_input() { return Node::input(kRightIndex); }
+  DECLARE_BINOP(Int32, Int32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class Int32Compare : public FixedInputValueNodeT<2, Int32Compare> {
-  using Base = FixedInputValueNodeT<2, Int32Compare>;
-
  public:
   explicit Int32Compare(uint64_t bitfield, Operation operation)
       : Base(OperationBitField::update(bitfield, operation)) {}
 
-  static constexpr Base::InputTypes kInputTypes{ValueRepresentation::kInt32,
-                                                ValueRepresentation::kInt32};
-
-  static constexpr int kLeftIndex = 0;
-  static constexpr int kRightIndex = 1;
-  Input left_input() { return Node::input(kLeftIndex); }
-  Input right_input() { return Node::input(kRightIndex); }
+  DECLARE_BINOP(Int32, Int32)
 
   constexpr Operation operation() const {
     return OperationBitField::decode(bitfield());
@@ -3514,27 +3539,25 @@ class Int32Compare : public FixedInputValueNodeT<2, Int32Compare> {
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const;
 
   auto options() const { return std::tuple{operation()}; }
   NodeType type() const { return NodeType::kBoolean; }
 
  private:
-  using OperationBitField = NextBitField<Operation, 5>;
+  using OperationBitField = NextBitField<Operation, kOperationBits>;
 };
 
 class Int32ToBoolean : public FixedInputValueNodeT<1, Int32ToBoolean> {
-  using Base = FixedInputValueNodeT<1, Int32ToBoolean>;
-
  public:
   explicit Int32ToBoolean(uint64_t bitfield, bool flip)
       : Base(FlipBitField::update(bitfield, flip)) {}
 
-  static constexpr Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  Input value() { return Node::input(0); }
+  DECLARE_UNOP(Int32)
 
   constexpr bool flip() const { return FlipBitField::decode(bitfield()); }
+  void set_flip(bool value) {
+    set_bitfield(FlipBitField::update(bitfield(), value));
+  }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -3547,15 +3570,11 @@ class Int32ToBoolean : public FixedInputValueNodeT<1, Int32ToBoolean> {
 };
 
 class IntPtrToBoolean : public FixedInputValueNodeT<1, IntPtrToBoolean> {
-  using Base = FixedInputValueNodeT<1, IntPtrToBoolean>;
-
  public:
   explicit IntPtrToBoolean(uint64_t bitfield, bool flip)
       : Base(FlipBitField::update(bitfield, flip)) {}
 
-  static constexpr Base::InputTypes kInputTypes{ValueRepresentation::kIntPtr};
-
-  Input value() { return Node::input(0); }
+  DECLARE_UNOP(IntPtr)
 
   constexpr bool flip() const { return FlipBitField::decode(bitfield()); }
 
@@ -3571,40 +3590,26 @@ class IntPtrToBoolean : public FixedInputValueNodeT<1, IntPtrToBoolean> {
 
 class CheckedSmiIncrement
     : public FixedInputValueNodeT<1, CheckedSmiIncrement> {
-  using Base = FixedInputValueNodeT<1, CheckedSmiIncrement>;
-
  public:
   explicit CheckedSmiIncrement(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  static constexpr int kValueIndex = 0;
-  Input value_input() { return Node::input(kValueIndex); }
+  DECLARE_UNOP(Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class CheckedSmiDecrement
     : public FixedInputValueNodeT<1, CheckedSmiDecrement> {
-  using Base = FixedInputValueNodeT<1, CheckedSmiDecrement>;
-
  public:
   explicit CheckedSmiDecrement(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  static constexpr int kValueIndex = 0;
-  Input value_input() { return Node::input(kValueIndex); }
+  DECLARE_UNOP(Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 template <class Derived, Operation kOperation>
@@ -3613,26 +3618,18 @@ class Float64BinaryNode : public FixedInputValueNodeT<2, Derived> {
 
  public:
   static constexpr OpProperties kProperties = OpProperties::Float64();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kHoleyFloat64, ValueRepresentation::kHoleyFloat64};
+  DECLARE_BINOP(Float64, Float64)
 
-  static constexpr int kLeftIndex = 0;
-  static constexpr int kRightIndex = 1;
-  Input left_input() { return Node::input(kLeftIndex); }
-  Input right_input() { return Node::input(kRightIndex); }
-
-  RangeType range() const { return range_; }
-  void set_range(RangeType r) { range_ = r; }
+  Range range() const { return range_; }
+  void set_range(Range r) { range_ = r; }
 
  protected:
   explicit Float64BinaryNode(uint64_t bitfield) : Base(bitfield) {}
 
-  void PrintParams(std::ostream&) const {}
-
   // TODO(victorgomes): This could be in the KNA for more use-precision.
   // However, for truncation purposes, since it depends on all uses, it is
   // simpler to store this here.
-  RangeType range_ = {};
+  Range range_ = Range::All();
 };
 
 #define DEF_OPERATION_NODE_WITH_CALL(Name, Super, OpName)        \
@@ -3644,7 +3641,6 @@ class Float64BinaryNode : public FixedInputValueNodeT<2, Derived> {
     int MaxCallStackArgs() const;                                \
     void SetValueLocationConstraints();                          \
     void GenerateCode(MaglevAssembler*, const ProcessingState&); \
-    void PrintParams(std::ostream&) const {}                     \
   };
 
 template <class Derived, Operation kOperation>
@@ -3654,18 +3650,30 @@ class Float64BinaryNodeWithCall : public FixedInputValueNodeT<2, Derived> {
  public:
   static constexpr OpProperties kProperties =
       OpProperties::Float64() | OpProperties::Call();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kHoleyFloat64, ValueRepresentation::kHoleyFloat64};
-
-  static constexpr int kLeftIndex = 0;
-  static constexpr int kRightIndex = 1;
-  Input left_input() { return Node::input(kLeftIndex); }
-  Input right_input() { return Node::input(kRightIndex); }
+  DECLARE_BINOP(Float64, Float64)
 
  protected:
   explicit Float64BinaryNodeWithCall(uint64_t bitfield) : Base(bitfield) {}
+};
 
-  void PrintParams(std::ostream&) const {}
+// Many additions can be optimized to Int32 if the result is
+// truncated to 32 bits and the intermediate values stay within the "safe
+// integer" range (where Float64 can represent integers exactly).
+//
+// We use Float64SpeculateSafeAdd to represent an addition where
+// feedback suggests the result will be a safe integer. This node is
+// currently ONLY used to enable Int32 truncations during the truncation pass.
+class Float64SpeculateSafeAdd
+    : public Float64BinaryNode<Float64SpeculateSafeAdd, Operation::kAdd> {
+  using Base = Float64BinaryNode<Float64SpeculateSafeAdd, Operation::kAdd>;
+
+ public:
+  static constexpr OpProperties kProperties =
+      OpProperties::Float64() | OpProperties::EagerDeopt();
+
+  explicit Float64SpeculateSafeAdd(uint64_t bitfield) : Base(bitfield) {}
+  void SetValueLocationConstraints() { UNREACHABLE(); }
+  void GenerateCode(MaglevAssembler*, const ProcessingState&) { UNREACHABLE(); }
 };
 
 #define DEF_FLOAT64_BINARY_NODE(Name) \
@@ -3677,9 +3685,10 @@ DEF_FLOAT64_BINARY_NODE(Subtract)
 DEF_FLOAT64_BINARY_NODE(Multiply)
 DEF_FLOAT64_BINARY_NODE(Divide)
 #if defined(V8_TARGET_ARCH_ARM64) || defined(V8_TARGET_ARCH_ARM) || \
-    defined(V8_TARGET_ARCH_RISCV64)
-// On Arm/Arm64/Riscv64, floating point modulus is implemented with a call to a
-// C++ function, while on x64, it's implemented natively without call.
+    defined(V8_TARGET_ARCH_RISCV64) || defined(V8_TARGET_ARCH_LOONG64)
+// On Arm/Arm64/Riscv64/LoongArch64, floating point modulus is implemented with
+// a call to a C++ function, while on x64, it's implemented natively without
+// call.
 DEF_FLOAT64_BINARY_NODE_WITH_CALL(Modulus)
 #else
 DEF_FLOAT64_BINARY_NODE(Modulus)
@@ -3692,19 +3701,11 @@ DEF_FLOAT64_BINARY_NODE_WITH_CALL(Exponentiate)
 #undef DEF_OPERATION_NODE_WITH_CALL
 
 class Float64Compare : public FixedInputValueNodeT<2, Float64Compare> {
-  using Base = FixedInputValueNodeT<2, Float64Compare>;
-
  public:
   explicit Float64Compare(uint64_t bitfield, Operation operation)
       : Base(OperationBitField::update(bitfield, operation)) {}
 
-  static constexpr Base::InputTypes kInputTypes{ValueRepresentation::kFloat64,
-                                                ValueRepresentation::kFloat64};
-
-  static constexpr int kLeftIndex = 0;
-  static constexpr int kRightIndex = 1;
-  Input left_input() { return Node::input(kLeftIndex); }
-  Input right_input() { return Node::input(kRightIndex); }
+  DECLARE_BINOP(Float64, Float64)
 
   constexpr Operation operation() const {
     return OperationBitField::decode(bitfield());
@@ -3712,28 +3713,39 @@ class Float64Compare : public FixedInputValueNodeT<2, Float64Compare> {
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const;
 
   auto options() const { return std::tuple{operation()}; }
   NodeType type() const { return NodeType::kBoolean; }
 
  private:
-  using OperationBitField = NextBitField<Operation, 5>;
+  using OperationBitField = NextBitField<Operation, kOperationBits>;
+};
+
+// https://tc39.es/ecma262/#sec-samevalue restricted to Number inputs: unlike
+// Float64Compare, NaN is same-value as itself and +0 is not same-value as -0.
+class Float64SameValue : public FixedInputValueNodeT<2, Float64SameValue> {
+ public:
+  explicit Float64SameValue(uint64_t bitfield) : Base(bitfield) {}
+
+  DECLARE_BINOP(Float64, Float64)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+
+  NodeType type() const { return NodeType::kBoolean; }
 };
 
 class Float64ToBoolean : public FixedInputValueNodeT<1, Float64ToBoolean> {
-  using Base = FixedInputValueNodeT<1, Float64ToBoolean>;
-
  public:
   explicit Float64ToBoolean(uint64_t bitfield, bool flip)
       : Base(FlipBitField::update(bitfield, flip)) {}
 
-  static constexpr Base::InputTypes kInputTypes{
-      ValueRepresentation::kHoleyFloat64};
-
-  Input value() { return Node::input(0); }
+  DECLARE_UNOP(Float64)
 
   constexpr bool flip() const { return FlipBitField::decode(bitfield()); }
+  void set_flip(bool value) {
+    set_bitfield(FlipBitField::update(bitfield(), value));
+  }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -3746,60 +3758,36 @@ class Float64ToBoolean : public FixedInputValueNodeT<1, Float64ToBoolean> {
 };
 
 class Float64Negate : public FixedInputValueNodeT<1, Float64Negate> {
-  using Base = FixedInputValueNodeT<1, Float64Negate>;
-
  public:
   explicit Float64Negate(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::Float64();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(Float64)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class Float64Min : public FixedInputValueNodeT<2, Float64Min> {
-  using Base = FixedInputValueNodeT<2, Float64Min>;
-
  public:
   explicit Float64Min(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::Float64();
-  static constexpr Base::InputTypes kInputTypes{
-      ValueRepresentation::kHoleyFloat64, ValueRepresentation::kHoleyFloat64};
-
-  static constexpr int kLeftIndex = 0;
-  static constexpr int kRightIndex = 1;
-  Input left_input() { return Node::input(kLeftIndex); }
-  Input right_input() { return Node::input(kRightIndex); }
+  DECLARE_BINOP(Float64, Float64)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class Float64Max : public FixedInputValueNodeT<2, Float64Max> {
-  using Base = FixedInputValueNodeT<2, Float64Max>;
-
  public:
   explicit Float64Max(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::Float64();
-  static constexpr Base::InputTypes kInputTypes{
-      ValueRepresentation::kHoleyFloat64, ValueRepresentation::kHoleyFloat64};
-
-  static constexpr int kLeftIndex = 0;
-  static constexpr int kRightIndex = 1;
-  Input left_input() { return Node::input(kLeftIndex); }
-  Input right_input() { return Node::input(kRightIndex); }
+  DECLARE_BINOP(Float64, Float64)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 #define IEEE_754_UNARY_LIST(V) \
@@ -3824,8 +3812,6 @@ class Float64Max : public FixedInputValueNodeT<2, Float64Max> {
   V(MathTanh, tanh, Tanh)
 class Float64Ieee754Unary
     : public FixedInputValueNodeT<1, Float64Ieee754Unary> {
-  using Base = FixedInputValueNodeT<1, Float64Ieee754Unary>;
-
  public:
   enum class Ieee754Function : uint8_t {
 #define DECL_ENUM(MathName, ExtName, EnumName) k##EnumName,
@@ -3837,10 +3823,7 @@ class Float64Ieee754Unary
 
   static constexpr OpProperties kProperties =
       OpProperties::Float64() | OpProperties::Call();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(Float64)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -3862,8 +3845,6 @@ class Float64Ieee754Unary
 
 class Float64Ieee754Binary
     : public FixedInputValueNodeT<2, Float64Ieee754Binary> {
-  using Base = FixedInputValueNodeT<2, Float64Ieee754Binary>;
-
  public:
   enum class Ieee754Function : uint8_t {
 #define DECL_ENUM(MathName, ExtName, EnumName) k##EnumName,
@@ -3876,11 +3857,7 @@ class Float64Ieee754Binary
 
   static constexpr OpProperties kProperties =
       OpProperties::Float64() | OpProperties::Call();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kHoleyFloat64, ValueRepresentation::kHoleyFloat64};
-
-  Input input_lhs() { return Node::input(0); }
-  Input input_rhs() { return Node::input(1); }
+  DECLARE_BINOP(Float64, Float64)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -3897,16 +3874,11 @@ class Float64Ieee754Binary
 };
 
 class Float64Sqrt : public FixedInputValueNodeT<1, Float64Sqrt> {
-  using Base = FixedInputValueNodeT<1, Float64Sqrt>;
-
  public:
   explicit Float64Sqrt(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::Float64();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(Float64)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -3914,284 +3886,62 @@ class Float64Sqrt : public FixedInputValueNodeT<1, Float64Sqrt> {
 };
 
 class CheckInt32IsSmi : public FixedInputNodeT<1, CheckInt32IsSmi> {
-  using Base = FixedInputNodeT<1, CheckInt32IsSmi>;
-
  public:
   explicit CheckInt32IsSmi(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(Int32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class CheckUint32IsSmi : public FixedInputNodeT<1, CheckUint32IsSmi> {
-  using Base = FixedInputNodeT<1, CheckUint32IsSmi>;
-
  public:
   explicit CheckUint32IsSmi(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kUint32};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(Uint32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class CheckIntPtrIsSmi : public FixedInputNodeT<1, CheckIntPtrIsSmi> {
-  using Base = FixedInputNodeT<1, CheckIntPtrIsSmi>;
-
  public:
   explicit CheckIntPtrIsSmi(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kIntPtr};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(IntPtr)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
+};
+
+class CheckFloat64IsSmi : public FixedInputNodeT<1, CheckFloat64IsSmi> {
+ public:
+  explicit CheckFloat64IsSmi(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
+  DECLARE_UNOP(Float64)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
 };
 
 class CheckHoleyFloat64IsSmi
     : public FixedInputNodeT<1, CheckHoleyFloat64IsSmi> {
-  using Base = FixedInputNodeT<1, CheckHoleyFloat64IsSmi>;
-
  public:
   explicit CheckHoleyFloat64IsSmi(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(HoleyFloat64)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class CheckedSmiTagInt32 : public FixedInputValueNodeT<1, CheckedSmiTagInt32> {
-  using Base = FixedInputValueNodeT<1, CheckedSmiTagInt32>;
-
- public:
-  explicit CheckedSmiTagInt32(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties =
-      OpProperties::EagerDeopt() | OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  Input input() { return Node::input(0); }
-  NodeType type() const { return NodeType::kSmi; }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-// This is a check disguised as a conversion node so we can use it to override
-// untagging conversions.
-// TODO(olivf): Support overriding bigger with smaller instruction so we can use
-// CheckInt32IsSmi instead.
-class CheckedSmiSizedInt32
-    : public FixedInputValueNodeT<1, CheckedSmiSizedInt32> {
-  using Base = FixedInputValueNodeT<1, CheckedSmiSizedInt32>;
-
- public:
-  explicit CheckedSmiSizedInt32(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::EagerDeopt() |
-                                              OpProperties::Int32() |
-                                              OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  Input input() { return Node::input(0); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class CheckedSmiTagUint32
-    : public FixedInputValueNodeT<1, CheckedSmiTagUint32> {
-  using Base = FixedInputValueNodeT<1, CheckedSmiTagUint32>;
-
- public:
-  explicit CheckedSmiTagUint32(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties =
-      OpProperties::EagerDeopt() | OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kUint32};
-
-  Input input() { return Node::input(0); }
-  NodeType type() const { return NodeType::kSmi; }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class CheckedSmiTagIntPtr
-    : public FixedInputValueNodeT<1, CheckedSmiTagIntPtr> {
-  using Base = FixedInputValueNodeT<1, CheckedSmiTagIntPtr>;
-
- public:
-  explicit CheckedSmiTagIntPtr(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties =
-      OpProperties::EagerDeopt() | OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kIntPtr};
-
-  Input input() { return Node::input(0); }
-  NodeType type() const { return NodeType::kSmi; }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-// Input must guarantee to fit in a Smi.
-class UnsafeSmiTagInt32 : public FixedInputValueNodeT<1, UnsafeSmiTagInt32> {
-  using Base = FixedInputValueNodeT<1, UnsafeSmiTagInt32>;
-
- public:
-  explicit UnsafeSmiTagInt32(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  Input input() { return Node::input(0); }
-  NodeType type() const { return NodeType::kSmi; }
-
-#ifdef V8_COMPRESS_POINTERS
-  void MarkTaggedInputsAsDecompressing() {
-    // No tagged inputs.
-  }
-#endif
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-// Input must guarantee to fit in a Smi.
-class UnsafeSmiTagUint32 : public FixedInputValueNodeT<1, UnsafeSmiTagUint32> {
-  using Base = FixedInputValueNodeT<1, UnsafeSmiTagUint32>;
-
- public:
-  explicit UnsafeSmiTagUint32(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kUint32};
-
-  Input input() { return Node::input(0); }
-  NodeType type() const { return NodeType::kSmi; }
-
-#ifdef V8_COMPRESS_POINTERS
-  void MarkTaggedInputsAsDecompressing() {
-    // No tagged inputs.
-  }
-#endif
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-// Input must guarantee to fit in a Smi.
-class UnsafeSmiTagIntPtr : public FixedInputValueNodeT<1, UnsafeSmiTagIntPtr> {
-  using Base = FixedInputValueNodeT<1, UnsafeSmiTagIntPtr>;
-
- public:
-  explicit UnsafeSmiTagIntPtr(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kIntPtr};
-
-  Input input() { return Node::input(0); }
-  NodeType type() const { return NodeType::kSmi; }
-
-#ifdef V8_COMPRESS_POINTERS
-  void MarkTaggedInputsAsDecompressing() {
-    // No tagged inputs.
-  }
-#endif
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class CheckedSmiUntag : public FixedInputValueNodeT<1, CheckedSmiUntag> {
-  using Base = FixedInputValueNodeT<1, CheckedSmiUntag>;
-
- public:
-  explicit CheckedSmiUntag(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::EagerDeopt() |
-                                              OpProperties::Int32() |
-                                              OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input input() { return Node::input(0); }
-
-#ifdef V8_COMPRESS_POINTERS
-  void MarkTaggedInputsAsDecompressing() {
-    // Don't need to decompress to untag.
-  }
-#endif
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class UnsafeSmiUntag : public FixedInputValueNodeT<1, UnsafeSmiUntag> {
-  using Base = FixedInputValueNodeT<1, UnsafeSmiUntag>;
-
- public:
-  explicit UnsafeSmiUntag(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties =
-      OpProperties::Int32() | OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input input() { return Node::input(0); }
-
-#ifdef V8_COMPRESS_POINTERS
-  void MarkTaggedInputsAsDecompressing() {
-    // Don't need to decompress to untag.
-  }
-#endif
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class Int32Constant : public FixedInputValueNodeT<0, Int32Constant> {
-  using Base = FixedInputValueNodeT<0, Int32Constant>;
-
  public:
   using OutputRegister = Register;
 
@@ -4201,6 +3951,7 @@ class Int32Constant : public FixedInputValueNodeT<0, Int32Constant> {
   static constexpr OpProperties kProperties = OpProperties::Int32();
 
   int32_t value() const { return value_; }
+  Range range() const { return Range(value_); }
 
   bool ToBoolean(LocalIsolate* local_isolate) const { return value_ != 0; }
 
@@ -4216,8 +3967,6 @@ class Int32Constant : public FixedInputValueNodeT<0, Int32Constant> {
 };
 
 class Uint32Constant : public FixedInputValueNodeT<0, Uint32Constant> {
-  using Base = FixedInputValueNodeT<0, Uint32Constant>;
-
  public:
   using OutputRegister = Register;
 
@@ -4227,6 +3976,7 @@ class Uint32Constant : public FixedInputValueNodeT<0, Uint32Constant> {
   static constexpr OpProperties kProperties = OpProperties::Uint32();
 
   uint32_t value() const { return value_; }
+  Range range() const { return Range(value_); }
 
   bool ToBoolean(LocalIsolate* local_isolate) const { return value_ != 0; }
 
@@ -4242,8 +3992,6 @@ class Uint32Constant : public FixedInputValueNodeT<0, Uint32Constant> {
 };
 
 class IntPtrConstant : public FixedInputValueNodeT<0, IntPtrConstant> {
-  using Base = FixedInputValueNodeT<0, IntPtrConstant>;
-
  public:
   using OutputRegister = Register;
 
@@ -4253,6 +4001,7 @@ class IntPtrConstant : public FixedInputValueNodeT<0, IntPtrConstant> {
   static constexpr OpProperties kProperties = OpProperties::IntPtr();
 
   intptr_t value() const { return value_; }
+  Range range() const { return Range(value_); }
 
   bool ToBoolean(LocalIsolate* local_isolate) const { return value_ != 0; }
 
@@ -4268,8 +4017,6 @@ class IntPtrConstant : public FixedInputValueNodeT<0, IntPtrConstant> {
 };
 
 class Float64Constant : public FixedInputValueNodeT<0, Float64Constant> {
-  using Base = FixedInputValueNodeT<0, Float64Constant>;
-
  public:
   using OutputRegister = DoubleRegister;
 
@@ -4280,6 +4027,42 @@ class Float64Constant : public FixedInputValueNodeT<0, Float64Constant> {
       : Base(bitfield), value_(Float64::FromBits(bitpattern)) {}
 
   static constexpr OpProperties kProperties = OpProperties::Float64();
+
+  Float64 value() const { return value_; }
+
+  Range range() const {
+    double scalar = value_.get_scalar();
+    if (!IsSafeInteger(scalar)) return Range::All();
+    return Range(scalar);
+  }
+
+  bool ToBoolean(LocalIsolate* local_isolate) const {
+    return value_.get_scalar() != 0.0 && !value_.is_nan();
+  }
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+  void PrintParams(std::ostream&) const;
+
+  void DoLoadToRegister(MaglevAssembler*, OutputRegister) const;
+  DirectHandle<Object> DoReify(LocalIsolate* isolate) const;
+
+ private:
+  const Float64 value_;
+};
+
+class HoleyFloat64Constant
+    : public FixedInputValueNodeT<0, HoleyFloat64Constant> {
+ public:
+  using OutputRegister = DoubleRegister;
+
+  explicit HoleyFloat64Constant(uint64_t bitfield, Float64 value)
+      : Base(bitfield), value_(value) {}
+
+  explicit HoleyFloat64Constant(uint64_t bitfield, uint64_t bitpattern)
+      : Base(bitfield), value_(Float64::FromBits(bitpattern)) {}
+
+  static constexpr OpProperties kProperties = OpProperties::HoleyFloat64();
 
   Float64 value() const { return value_; }
 
@@ -4300,568 +4083,124 @@ class Float64Constant : public FixedInputValueNodeT<0, Float64Constant> {
 
 class Int32ToUint8Clamped
     : public FixedInputValueNodeT<1, Int32ToUint8Clamped> {
-  using Base = FixedInputValueNodeT<1, Int32ToUint8Clamped>;
-
  public:
   explicit Int32ToUint8Clamped(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::Int32();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(Int32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class Uint32ToUint8Clamped
     : public FixedInputValueNodeT<1, Uint32ToUint8Clamped> {
-  using Base = FixedInputValueNodeT<1, Uint32ToUint8Clamped>;
-
  public:
   explicit Uint32ToUint8Clamped(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::Int32();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kUint32};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(Uint32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class Float64ToUint8Clamped
     : public FixedInputValueNodeT<1, Float64ToUint8Clamped> {
-  using Base = FixedInputValueNodeT<1, Float64ToUint8Clamped>;
-
  public:
   explicit Float64ToUint8Clamped(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::Int32();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(Float64)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
-class CheckedNumberToUint8Clamped
-    : public FixedInputValueNodeT<1, CheckedNumberToUint8Clamped> {
-  using Base = FixedInputValueNodeT<1, CheckedNumberToUint8Clamped>;
-
+class CheckedNumberOrOddballToUint8Clamped
+    : public FixedInputValueNodeT<1, CheckedNumberOrOddballToUint8Clamped> {
  public:
-  explicit CheckedNumberToUint8Clamped(uint64_t bitfield) : Base(bitfield) {}
+  explicit CheckedNumberOrOddballToUint8Clamped(uint64_t bitfield)
+      : Base(bitfield) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::EagerDeopt() | OpProperties::Int32();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class Int32ToNumber : public FixedInputValueNodeT<1, Int32ToNumber> {
-  using Base = FixedInputValueNodeT<1, Int32ToNumber>;
-
- public:
-  explicit Int32ToNumber(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::CanAllocate() |
-                                              OpProperties::DeferredCall() |
-                                              OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  Input input() { return Node::input(0); }
-  NodeType type() const { return NodeType::kNumber; }
-
-  int MaxCallStackArgs() const { return 0; }
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class Uint32ToNumber : public FixedInputValueNodeT<1, Uint32ToNumber> {
-  using Base = FixedInputValueNodeT<1, Uint32ToNumber>;
-
- public:
-  explicit Uint32ToNumber(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::CanAllocate() |
-                                              OpProperties::DeferredCall() |
-                                              OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kUint32};
-
-  Input input() { return Node::input(0); }
-  NodeType type() const { return NodeType::kNumber; }
-
-  int MaxCallStackArgs() const { return 0; }
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class IntPtrToNumber : public FixedInputValueNodeT<1, IntPtrToNumber> {
-  using Base = FixedInputValueNodeT<1, IntPtrToNumber>;
-
- public:
-  explicit IntPtrToNumber(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::CanAllocate() |
-                                              OpProperties::DeferredCall() |
-                                              OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kIntPtr};
-
-  Input input() { return Node::input(0); }
-  NodeType type() const { return NodeType::kNumber; }
-
-  int MaxCallStackArgs() const { return 0; }
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class Float64ToTagged : public FixedInputValueNodeT<1, Float64ToTagged> {
-  using Base = FixedInputValueNodeT<1, Float64ToTagged>;
-
- public:
-  enum class ConversionMode { kCanonicalizeSmi, kForceHeapNumber };
-  explicit Float64ToTagged(uint64_t bitfield, ConversionMode mode)
-      : Base(ConversionModeBitField::update(bitfield, mode)) {}
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kFloat64};
-
-  static constexpr OpProperties kProperties = OpProperties::CanAllocate() |
-                                              OpProperties::DeferredCall() |
-                                              OpProperties::ConversionNode();
-
-  Input input() { return Node::input(0); }
-  NodeType type() const { return NodeType::kNumber; }
-
-  int MaxCallStackArgs() const { return 0; }
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-
-  void SetMode(ConversionMode mode) {
-    set_bitfield(ConversionModeBitField::update(bitfield(), mode));
-  }
-
-  auto options() const { return std::tuple{conversion_mode()}; }
-
-  ConversionMode conversion_mode() const {
-    return ConversionModeBitField::decode(bitfield());
-  }
-
- private:
-  bool canonicalize_smi() {
-    return ConversionModeBitField::decode(bitfield()) ==
-           ConversionMode::kCanonicalizeSmi;
-  }
-
-  using ConversionModeBitField = NextBitField<ConversionMode, 1>;
-};
-
-// Essentially the same as Float64ToTagged but the result cannot be shared as it
-// will be used as a mutable heap number by a store.
-class Float64ToHeapNumberForField
-    : public FixedInputValueNodeT<1, Float64ToHeapNumberForField> {
-  using Base = FixedInputValueNodeT<1, Float64ToHeapNumberForField>;
-
- public:
-  explicit Float64ToHeapNumberForField(uint64_t bitfield) : Base(bitfield) {}
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kFloat64};
-
-  static constexpr OpProperties kProperties = OpProperties::NotIdempotent() |
-                                              OpProperties::CanAllocate() |
-                                              OpProperties::DeferredCall();
-
-  Input input() { return Node::input(0); }
-
-  int MaxCallStackArgs() const { return 0; }
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class HoleyFloat64ToTagged
-    : public FixedInputValueNodeT<1, HoleyFloat64ToTagged> {
-  using Base = FixedInputValueNodeT<1, HoleyFloat64ToTagged>;
-
- public:
-  enum class ConversionMode { kCanonicalizeSmi, kForceHeapNumber };
-  explicit HoleyFloat64ToTagged(uint64_t bitfield, ConversionMode mode)
-      : Base(ConversionModeBitField::update(bitfield, mode)) {}
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  static constexpr OpProperties kProperties = OpProperties::CanAllocate() |
-                                              OpProperties::DeferredCall() |
-                                              OpProperties::ConversionNode();
-
-  Input input() { return Node::input(0); }
-  NodeType type() const { return NodeType::kNumberOrOddball; }
-
-  int MaxCallStackArgs() const { return 0; }
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-
-  void SetMode(ConversionMode mode) {
-    set_bitfield(ConversionModeBitField::update(bitfield(), mode));
-  }
-
-  auto options() const { return std::tuple{conversion_mode()}; }
-
-  ConversionMode conversion_mode() const {
-    return ConversionModeBitField::decode(bitfield());
-  }
-
- private:
-  bool canonicalize_smi() {
-    return ConversionModeBitField::decode(bitfield()) ==
-           ConversionMode::kCanonicalizeSmi;
-  }
-  using ConversionModeBitField = NextBitField<ConversionMode, 1>;
-};
-
-class CheckedSmiTagFloat64
-    : public FixedInputValueNodeT<1, CheckedSmiTagFloat64> {
-  using Base = FixedInputValueNodeT<1, CheckedSmiTagFloat64>;
-
- public:
-  explicit CheckedSmiTagFloat64(uint64_t bitfield) : Base(bitfield) {}
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  static constexpr OpProperties kProperties =
-      OpProperties::EagerDeopt() | OpProperties::ConversionNode();
-
-  Input input() { return Node::input(0); }
-  NodeType type() const { return NodeType::kSmi; }
-
-  int MaxCallStackArgs() const { return 0; }
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class CheckedInt32ToUint32
-    : public FixedInputValueNodeT<1, CheckedInt32ToUint32> {
-  using Base = FixedInputValueNodeT<1, CheckedInt32ToUint32>;
-
- public:
-  explicit CheckedInt32ToUint32(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::Uint32() |
-                                              OpProperties::ConversionNode() |
-                                              OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  Input input() { return Node::input(0); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class CheckedIntPtrToUint32
-    : public FixedInputValueNodeT<1, CheckedIntPtrToUint32> {
-  using Base = FixedInputValueNodeT<1, CheckedIntPtrToUint32>;
-
- public:
-  explicit CheckedIntPtrToUint32(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::Uint32() |
-                                              OpProperties::ConversionNode() |
-                                              OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kIntPtr};
-
-  Input input() { return Node::input(0); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class UnsafeInt32ToUint32
-    : public FixedInputValueNodeT<1, UnsafeInt32ToUint32> {
-  using Base = FixedInputValueNodeT<1, UnsafeInt32ToUint32>;
-
- public:
-  explicit UnsafeInt32ToUint32(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties =
-      OpProperties::Uint32() | OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  Input input() { return Node::input(0); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class CheckedUint32ToInt32
-    : public FixedInputValueNodeT<1, CheckedUint32ToInt32> {
-  using Base = FixedInputValueNodeT<1, CheckedUint32ToInt32>;
-
- public:
-  explicit CheckedUint32ToInt32(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::Int32() |
-                                              OpProperties::ConversionNode() |
-                                              OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kUint32};
-
-  Input input() { return Node::input(0); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class UnsafeUint32ToInt32
-    : public FixedInputValueNodeT<1, UnsafeUint32ToInt32> {
-  using Base = FixedInputValueNodeT<1, UnsafeUint32ToInt32>;
-
- public:
-  explicit UnsafeUint32ToInt32(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties =
-      OpProperties::Int32() | OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kUint32};
-
-  Input input() { return Node::input(0); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class CheckedIntPtrToInt32
-    : public FixedInputValueNodeT<1, CheckedIntPtrToInt32> {
-  using Base = FixedInputValueNodeT<1, CheckedIntPtrToInt32>;
-
- public:
-  explicit CheckedIntPtrToInt32(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::Int32() |
-                                              OpProperties::ConversionNode() |
-                                              OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kIntPtr};
-
-  Input input() { return Node::input(0); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class ChangeInt32ToFloat64
-    : public FixedInputValueNodeT<1, ChangeInt32ToFloat64> {
-  using Base = FixedInputValueNodeT<1, ChangeInt32ToFloat64>;
-
- public:
-  explicit ChangeInt32ToFloat64(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties =
-      OpProperties::Float64() | OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  Input input() { return Node::input(0); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class ChangeUint32ToFloat64
-    : public FixedInputValueNodeT<1, ChangeUint32ToFloat64> {
-  using Base = FixedInputValueNodeT<1, ChangeUint32ToFloat64>;
-
- public:
-  explicit ChangeUint32ToFloat64(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties =
-      OpProperties::Float64() | OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kUint32};
-
-  Input input() { return Node::input(0); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class ChangeIntPtrToFloat64
-    : public FixedInputValueNodeT<1, ChangeIntPtrToFloat64> {
-  using Base = FixedInputValueNodeT<1, ChangeIntPtrToFloat64>;
-
- public:
-  explicit ChangeIntPtrToFloat64(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties =
-      OpProperties::Float64() | OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kIntPtr};
-
-  Input input() { return Node::input(0); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class CheckedHoleyFloat64ToInt32
-    : public FixedInputValueNodeT<1, CheckedHoleyFloat64ToInt32> {
-  using Base = FixedInputValueNodeT<1, CheckedHoleyFloat64ToInt32>;
-
- public:
-  explicit CheckedHoleyFloat64ToInt32(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::EagerDeopt() |
-                                              OpProperties::Int32() |
-                                              OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input input() { return Node::input(0); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-class UnsafeHoleyFloat64ToInt32
-    : public FixedInputValueNodeT<1, UnsafeHoleyFloat64ToInt32> {
-  using Base = FixedInputValueNodeT<1, UnsafeHoleyFloat64ToInt32>;
-
- public:
-  explicit UnsafeHoleyFloat64ToInt32(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties =
-      OpProperties::Int32() | OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input input() { return Node::input(0); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class Int32AbsWithOverflow
     : public FixedInputValueNodeT<1, Int32AbsWithOverflow> {
-  using Base = FixedInputValueNodeT<1, Int32AbsWithOverflow>;
-
  public:
   static constexpr OpProperties kProperties =
       OpProperties::EagerDeopt() | OpProperties::Int32();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  static constexpr int kValueIndex = 0;
-  Input input() { return Node::input(kValueIndex); }
+  DECLARE_UNOP(Int32)
 
   explicit Int32AbsWithOverflow(uint64_t bitfield) : Base(bitfield) {}
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class Float64Abs : public FixedInputValueNodeT<1, Float64Abs> {
-  using Base = FixedInputValueNodeT<1, Float64Abs>;
-
  public:
   explicit Float64Abs(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::Float64();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(Float64)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class Int32CountLeadingZeros
     : public FixedInputValueNodeT<1, Int32CountLeadingZeros> {
-  using Base = FixedInputValueNodeT<1, Int32CountLeadingZeros>;
-
  public:
   explicit Int32CountLeadingZeros(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::Int32();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(Int32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class TaggedCountLeadingZeros
     : public FixedInputValueNodeT<1, TaggedCountLeadingZeros> {
-  using Base = FixedInputValueNodeT<1, TaggedCountLeadingZeros>;
-
  public:
   explicit TaggedCountLeadingZeros(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::Int32();
-
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class Float64CountLeadingZeros
     : public FixedInputValueNodeT<1, Float64CountLeadingZeros> {
-  using Base = FixedInputValueNodeT<1, Float64CountLeadingZeros>;
-
  public:
   static Builtin continuation() { return Builtin::kMathClz32Continuation; }
 
   explicit Float64CountLeadingZeros(uint64_t bitfield) : Base(bitfield) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
   static constexpr OpProperties kProperties = OpProperties::Int32();
+  DECLARE_UNOP(Float64)
 
-  Input input() { return Node::input(0); }
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
+
+class Float64RoundToFloat32
+    : public FixedInputValueNodeT<1, Float64RoundToFloat32> {
+ public:
+  explicit Float64RoundToFloat32(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr Opcode kOpcode = Opcode::kFloat64RoundToFloat32;
+  static constexpr OpProperties kProperties = OpProperties::Float64();
+  DECLARE_UNOP(Float64)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -4869,10 +4208,8 @@ class Float64CountLeadingZeros
 };
 
 class Float64Round : public FixedInputValueNodeT<1, Float64Round> {
-  using Base = FixedInputValueNodeT<1, Float64Round>;
-
  public:
-  enum class Kind { kFloor, kCeil, kNearest };
+  enum class Kind { kFloor, kCeil, kNearest, kTrunc };
 
   static Builtin continuation(Kind kind) {
     switch (kind) {
@@ -4882,16 +4219,17 @@ class Float64Round : public FixedInputValueNodeT<1, Float64Round> {
         return Builtin::kMathFloorContinuation;
       case Kind::kNearest:
         return Builtin::kMathRoundContinuation;
+      case Kind::kTrunc:
+        return Builtin::kMathTrunc;
     }
+    UNREACHABLE();
   }
 
   Float64Round(uint64_t bitfield, Kind kind) : Base(bitfield), kind_(kind) {}
 
   static constexpr OpProperties kProperties = OpProperties::Float64();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
+  DECLARE_UNOP(Float64)
 
-  Input input() { return Node::input(0); }
   Kind kind() const { return kind_; }
 
   void SetValueLocationConstraints();
@@ -4904,537 +4242,513 @@ class Float64Round : public FixedInputValueNodeT<1, Float64Round> {
   Kind kind_;
 };
 
-class CheckedHoleyFloat64ToUint32
-    : public FixedInputValueNodeT<1, CheckedHoleyFloat64ToUint32> {
-  using Base = FixedInputValueNodeT<1, CheckedHoleyFloat64ToUint32>;
+#define DONT_DECOMPRESS_INPUTS \
+  void MarkTaggedInputsAsDecompressing() {}
 
- public:
-  explicit CheckedHoleyFloat64ToUint32(uint64_t bitfield) : Base(bitfield) {}
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
+#define DEFINE_CONVERSION(name, from_repr, properties, node_type, ...) \
+  class name : public FixedInputValueNodeT<1, name> {                  \
+   public:                                                             \
+    explicit name(uint64_t bitfield) : Base(bitfield) {}               \
+                                                                       \
+    static constexpr OpProperties kProperties =                        \
+        properties | OpProperties::ConversionNode();                   \
+    DECLARE_INPUTS(Value)                                              \
+    DECLARE_INPUT_TYPES(from_repr)                                     \
+    NodeType type() { return NodeType::k##node_type; }                 \
+    __VA_ARGS__                                                        \
+                                                                       \
+    Range range() const { return input_node(0)->GetStaticRange(); }    \
+    int MaxCallStackArgs() const { return 0; }                         \
+    void SetValueLocationConstraints();                                \
+    void GenerateCode(MaglevAssembler*, const ProcessingState&);       \
+  };
 
-  static constexpr OpProperties kProperties = OpProperties::EagerDeopt() |
-                                              OpProperties::Uint32() |
-                                              OpProperties::ConversionNode();
+enum class NumberConversionMode { kCanonicalizeSmi, kForceHeapNumber };
+std::ostream& operator<<(std::ostream& os, NumberConversionMode mode);
 
-  Input input() { return Node::input(0); }
+#define DEFINE_TO_TAGGED(name, from_repr, node_type)                      \
+  class name : public FixedInputValueNodeT<1, name> {                     \
+   public:                                                                \
+    /* TODO(454485895): Consider removing kForceHeapNumber since    */    \
+    /* it is now unused.                                            */    \
+                                                                          \
+    explicit name(uint64_t bitfield, NumberConversionMode mode)           \
+        : Base(ConversionModeBitField::update(bitfield, mode)) {}         \
+                                                                          \
+    static constexpr OpProperties kProperties =                           \
+        OpProperties::CanAllocate() | OpProperties::DeferredCall() |      \
+        OpProperties::ConversionNode();                                   \
+    DECLARE_INPUTS(Value)                                                 \
+    DECLARE_INPUT_TYPES(from_repr)                                        \
+    constexpr NodeType type() const { return NodeType::k##node_type; }    \
+    void SetMode(NumberConversionMode mode) {                             \
+      set_bitfield(ConversionModeBitField::update(bitfield(), mode));     \
+    }                                                                     \
+    NumberConversionMode conversion_mode() const {                        \
+      return ConversionModeBitField::decode(bitfield());                  \
+    }                                                                     \
+                                                                          \
+    Range range() const { return input_node(0)->GetStaticRange(); }       \
+    int MaxCallStackArgs() const { return 0; }                            \
+    void SetValueLocationConstraints();                                   \
+    void GenerateCode(MaglevAssembler*, const ProcessingState&);          \
+    auto options() const { return std::tuple{conversion_mode()}; }        \
+                                                                          \
+   private:                                                               \
+    bool canonicalize_smi() {                                             \
+      return ConversionModeBitField::decode(bitfield()) ==                \
+             NumberConversionMode::kCanonicalizeSmi;                      \
+    }                                                                     \
+    bool force_heap_number() {                                            \
+      return ConversionModeBitField::decode(bitfield()) ==                \
+             NumberConversionMode::kForceHeapNumber;                      \
+    }                                                                     \
+    using ConversionModeBitField = NextBitField<NumberConversionMode, 1>; \
+  };
 
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
+#define DEFINE_PURE_CONV(name, from_repr, to_repr, node_type, ...)        \
+  DEFINE_CONVERSION(name, from_repr, OpProperties ::to_repr(), node_type, \
+                    __VA_ARGS__)
+
+#define DEFINE_CHECKED_CONV(name, from_repr, to_repr, node_type, ...)      \
+  DEFINE_CONVERSION(name, from_repr,                                       \
+                    OpProperties ::to_repr() | OpProperties::EagerDeopt(), \
+                    node_type, __VA_ARGS__)
+
+#define DEFINE_TO_NUMBER(name, from_repr) \
+  DEFINE_CONVERSION(                      \
+      name, from_repr,                    \
+      OpProperties::CanAllocate() | OpProperties::DeferredCall(), Number)
+
+// (NodeName, FromRepr, ToRepr, NodeType)
+DEFINE_PURE_CONV(ChangeInt32ToFloat64, Int32, Float64, Number)
+DEFINE_PURE_CONV(ChangeInt32ToHoleyFloat64, Int32, HoleyFloat64, Number)
+DEFINE_PURE_CONV(ChangeIntPtrToFloat64, IntPtr, Float64, Number)
+DEFINE_PURE_CONV(ChangeUint32ToFloat64, Uint32, Float64, Number)
+DEFINE_PURE_CONV(ChangeUint32ToHoleyFloat64, Uint32, HoleyFloat64, Number)
+DEFINE_PURE_CONV(ChangeFloat64ToHoleyFloat64, Float64, HoleyFloat64, Number)
+DEFINE_PURE_CONV(UnsafeFloat64ToInt32, Float64, Int32, Number)
+DEFINE_PURE_CONV(UnsafeHoleyFloat64ToInt32, HoleyFloat64, Int32, Number)
+DEFINE_PURE_CONV(UnsafeInt32ToUint32, Int32, Uint32, Number)
+DEFINE_PURE_CONV(UnsafeSmiTagInt32, Int32, TaggedValue, Smi)
+DEFINE_PURE_CONV(UnsafeSmiTagFloat64, Float64, TaggedValue, Smi)
+DEFINE_PURE_CONV(UnsafeSmiTagHoleyFloat64, HoleyFloat64, TaggedValue, Smi)
+DEFINE_PURE_CONV(UnsafeSmiTagIntPtr, IntPtr, TaggedValue, Smi)
+DEFINE_PURE_CONV(UnsafeSmiTagUint32, Uint32, TaggedValue, Smi)
+DEFINE_PURE_CONV(UnsafeSmiUntag, Tagged, Int32, Smi, DONT_DECOMPRESS_INPUTS)
+DEFINE_PURE_CONV(UnsafeNumberToFloat64, Tagged, Float64, Number)
+
+DEFINE_CHECKED_CONV(CheckedFloat64ToInt32, Float64, Int32, Number)
+DEFINE_CHECKED_CONV(CheckedFloat64ToUint32, Float64, Uint32, Number)
+DEFINE_CHECKED_CONV(CheckedHoleyFloat64ToInt32, HoleyFloat64, Int32, Number)
+DEFINE_CHECKED_CONV(CheckedHoleyFloat64ToUint32, HoleyFloat64, Uint32, Number)
+DEFINE_CHECKED_CONV(CheckedFloat64ToSmiSizedInt32, Float64, Int32, Smi)
+DEFINE_CHECKED_CONV(CheckedHoleyFloat64ToSmiSizedInt32, HoleyFloat64, Int32,
+                    Smi)
+DEFINE_CHECKED_CONV(CheckedHoleyFloat64ToFloat64, HoleyFloat64, Float64, Number)
+DEFINE_CHECKED_CONV(CheckedInt32ToUint32, Int32, Uint32, Number)
+DEFINE_CHECKED_CONV(CheckedIntPtrToInt32, IntPtr, Int32, Number)
+DEFINE_CHECKED_CONV(CheckedIntPtrToUint32, IntPtr, Uint32, Number)
+DEFINE_CHECKED_CONV(CheckedNumberToInt32, Tagged, Int32, Number)
+DEFINE_CHECKED_CONV(CheckedNumberToFloat64, Tagged, Float64, Number)
+DEFINE_CHECKED_CONV(CheckedSmiTagFloat64, Float64, TaggedValue, Smi)
+DEFINE_CHECKED_CONV(CheckedSmiTagHoleyFloat64, HoleyFloat64, TaggedValue, Smi)
+DEFINE_CHECKED_CONV(CheckedSmiTagInt32, Int32, TaggedValue, Smi)
+DEFINE_CHECKED_CONV(CheckedSmiTagIntPtr, IntPtr, TaggedValue, Smi)
+DEFINE_CHECKED_CONV(CheckedSmiTagUint32, Uint32, TaggedValue, Smi)
+DEFINE_CHECKED_CONV(CheckedSmiUntag, Tagged, Int32, Smi, DONT_DECOMPRESS_INPUTS)
+DEFINE_CHECKED_CONV(CheckedUint32ToInt32, Uint32, Int32, Number)
+
+// TODO(victorgomes): Shouldn't these actually be prefixed by Change?
+DEFINE_TO_NUMBER(IntPtrToNumber, IntPtr)
+DEFINE_TO_NUMBER(Uint32ToNumber, Uint32)
+
+// TODO(victorgomes): Shouldn't Float64ToTagged actually be called
+// Float64ToNumber?
+DEFINE_TO_TAGGED(Float64ToTagged, Float64, Number)
+DEFINE_TO_TAGGED(HoleyFloat64ToTagged, HoleyFloat64, NumberOrOddball)
+DEFINE_TO_TAGGED(Int32ToNumber, Int32, Number)
+
+// CheckedSmiSizedInt32 is a check disguised as a conversion node so we can use
+// it to override untagging conversions.
+// TODO(olivf): Support overriding bigger with smaller instruction so we can use
+// CheckInt32IsSmi instead.
+DEFINE_CHECKED_CONV(CheckedSmiSizedInt32, Int32, Int32, Smi)
+
+#undef DONT_DECOMPRESS_INPUTS
+#undef DEFINE_PURE_CONV
+#undef DEFINE_CHECKED_CONV
+#undef DEFINE_TO_NUMBER
+#undef DEFINE_TO_TAGGED
+#undef DEFINE_CONVERSION
 
 #define DEFINE_TRUNCATE_NODE(name, from_repr, properties)        \
   class name : public FixedInputValueNodeT<1, name> {            \
-    using Base = FixedInputValueNodeT<1, name>;                  \
-                                                                 \
    public:                                                       \
     explicit name(uint64_t bitfield) : Base(bitfield) {}         \
                                                                  \
     static constexpr OpProperties kProperties = properties;      \
-    static constexpr typename Base::InputTypes kInputTypes{      \
-        ValueRepresentation::k##from_repr};                      \
-                                                                 \
-    Input input() { return Node::input(0); }                     \
+    DECLARE_INPUTS(Value)                                        \
+    DECLARE_INPUT_TYPES(from_repr)                               \
                                                                  \
     void SetValueLocationConstraints();                          \
     void GenerateCode(MaglevAssembler*, const ProcessingState&); \
-    void PrintParams(std::ostream&) const {}                     \
   };
 
 DEFINE_TRUNCATE_NODE(TruncateUint32ToInt32, Uint32, OpProperties::Int32())
+DEFINE_TRUNCATE_NODE(TruncateFloat64ToInt32, Float64, OpProperties::Int32())
 DEFINE_TRUNCATE_NODE(TruncateHoleyFloat64ToInt32, HoleyFloat64,
                      OpProperties::Int32())
 #undef DEFINE_TRUNCATE_NODE
 
-template <typename Derived, bool IsConversion>
-class CheckedNumberOrOddballToFloat64T
-    : public FixedInputValueNodeT<1, Derived> {
-  using Base = FixedInputValueNodeT<1, Derived>;
-  using Base::result;
-
+class CheckedNumberOrOddballToFloat64
+    : public FixedInputValueNodeT<1, CheckedNumberOrOddballToFloat64> {
  public:
-  explicit CheckedNumberOrOddballToFloat64T(
-      uint64_t bitfield, TaggedToFloat64ConversionType conversion_type)
-      : Base(TaggedToFloat64ConversionTypeOffset::update(bitfield,
-                                                         conversion_type)) {
-    // Only Number->Float64 can be considered as a conversion, since
-    // Oddball->Float64 is not reversible.
-    DCHECK_EQ(conversion_type == TaggedToFloat64ConversionType::kOnlyNumber,
-              IsConversion);
+  explicit CheckedNumberOrOddballToFloat64(uint64_t bitfield,
+                                           NodeType assumed_input_type)
+      : Base(bitfield), assumed_input_type_(assumed_input_type) {
+    DCHECK(NodeTypeIs(assumed_input_type, NodeType::kNumberOrOddball));
+    // CheckedNumberToFloat64 should be used instead for kNumber.
+    DCHECK(!NodeTypeIs(assumed_input_type, NodeType::kNumber));
   }
 
   static constexpr OpProperties kProperties =
-      OpProperties::EagerDeopt() | OpProperties::Float64() |
-      (IsConversion ? OpProperties::ConversionNode() : OpProperties(0));
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+      OpProperties::EagerDeopt() | OpProperties::Float64();
+  DECLARE_UNOP(Tagged)
 
-  Input input() { return Node::input(0); }
+  // Not a conversion node since it is not reversible.
+  static_assert(!kProperties.is_conversion());
 
-  TaggedToFloat64ConversionType conversion_type() const {
-    return TaggedToFloat64ConversionTypeOffset::decode(Base::bitfield());
-  }
-
+  NodeType assumed_input_type() const { return assumed_input_type_; }
   DeoptimizeReason deoptimize_reason() const {
-    return conversion_type() == TaggedToFloat64ConversionType::kNumberOrBoolean
+    return NodeTypeIs(assumed_input_type(), NodeType::kNumberOrBoolean)
                ? DeoptimizeReason::kNotANumberOrBoolean
                : DeoptimizeReason::kNotANumberOrOddball;
   }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const;
-
-  auto options() const { return std::tuple{conversion_type()}; }
+  auto options() const { return std::tuple{assumed_input_type()}; }
 
  private:
-  using TaggedToFloat64ConversionTypeOffset =
-      Base::template NextBitField<TaggedToFloat64ConversionType, 2>;
-};
-
-class CheckedNumberOrOddballToFloat64
-    : public CheckedNumberOrOddballToFloat64T<CheckedNumberOrOddballToFloat64,
-                                              false> {
-  using Base =
-      CheckedNumberOrOddballToFloat64T<CheckedNumberOrOddballToFloat64, false>;
-
- public:
-  explicit CheckedNumberOrOddballToFloat64(
-      uint64_t bitfield, TaggedToFloat64ConversionType conversion_type)
-      : Base(bitfield, conversion_type) {}
-};
-
-class CheckedNumberToFloat64
-    : public CheckedNumberOrOddballToFloat64T<CheckedNumberToFloat64, true> {
-  using Base = CheckedNumberOrOddballToFloat64T<CheckedNumberToFloat64, true>;
-
- public:
-  explicit CheckedNumberToFloat64(uint64_t bitfield)
-      : Base(bitfield, TaggedToFloat64ConversionType::kOnlyNumber) {}
-
-  auto options() const { return std::tuple{}; }
+  const NodeType assumed_input_type_;
 };
 
 class CheckedNumberOrOddballToHoleyFloat64
     : public FixedInputValueNodeT<1, CheckedNumberOrOddballToHoleyFloat64> {
-  using Base = FixedInputValueNodeT<1, CheckedNumberOrOddballToHoleyFloat64>;
-
  public:
-  explicit CheckedNumberOrOddballToHoleyFloat64(
-      uint64_t bitfield, TaggedToFloat64ConversionType conversion_type,
-      bool silence_number_nans)
-      : Base(TaggedToFloat64SilenceNumberNansOffset::update(
-            TaggedToFloat64ConversionTypeOffset::update(bitfield,
-                                                        conversion_type),
-            silence_number_nans)) {
-    // CheckedNumberToFloat64 should be used instead for kOnlyNumber.
-    DCHECK_NE(conversion_type, TaggedToFloat64ConversionType::kOnlyNumber);
-  }
-
-  static constexpr OpProperties kProperties = OpProperties::EagerDeopt() |
-                                              OpProperties::HoleyFloat64() |
-                                              OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input input() { return Node::input(0); }
-
-  TaggedToFloat64ConversionType conversion_type() const {
-    return TaggedToFloat64ConversionTypeOffset::decode(Base::bitfield());
-  }
-  bool silence_number_nans() const {
-    return TaggedToFloat64SilenceNumberNansOffset::decode(Base::bitfield());
-  }
-
-  DeoptimizeReason deoptimize_reason() const {
-    switch (conversion_type()) {
-      case TaggedToFloat64ConversionType::kOnlyNumber:
-        return DeoptimizeReason::kNotANumber;
-      case TaggedToFloat64ConversionType::kNumberOrBoolean:
-        return DeoptimizeReason::kNotANumberOrBoolean;
-      case TaggedToFloat64ConversionType::kNumberOrUndefined:
-        // TODO(nicohartmann): We could consider a NotANumberOrUndefined reason.
-      case TaggedToFloat64ConversionType::kNumberOrOddball:
-        return DeoptimizeReason::kNotANumberOrOddball;
-    }
-  }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-
-  auto options() const {
-    return std::tuple{conversion_type(), silence_number_nans()};
-  }
-
- private:
-  using TaggedToFloat64ConversionTypeOffset =
-      Base::template NextBitField<TaggedToFloat64ConversionType, 2>;
-  using TaggedToFloat64SilenceNumberNansOffset =
-      TaggedToFloat64ConversionTypeOffset::Next<bool, 1>;
-};
-
-class CheckedNumberToInt32
-    : public FixedInputValueNodeT<1, CheckedNumberToInt32> {
-  using Base = FixedInputValueNodeT<1, CheckedNumberToInt32>;
-
- public:
-  explicit CheckedNumberToInt32(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::EagerDeopt() |
-                                              OpProperties::Int32() |
-                                              OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input input() { return Node::input(0); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
-template <typename Derived, bool IsConversion>
-class UncheckedNumberOrOddballToFloat64T
-    : public FixedInputValueNodeT<1, Derived> {
-  using Base = FixedInputValueNodeT<1, Derived>;
-  using Base::result;
-
- public:
-  explicit UncheckedNumberOrOddballToFloat64T(
-      uint64_t bitfield, TaggedToFloat64ConversionType conversion_type)
-      : Base(TaggedToFloat64ConversionTypeOffset::update(bitfield,
-                                                         conversion_type)) {
-    // Only Number->Float64 can be considered as a conversion, since
-    // Oddball->Float64 is not reversible.
-    DCHECK_EQ(conversion_type == TaggedToFloat64ConversionType::kOnlyNumber,
-              IsConversion);
+  explicit CheckedNumberOrOddballToHoleyFloat64(uint64_t bitfield,
+                                                NodeType assumed_input_type)
+      : Base(bitfield), assumed_input_type_(assumed_input_type) {
+    DCHECK(NodeTypeIs(assumed_input_type, NodeType::kNumberOrOddball));
+    // CheckedNumberToFloat64 should be used instead for kNumber.
+    DCHECK(!NodeTypeIs(assumed_input_type, NodeType::kNumber));
   }
 
   static constexpr OpProperties kProperties =
-      OpProperties::Float64() |
-      (IsConversion ? OpProperties::ConversionNode() : OpProperties(0));
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+      OpProperties::EagerDeopt() | OpProperties::HoleyFloat64();
+  DECLARE_UNOP(Tagged)
 
-  Input input() { return Node::input(0); }
+  NodeType assumed_input_type() const { return assumed_input_type_; }
+
+  DeoptimizeReason deoptimize_reason() const {
+    if (NodeTypeIs(assumed_input_type(), NodeType::kNumberOrBoolean)) {
+      return DeoptimizeReason::kNotANumberOrBoolean;
+    }
+    if (NodeTypeIs(assumed_input_type(), NodeType::kNumberOrUndefined)) {
+      return DeoptimizeReason::kNotANumberOrUndefined;
+    }
+    DCHECK(NodeTypeIs(assumed_input_type(), NodeType::kNumberOrOddball));
+    return DeoptimizeReason::kNotANumberOrOddball;
+  }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const;
 
-  TaggedToFloat64ConversionType conversion_type() const {
-    return TaggedToFloat64ConversionTypeOffset::decode(Base::bitfield());
-  }
-
-  auto options() const { return std::tuple{conversion_type()}; }
+  auto options() const { return std::tuple{assumed_input_type()}; }
 
  private:
-  using TaggedToFloat64ConversionTypeOffset =
-      Base::template NextBitField<TaggedToFloat64ConversionType, 2>;
+  const NodeType assumed_input_type_;
 };
 
-class UncheckedNumberOrOddballToFloat64
-    : public UncheckedNumberOrOddballToFloat64T<
-          UncheckedNumberOrOddballToFloat64, false> {
-  using Base =
-      UncheckedNumberOrOddballToFloat64T<UncheckedNumberOrOddballToFloat64,
-                                         false>;
-
+class UnsafeNumberOrOddballToFloat64
+    : public FixedInputValueNodeT<1, UnsafeNumberOrOddballToFloat64> {
  public:
-  explicit UncheckedNumberOrOddballToFloat64(
-      uint64_t bitfield, TaggedToFloat64ConversionType conversion_type)
-      : Base(bitfield, conversion_type) {
-    // UncheckedNumberToFloat64 should be used instead for kOnlyNumber.
-    DCHECK_NE(conversion_type, TaggedToFloat64ConversionType::kOnlyNumber);
+  explicit UnsafeNumberOrOddballToFloat64(uint64_t bitfield,
+                                          NodeType assumed_input_type)
+      : Base(bitfield), assumed_input_type_(assumed_input_type) {
+    DCHECK(NodeTypeIs(assumed_input_type, NodeType::kNumberOrOddball));
+    // UnsafeNumberToFloat64 should be used instead for kNumber.
+    DCHECK(!NodeTypeIs(assumed_input_type, NodeType::kNumber));
   }
-};
-class UncheckedNumberToFloat64
-    : public UncheckedNumberOrOddballToFloat64T<UncheckedNumberToFloat64,
-                                                true> {
-  using Base =
-      UncheckedNumberOrOddballToFloat64T<UncheckedNumberToFloat64, true>;
 
- public:
-  explicit UncheckedNumberToFloat64(uint64_t bitfield)
-      : Base(bitfield, TaggedToFloat64ConversionType::kOnlyNumber) {}
+  static constexpr OpProperties kProperties = OpProperties::Float64();
+  DECLARE_UNOP(Tagged)
 
-  auto options() const { return std::tuple{}; }
-};
+  // Not a conversion node since it is not reversible.
+  static_assert(!kProperties.is_conversion());
 
-class CheckedHoleyFloat64ToFloat64
-    : public FixedInputValueNodeT<1, CheckedHoleyFloat64ToFloat64> {
-  using Base = FixedInputValueNodeT<1, CheckedHoleyFloat64ToFloat64>;
+  NodeType assumed_input_type() const { return assumed_input_type_; }
 
- public:
-  explicit CheckedHoleyFloat64ToFloat64(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::EagerDeopt() |
-                                              OpProperties::Float64() |
-                                              OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input input() { return Node::input(0); }
-
-  int MaxCallStackArgs() const { return 0; }
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
+  auto options() const { return std::tuple{assumed_input_type()}; }
+
+ private:
+  const NodeType assumed_input_type_;
+};
+
+class UnsafeNumberOrOddballToHoleyFloat64
+    : public FixedInputValueNodeT<1, UnsafeNumberOrOddballToHoleyFloat64> {
+ public:
+  explicit UnsafeNumberOrOddballToHoleyFloat64(uint64_t bitfield,
+                                               NodeType assumed_input_type)
+      : Base(bitfield), assumed_input_type_(assumed_input_type) {
+    DCHECK(NodeTypeIs(assumed_input_type, NodeType::kNumberOrOddball));
+  }
+
+  static constexpr OpProperties kProperties = OpProperties::HoleyFloat64();
+  DECLARE_UNOP(Tagged)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+
+  NodeType assumed_input_type() const { return assumed_input_type_; }
+
+  auto options() const { return std::tuple{assumed_input_type()}; }
+
+ private:
+  const NodeType assumed_input_type_;
 };
 
 class UnsafeHoleyFloat64ToFloat64
     : public FixedInputValueNodeT<1, UnsafeHoleyFloat64ToFloat64> {
-  using Base = FixedInputValueNodeT<1, UnsafeHoleyFloat64ToFloat64>;
-
  public:
   explicit UnsafeHoleyFloat64ToFloat64(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::Float64();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(HoleyFloat64)
 
   int MaxCallStackArgs() const { return 0; }
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
-class HoleyFloat64ToMaybeNanFloat64
-    : public FixedInputValueNodeT<1, HoleyFloat64ToMaybeNanFloat64> {
-  using Base = FixedInputValueNodeT<1, HoleyFloat64ToMaybeNanFloat64>;
-
+class Float64ToSilencedFloat64
+    : public FixedInputValueNodeT<1, Float64ToSilencedFloat64> {
  public:
-  explicit HoleyFloat64ToMaybeNanFloat64(uint64_t bitfield) : Base(bitfield) {}
+  explicit Float64ToSilencedFloat64(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::Float64();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(Float64)
 
   int MaxCallStackArgs() const { return 0; }
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
+
+  auto options() const { return std::tuple{}; }
 };
 
-class HoleyFloat64SilenceNumberNans
-    : public FixedInputValueNodeT<1, HoleyFloat64SilenceNumberNans> {
-  using Base = FixedInputValueNodeT<1, HoleyFloat64SilenceNumberNans>;
-
+class UnsafeFloat64ToHoleyFloat64
+    : public FixedInputValueNodeT<1, UnsafeFloat64ToHoleyFloat64> {
  public:
-  explicit HoleyFloat64SilenceNumberNans(uint64_t bitfield) : Base(bitfield) {}
+  explicit UnsafeFloat64ToHoleyFloat64(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::HoleyFloat64();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(Float64)
 
   int MaxCallStackArgs() const { return 0; }
+  void VerifyInputs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
 
-class Float64ToHoleyFloat64
-    : public FixedInputValueNodeT<1, Float64ToHoleyFloat64> {
-  using Base = FixedInputValueNodeT<1, Float64ToHoleyFloat64>;
-
- public:
-  explicit Float64ToHoleyFloat64(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties =
-      OpProperties::HoleyFloat64() | OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kFloat64};
-
-  Input input() { return Node::input(0); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
+  auto options() const { return std::tuple{}; }
 };
 
 #ifdef V8_ENABLE_UNDEFINED_DOUBLE
-class ConvertHoleNanToUndefinedNan
-    : public FixedInputValueNodeT<1, ConvertHoleNanToUndefinedNan> {
-  using Base = FixedInputValueNodeT<1, ConvertHoleNanToUndefinedNan>;
-
- public:
-  explicit ConvertHoleNanToUndefinedNan(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::HoleyFloat64();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input input() { return Node::input(0); }
-
-  int MaxCallStackArgs() const { return 0; }
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-
 class HoleyFloat64IsUndefinedOrHole
     : public FixedInputValueNodeT<1, HoleyFloat64IsUndefinedOrHole> {
-  using Base = FixedInputValueNodeT<1, HoleyFloat64IsUndefinedOrHole>;
-
  public:
   explicit HoleyFloat64IsUndefinedOrHole(uint64_t bitfield) : Base(bitfield) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(HoleyFloat64)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 #else
 
 class HoleyFloat64IsHole : public FixedInputValueNodeT<1, HoleyFloat64IsHole> {
-  using Base = FixedInputValueNodeT<1, HoleyFloat64IsHole>;
-
  public:
   explicit HoleyFloat64IsHole(uint64_t bitfield) : Base(bitfield) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(HoleyFloat64)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 #endif  // V8_ENABLE_UNDEFINED_DOUBLE
 
 class TruncateUnsafeNumberOrOddballToInt32
     : public FixedInputValueNodeT<1, TruncateUnsafeNumberOrOddballToInt32> {
-  using Base = FixedInputValueNodeT<1, TruncateUnsafeNumberOrOddballToInt32>;
-
  public:
-  explicit TruncateUnsafeNumberOrOddballToInt32(
-      uint64_t bitfield, TaggedToFloat64ConversionType conversion_type)
-      : Base(TaggedToFloat64ConversionTypeOffset::update(bitfield,
-                                                         conversion_type)) {}
+  explicit TruncateUnsafeNumberOrOddballToInt32(uint64_t bitfield,
+                                                NodeType assumed_input_type)
+      : Base(bitfield), assumed_input_type_(assumed_input_type) {
+    DCHECK(NodeTypeIs(assumed_input_type, NodeType::kNumberOrOddball));
+    DCHECK_NE(assumed_input_type, NodeType::kNumberOrUndefined);
+  }
 
   static constexpr OpProperties kProperties = OpProperties::Int32();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const;
 
-  TaggedToFloat64ConversionType conversion_type() const {
-    return TaggedToFloat64ConversionTypeOffset::decode(bitfield());
-  }
+  NodeType assumed_input_type() const { return assumed_input_type_; }
 
-  auto options() const { return std::tuple{conversion_type()}; }
+  auto options() const { return std::tuple{assumed_input_type()}; }
 
  private:
-  using TaggedToFloat64ConversionTypeOffset =
-      NextBitField<TaggedToFloat64ConversionType, 2>;
+  const NodeType assumed_input_type_;
+};
+
+// This node checks that the input is a Number and that it is in the SafeInt
+// range.
+class TruncateCheckedNumberAsSafeIntToInt32
+    : public FixedInputValueNodeT<1, TruncateCheckedNumberAsSafeIntToInt32> {
+ public:
+  explicit TruncateCheckedNumberAsSafeIntToInt32(uint64_t bitfield)
+      : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties =
+      OpProperties::EagerDeopt() | OpProperties::Int32();
+  DECLARE_UNOP(Tagged)
+
+  void SetValueLocationConstraints() { UNREACHABLE(); }
+  void GenerateCode(MaglevAssembler*, const ProcessingState&) { UNREACHABLE(); }
+  void PrintParams(std::ostream&) const {}
+};
+
+// This node assumes the input is a Number and only checks that it is in the
+// SafeInt range.
+class TruncateUnsafeNumberAsSafeIntToInt32
+    : public FixedInputValueNodeT<1, TruncateUnsafeNumberAsSafeIntToInt32> {
+ public:
+  explicit TruncateUnsafeNumberAsSafeIntToInt32(uint64_t bitfield)
+      : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties =
+      OpProperties::EagerDeopt() | OpProperties::Int32();
+  DECLARE_UNOP(Tagged)
+
+  void SetValueLocationConstraints() { UNREACHABLE(); }
+  void GenerateCode(MaglevAssembler*, const ProcessingState&) { UNREACHABLE(); }
+  void PrintParams(std::ostream&) const {}
+};
+
+// This node checks that the input is in the SafeInt range.
+class TruncateFloat64AsSafeIntToInt32
+    : public FixedInputValueNodeT<1, TruncateFloat64AsSafeIntToInt32> {
+ public:
+  explicit TruncateFloat64AsSafeIntToInt32(uint64_t bitfield)
+      : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties =
+      OpProperties::EagerDeopt() | OpProperties::Int32();
+  DECLARE_UNOP(Float64)
+
+  void SetValueLocationConstraints() { UNREACHABLE(); }
+  void GenerateCode(MaglevAssembler*, const ProcessingState&) { UNREACHABLE(); }
+  void PrintParams(std::ostream&) const {}
+};
+
+class TruncateHoleyFloat64AsSafeIntToInt32
+    : public FixedInputValueNodeT<1, TruncateHoleyFloat64AsSafeIntToInt32> {
+ public:
+  explicit TruncateHoleyFloat64AsSafeIntToInt32(uint64_t bitfield)
+      : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties =
+      OpProperties::EagerDeopt() | OpProperties::Int32();
+  DECLARE_UNOP(HoleyFloat64)
+
+  void SetValueLocationConstraints() { UNREACHABLE(); }
+  void GenerateCode(MaglevAssembler*, const ProcessingState&) { UNREACHABLE(); }
+  void PrintParams(std::ostream&) const {}
 };
 
 class TruncateCheckedNumberOrOddballToInt32
     : public FixedInputValueNodeT<1, TruncateCheckedNumberOrOddballToInt32> {
-  using Base = FixedInputValueNodeT<1, TruncateCheckedNumberOrOddballToInt32>;
-
  public:
-  explicit TruncateCheckedNumberOrOddballToInt32(
-      uint64_t bitfield, TaggedToFloat64ConversionType conversion_type)
-      : Base(TaggedToFloat64ConversionTypeOffset::update(bitfield,
-                                                         conversion_type)) {}
+  explicit TruncateCheckedNumberOrOddballToInt32(uint64_t bitfield,
+                                                 NodeType assumed_input_type)
+      : Base(bitfield), assumed_input_type_(assumed_input_type) {
+    DCHECK(NodeTypeIs(assumed_input_type, NodeType::kNumberOrOddball));
+    DCHECK_NE(assumed_input_type, NodeType::kNumberOrUndefined);
+  }
 
   static constexpr OpProperties kProperties =
       OpProperties::EagerDeopt() | OpProperties::Int32();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input input() { return Node::input(0); }
+  DECLARE_UNOP(Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const;
 
-  TaggedToFloat64ConversionType conversion_type() const {
-    return TaggedToFloat64ConversionTypeOffset::decode(bitfield());
-  }
+  NodeType assumed_input_type() const { return assumed_input_type_; }
 
-  auto options() const { return std::tuple{conversion_type()}; }
+  auto options() const { return std::tuple{assumed_input_type()}; }
 
  private:
-  using TaggedToFloat64ConversionTypeOffset =
-      NextBitField<TaggedToFloat64ConversionType, 2>;
+  const NodeType assumed_input_type_;
 };
 
 class LogicalNot : public FixedInputValueNodeT<1, LogicalNot> {
-  using Base = FixedInputValueNodeT<1, LogicalNot>;
-
  public:
   explicit LogicalNot(uint64_t bitfield) : Base(bitfield) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input value() { return Node::input(0); }
+  DECLARE_UNOP(Tagged)
   NodeType type() const { return NodeType::kBoolean; }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class SetPendingMessage : public FixedInputValueNodeT<1, SetPendingMessage> {
-  using Base = FixedInputValueNodeT<1, SetPendingMessage>;
-
  public:
   explicit SetPendingMessage(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanWrite() | OpProperties::CanRead();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input value() { return Node::input(0); }
+  DECLARE_UNOP(Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 enum class CheckType { kCheckHeapObject, kOmitHeapObjectCheck };
-class ToBoolean : public FixedInputValueNodeT<1, ToBoolean> {
-  using Base = FixedInputValueNodeT<1, ToBoolean>;
 
+std::ostream& operator<<(std::ostream& os, CheckType check_type);
+
+class ToBoolean : public FixedInputValueNodeT<1, ToBoolean> {
  public:
   explicit ToBoolean(uint64_t bitfield, CheckType check_type)
       : Base(CheckTypeBitField::update(bitfield, check_type)) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input value() { return Node::input(0); }
+  DECLARE_UNOP(Tagged)
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   auto options() const { return std::tuple{check_type()}; }
   NodeType type() const { return NodeType::kBoolean; }
+
+  void set_check_type(CheckType check_type) {
+    set_bitfield(CheckTypeBitField::update(bitfield(), check_type));
+  }
 
  private:
   using CheckTypeBitField = NextBitField<CheckType, 1>;
@@ -5442,24 +4756,22 @@ class ToBoolean : public FixedInputValueNodeT<1, ToBoolean> {
 
 class ToBooleanLogicalNot
     : public FixedInputValueNodeT<1, ToBooleanLogicalNot> {
-  using Base = FixedInputValueNodeT<1, ToBooleanLogicalNot>;
-
  public:
   explicit ToBooleanLogicalNot(uint64_t bitfield, CheckType check_type)
       : Base(CheckTypeBitField::update(bitfield, check_type)) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input value() { return Node::input(0); }
+  DECLARE_UNOP(Tagged)
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   auto options() const { return std::tuple{check_type()}; }
   NodeType type() const { return NodeType::kBoolean; }
+
+  void set_check_type(CheckType check_type) {
+    set_bitfield(CheckTypeBitField::update(bitfield(), check_type));
+  }
 
  private:
   using CheckTypeBitField = NextBitField<CheckType, 1>;
@@ -5469,26 +4781,19 @@ class ToBooleanLogicalNot
 // objects which are then compared with pointer equality (they will never be
 // equal to a String and they're equal to each other if the pointers are equal).
 enum class StringEqualInputMode { kOnlyStrings, kStringsOrOddballs };
+std::ostream& operator<<(std::ostream& os, const StringEqualInputMode cond);
 class StringEqual : public FixedInputValueNodeT<2, StringEqual> {
-  using Base = FixedInputValueNodeT<2, StringEqual>;
-
  public:
   explicit StringEqual(uint64_t bitfield, StringEqualInputMode input_mode)
       : Base(bitfield), input_mode_(input_mode) {}
   static constexpr OpProperties kProperties = OpProperties::Call() |
                                               OpProperties::LazyDeopt() |
                                               OpProperties::CanAllocate();
-
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
-
-  Input lhs() { return Node::input(0); }
-  Input rhs() { return Node::input(1); }
+  DECLARE_BINOP(Tagged, Tagged)
 
   int MaxCallStackArgs() const { return 0; }
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   StringEqualInputMode input_mode() const { return input_mode_; }
   auto options() const { return std::tuple(input_mode_); }
@@ -5499,16 +4804,10 @@ class StringEqual : public FixedInputValueNodeT<2, StringEqual> {
 };
 
 class TaggedEqual : public FixedInputValueNodeT<2, TaggedEqual> {
-  using Base = FixedInputValueNodeT<2, TaggedEqual>;
-
  public:
   explicit TaggedEqual(uint64_t bitfield) : Base(bitfield) {}
 
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
-
-  Input lhs() { return Node::input(0); }
-  Input rhs() { return Node::input(1); }
+  DECLARE_BINOP(Tagged, Tagged)
   NodeType type() const { return NodeType::kBoolean; }
 
 #ifdef V8_COMPRESS_POINTERS
@@ -5519,20 +4818,13 @@ class TaggedEqual : public FixedInputValueNodeT<2, TaggedEqual> {
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class TaggedNotEqual : public FixedInputValueNodeT<2, TaggedNotEqual> {
-  using Base = FixedInputValueNodeT<2, TaggedNotEqual>;
-
  public:
   explicit TaggedNotEqual(uint64_t bitfield) : Base(bitfield) {}
 
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
-
-  Input lhs() { return Node::input(0); }
-  Input rhs() { return Node::input(1); }
+  DECLARE_BINOP(Tagged, Tagged)
   NodeType type() const { return NodeType::kBoolean; }
 
 #ifdef V8_COMPRESS_POINTERS
@@ -5543,54 +4835,49 @@ class TaggedNotEqual : public FixedInputValueNodeT<2, TaggedNotEqual> {
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class TestInstanceOf : public FixedInputValueNodeT<3, TestInstanceOf> {
-  using Base = FixedInputValueNodeT<3, TestInstanceOf>;
-
  public:
   explicit TestInstanceOf(uint64_t bitfield,
                           const compiler::FeedbackSource& feedback)
       : Base(bitfield), feedback_(feedback) {}
 
   // The implementation currently calls runtime.
-  static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged,
-      ValueRepresentation::kTagged};
+  // Eager deopt frame is attached, since MaglevGraphOptimizer can reduce this
+  // node, and the reduction emits map checks, which can eager deopt.
+  // Unlike generic call nodes like CallBuiltin where attaching eager deopt
+  // frames would be too heavyweight (and are instead handled via
+  // MaglevReducer::CanEagerDeopt), TestInstanceOf is a dedicated opcode where
+  // attaching the frame is cheap and preserves speculative reductions in the
+  // optimizer.
+  static constexpr OpProperties kProperties =
+      OpProperties::EagerDeopt() | OpProperties::JSCall();
+  DECLARE_INPUTS(Context, Object, Callable)
+  DECLARE_INPUT_TYPES(Tagged, Tagged, Tagged)
 
-  Input context() { return input(0); }
-  Input object() { return input(1); }
-  Input callable() { return input(2); }
   const compiler::FeedbackSource& feedback() const { return feedback_; }
   NodeType type() const { return NodeType::kBoolean; }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
  private:
   const compiler::FeedbackSource feedback_;
 };
 
 class TestUndetectable : public FixedInputValueNodeT<1, TestUndetectable> {
-  using Base = FixedInputValueNodeT<1, TestUndetectable>;
-
  public:
   explicit TestUndetectable(uint64_t bitfield, CheckType check_type)
       : Base(CheckTypeBitField::update(bitfield, check_type)) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_UNOP(Tagged)
 
-  Input value() { return Node::input(0); }
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   auto options() const { return std::tuple{check_type()}; }
   NodeType type() const { return NodeType::kBoolean; }
@@ -5600,21 +4887,15 @@ class TestUndetectable : public FixedInputValueNodeT<1, TestUndetectable> {
 };
 
 class TestTypeOf : public FixedInputValueNodeT<1, TestTypeOf> {
-  using Base = FixedInputValueNodeT<1, TestTypeOf>;
-
  public:
   explicit TestTypeOf(uint64_t bitfield,
                       interpreter::TestTypeOfFlags::LiteralFlag literal)
       : Base(bitfield), literal_(literal) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input value() { return Node::input(0); }
+  DECLARE_UNOP(Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const;
 
   auto options() const { return std::tuple{literal_}; }
   NodeType type() const { return NodeType::kBoolean; }
@@ -5626,46 +4907,35 @@ class TestTypeOf : public FixedInputValueNodeT<1, TestTypeOf> {
 };
 
 class ToName : public FixedInputValueNodeT<2, ToName> {
-  using Base = FixedInputValueNodeT<2, ToName>;
-
  public:
   explicit ToName(uint64_t bitfield) : Base(bitfield) {}
 
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
-
-  Input context() { return Node::input(0); }
-  Input value_input() { return Node::input(1); }
+  DECLARE_INPUTS(Context, Value)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   NodeType type() const { return NodeType::kName; }
 };
 
 class ToNumberOrNumeric : public FixedInputValueNodeT<1, ToNumberOrNumeric> {
-  using Base = FixedInputValueNodeT<1, ToNumberOrNumeric>;
-
  public:
   explicit ToNumberOrNumeric(uint64_t bitfield, Object::Conversion mode)
       : Base(bitfield), mode_(mode) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::DeferredCall() | OpProperties::CanCallUserCode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_UNOP(Tagged)
 
-  Input value_input() { return Node::input(0); }
   Object::Conversion mode() const { return mode_; }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   NodeType type() const {
     if (mode() == Object::Conversion::kToNumber) {
@@ -5680,21 +4950,14 @@ class ToNumberOrNumeric : public FixedInputValueNodeT<1, ToNumberOrNumeric> {
 };
 
 class DeleteProperty : public FixedInputValueNodeT<3, DeleteProperty> {
-  using Base = FixedInputValueNodeT<3, DeleteProperty>;
-
  public:
   explicit DeleteProperty(uint64_t bitfield, LanguageMode mode)
       : Base(bitfield), mode_(mode) {}
 
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged,
-      ValueRepresentation::kTagged};
-
-  Input context() { return Node::input(0); }
-  Input object() { return Node::input(1); }
-  Input key() { return Node::input(2); }
+  DECLARE_INPUTS(Context, Object, Key)
+  DECLARE_INPUT_TYPES(Tagged, Tagged, Tagged)
 
   LanguageMode mode() const { return mode_; }
 
@@ -5707,15 +4970,8 @@ class DeleteProperty : public FixedInputValueNodeT<3, DeleteProperty> {
   const LanguageMode mode_;
 };
 
-class GeneratorStore : public NodeT<GeneratorStore> {
-  using Base = NodeT<GeneratorStore>;
-
+class GeneratorStore : public VarargsNodeT<2, GeneratorStore> {
  public:
-  // We assume the context as fixed input.
-  static constexpr int kContextIndex = 0;
-  static constexpr int kGeneratorIndex = 1;
-  static constexpr int kFixedInputCount = 2;
-
   // This ctor is used when for variable input counts.
   // Inputs must be initialized manually.
   GeneratorStore(uint64_t bitfield, ValueNode* context, ValueNode* generator,
@@ -5730,19 +4986,15 @@ class GeneratorStore : public NodeT<GeneratorStore> {
   static constexpr OpProperties kProperties = OpProperties::DeferredCall() |
                                               OpProperties::CanRead() |
                                               OpProperties::CanWrite();
+  DECLARE_INPUTS(Context, Generator)
 
   int suspend_id() const { return suspend_id_; }
   int bytecode_offset() const { return bytecode_offset_; }
 
-  Input context_input() { return input(kContextIndex); }
-  Input generator_input() { return input(kGeneratorIndex); }
-
-  int num_parameters_and_registers() const {
-    return input_count() - kFixedInputCount;
-  }
-  Input parameters_and_registers(int i) { return input(i + kFixedInputCount); }
+  int num_parameters_and_registers() const { return num_args(); }
+  Input parameters_and_registers(int i) { return arg(i); }
   void set_parameters_and_registers(int i, ValueNode* node) {
-    set_input(i + kFixedInputCount, node);
+    set_arg(i, node);
   }
 
   int MaxCallStackArgs() const;
@@ -5756,111 +5008,54 @@ class GeneratorStore : public NodeT<GeneratorStore> {
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
  private:
   const int suspend_id_;
   const int bytecode_offset_;
 };
 
-class TryOnStackReplacement : public FixedInputNodeT<1, TryOnStackReplacement> {
-  using Base = FixedInputNodeT<1, TryOnStackReplacement>;
-
- public:
-  explicit TryOnStackReplacement(uint64_t bitfield, int32_t loop_depth,
-                                 FeedbackSlot feedback_slot,
-                                 BytecodeOffset osr_offset,
-                                 MaglevCompilationUnit* unit)
-      : Base(bitfield),
-        loop_depth_(loop_depth),
-        feedback_slot_(feedback_slot),
-        osr_offset_(osr_offset),
-        unit_(unit) {}
-
-  static constexpr OpProperties kProperties =
-      OpProperties::DeferredCall() | OpProperties::EagerDeopt() |
-      OpProperties::CanAllocate() | OpProperties::NotIdempotent();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input closure() { return Node::input(0); }
-
-  const MaglevCompilationUnit* unit() const { return unit_; }
-
-  int MaxCallStackArgs() const;
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-
- private:
-  // For OSR.
-  const int32_t loop_depth_;
-  const FeedbackSlot feedback_slot_;
-  const BytecodeOffset osr_offset_;
-  MaglevCompilationUnit* const unit_;
-};
-
 class ForInPrepare : public FixedInputValueNodeT<2, ForInPrepare> {
-  using Base = FixedInputValueNodeT<2, ForInPrepare>;
-
  public:
   explicit ForInPrepare(uint64_t bitfield, compiler::FeedbackSource& feedback)
       : Base(bitfield), feedback_(feedback) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::Call() | OpProperties::NotIdempotent();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context, Enumerator)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   compiler::FeedbackSource feedback() const { return feedback_; }
-
-  Input context() { return Node::input(0); }
-  Input enumerator() { return Node::input(1); }
 
   int ReturnCount() const { return 2; }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
  private:
   const compiler::FeedbackSource feedback_;
 };
 
 class ForInNext : public FixedInputValueNodeT<5, ForInNext> {
-  using Base = FixedInputValueNodeT<5, ForInNext>;
-
  public:
   explicit ForInNext(uint64_t bitfield, compiler::FeedbackSource& feedback)
       : Base(bitfield), feedback_(feedback) {}
 
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged,
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged,
-      ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context, Receiver, CacheArray, CacheType, CacheIndex)
+  DECLARE_INPUT_TYPES(Tagged, Tagged, Tagged, Tagged, Tagged)
 
   compiler::FeedbackSource feedback() const { return feedback_; }
-
-  Input context() { return Node::input(0); }
-  Input receiver() { return Node::input(1); }
-  Input cache_array() { return Node::input(2); }
-  Input cache_type() { return Node::input(3); }
-  Input cache_index() { return Node::input(4); }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
  private:
   const compiler::FeedbackSource feedback_;
 };
 
 class GetIterator : public FixedInputValueNodeT<2, GetIterator> {
-  using Base = FixedInputValueNodeT<2, GetIterator>;
-
  public:
   explicit GetIterator(uint64_t bitfield, int load_slot, int call_slot,
                        compiler::FeedbackVectorRef feedback)
@@ -5870,11 +5065,8 @@ class GetIterator : public FixedInputValueNodeT<2, GetIterator> {
         feedback_(feedback.object()) {}
 
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
-
-  Input context() { return input(0); }
-  Input receiver() { return input(1); }
+  DECLARE_INPUTS(Context, Receiver)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   int load_slot() const { return load_slot_; }
   int call_slot() const { return call_slot_; }
@@ -5883,7 +5075,6 @@ class GetIterator : public FixedInputValueNodeT<2, GetIterator> {
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
  private:
   const int load_slot_;
@@ -5893,8 +5084,6 @@ class GetIterator : public FixedInputValueNodeT<2, GetIterator> {
 
 class GetSecondReturnedValue
     : public FixedInputValueNodeT<0, GetSecondReturnedValue> {
-  using Base = FixedInputValueNodeT<0, GetSecondReturnedValue>;
-
  public:
   // TODO(olivf): This is needed because this instruction accesses the raw
   // register content. We should have tuple values instead such that we can
@@ -5904,29 +5093,23 @@ class GetSecondReturnedValue
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class ToObject : public FixedInputValueNodeT<2, ToObject> {
-  using Base = FixedInputValueNodeT<2, ToObject>;
-
  public:
   explicit ToObject(uint64_t bitfield, CheckType check_type)
       : Base(CheckTypeBitField::update(bitfield, check_type)) {}
 
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context, Value)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
-  Input context() { return Node::input(0); }
-  Input value_input() { return Node::input(1); }
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   NodeType type() const { return NodeType::kJSReceiver; }
 
@@ -5935,8 +5118,6 @@ class ToObject : public FixedInputValueNodeT<2, ToObject> {
 };
 
 class ToString : public FixedInputValueNodeT<2, ToString> {
-  using Base = FixedInputValueNodeT<2, ToString>;
-
  public:
   enum ConversionMode { kConvertSymbol, kThrowOnSymbol };
   explicit ToString(uint64_t bitfield, ConversionMode mode)
@@ -5944,11 +5125,9 @@ class ToString : public FixedInputValueNodeT<2, ToString> {
 
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context, Value)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
-  Input context() { return Node::input(0); }
-  Input value_input() { return Node::input(1); }
   ConversionMode mode() const {
     return ConversionModeBitField::decode(bitfield());
   }
@@ -5956,7 +5135,6 @@ class ToString : public FixedInputValueNodeT<2, ToString> {
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   NodeType type() const { return NodeType::kString; }
 
@@ -5964,61 +5142,61 @@ class ToString : public FixedInputValueNodeT<2, ToString> {
   using ConversionModeBitField = NextBitField<ConversionMode, 1>;
 };
 
-class NumberToString : public FixedInputValueNodeT<1, NumberToString> {
-  using Base = FixedInputValueNodeT<1, NumberToString>;
-
- public:
-  explicit NumberToString(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::Call() |
-                                              OpProperties::CanAllocate() |
-                                              OpProperties::LazyDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input value_input() { return Node::input(0); }
-
-  int MaxCallStackArgs() const { return 0; }
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-
-  NodeType type() const { return NodeType::kString; }
-};
+// TODO(victorgomes): This should be CallBuiltin, but we know it cannot have
+// side effects, so maybe we should have speciall CallBuiltin nodes doesn't have
+// the OpProperties::CanCallUserCode().
+#define DECLARE_NUMBER_TO_STRING(Name, Type)                                  \
+  class Name##ToString : public FixedInputValueNodeT<1, Name##ToString> {     \
+   public:                                                                    \
+    explicit Name##ToString(uint64_t bitfield) : Base(bitfield) {}            \
+                                                                              \
+    static constexpr OpProperties kProperties = OpProperties::Call() |        \
+                                                OpProperties::CanAllocate() | \
+                                                OpProperties::LazyDeopt();    \
+    DECLARE_INPUTS(Value)                                                     \
+    DECLARE_INPUT_TYPES(Type)                                                 \
+                                                                              \
+    int MaxCallStackArgs() const { return 0; }                                \
+    void SetValueLocationConstraints();                                       \
+    void GenerateCode(MaglevAssembler*, const ProcessingState&);              \
+                                                                              \
+    NodeType type() const { return NodeType::kString; }                       \
+  };
+DECLARE_NUMBER_TO_STRING(Int32, Int32)
+DECLARE_NUMBER_TO_STRING(Float64, Float64)
+DECLARE_NUMBER_TO_STRING(Smi, Tagged)
+DECLARE_NUMBER_TO_STRING(Number, Tagged)
+#undef DECLARE_NUMBER_TO_STRING
 
 class GeneratorRestoreRegister
     : public FixedInputValueNodeT<2, GeneratorRestoreRegister> {
-  using Base = FixedInputValueNodeT<2, GeneratorRestoreRegister>;
-
  public:
   explicit GeneratorRestoreRegister(uint64_t bitfield, int index)
       : Base(bitfield), index_(index) {}
 
   static constexpr OpProperties kProperties = OpProperties::NotIdempotent();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Array, Stale)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
-  Input array_input() { return input(0); }
-  Input stale_input() { return input(1); }
   int index() const { return index_; }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
  private:
   const int index_;
 };
 
 class InitialValue : public FixedInputValueNodeT<0, InitialValue> {
-  using Base = FixedInputValueNodeT<0, InitialValue>;
-
  public:
-  explicit InitialValue(uint64_t bitfield, interpreter::Register source);
+  explicit InitialValue(uint64_t bitfield, interpreter::Register source,
+                        NodeType type)
+      : Base(bitfield), source_(source), type_(type) {}
 
   interpreter::Register source() const { return source_; }
   uint32_t stack_slot() const;
   static uint32_t stack_slot(uint32_t register_idx);
+  NodeType type() const { return type_; }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -6027,21 +5205,20 @@ class InitialValue : public FixedInputValueNodeT<0, InitialValue> {
   bool is_unused() const { return UnusedField::decode(bitfield()); }
   void mark_unused() { set_bitfield(UnusedField::update(bitfield(), true)); }
 
-  auto options() const { return std::tuple{source()}; }
+  auto options() const { return std::tuple{source(), type()}; }
 
  private:
   const interpreter::Register source_;
+  NodeType type_;
   using UnusedField = NextBitField<bool, 1>;
 };
 
 class RegisterInput : public FixedInputValueNodeT<0, RegisterInput> {
-  using Base = FixedInputValueNodeT<0, RegisterInput>;
-
  public:
   explicit RegisterInput(uint64_t bitfield, Register input)
       : Base(bitfield), input_(input) {}
 
-  Register input() const { return input_; }
+  Register ValueInput() const { return input_; }
 
   static constexpr OpProperties kProperties = OpProperties::NotIdempotent();
 
@@ -6054,8 +5231,6 @@ class RegisterInput : public FixedInputValueNodeT<0, RegisterInput> {
 };
 
 class SmiConstant : public FixedInputValueNodeT<0, SmiConstant> {
-  using Base = FixedInputValueNodeT<0, SmiConstant>;
-
  public:
   using OutputRegister = Register;
 
@@ -6066,6 +5241,7 @@ class SmiConstant : public FixedInputValueNodeT<0, SmiConstant> {
 
   Tagged<Smi> value() const { return value_; }
   NodeType type() const { return NodeType::kSmi; }
+  Range range() const { return Range(value_.value()); }
 
   bool ToBoolean(LocalIsolate* local_isolate) const {
     return value_ != Smi::FromInt(0);
@@ -6084,8 +5260,6 @@ class SmiConstant : public FixedInputValueNodeT<0, SmiConstant> {
 
 class TaggedIndexConstant
     : public FixedInputValueNodeT<0, TaggedIndexConstant> {
-  using Base = FixedInputValueNodeT<0, TaggedIndexConstant>;
-
  public:
   using OutputRegister = Register;
 
@@ -6109,28 +5283,26 @@ class TaggedIndexConstant
   const Tagged<TaggedIndex> value_;
 };
 
-class Constant : public FixedInputValueNodeT<0, Constant> {
-  using Base = FixedInputValueNodeT<0, Constant>;
-
+class HeapConstant : public FixedInputValueNodeT<0, HeapConstant> {
  public:
   using OutputRegister = Register;
 
-  explicit Constant(uint64_t bitfield, compiler::HeapObjectRef object)
+  explicit HeapConstant(uint64_t bitfield, compiler::HeapObjectRef object)
       : Base(bitfield), object_(object) {}
 
   bool ToBoolean(LocalIsolate* local_isolate) const {
     return Object::BooleanValue(*object_.object(), local_isolate);
   }
 
-  bool IsTheHole(compiler::JSHeapBroker* broker) const {
-    return object_.IsTheHole();
-  }
+  bool IsAnyHole() const { return object_.IsAnyHole(); }
+  bool IsTheHole() const { return object_.IsTheHole(); }
+  bool IsTdzHole() const { return object_.IsTdzHole(); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
   void PrintParams(std::ostream&) const;
 
-  compiler::HeapObjectRef object() { return object_; }
+  compiler::HeapObjectRef object() const { return object_; }
 
   void DoLoadToRegister(MaglevAssembler*, OutputRegister) const;
   DirectHandle<Object> DoReify(LocalIsolate* isolate) const;
@@ -6147,13 +5319,24 @@ class Constant : public FixedInputValueNodeT<0, Constant> {
 };
 
 class RootConstant : public FixedInputValueNodeT<0, RootConstant> {
-  using Base = FixedInputValueNodeT<0, RootConstant>;
-
  public:
   using OutputRegister = Register;
 
   explicit RootConstant(uint64_t bitfield, RootIndex index)
-      : Base(bitfield), index_(index) {}
+      : Base(bitfield), index_(index) {
+#ifdef DEBUG
+    // Making sure that this is a HeapConstant and not a Smi.
+    switch (index) {
+#define CASE(type, name, label) case RootIndex::k##label:
+      SMI_ROOT_LIST(CASE)
+      FATAL(
+          "SmiConstant should be used for Smi roots instead of RootConstant.");
+#undef CASE
+      default:
+        break;
+    }
+#endif
+  }
 
   bool ToBoolean(LocalIsolate* local_isolate) const;
 
@@ -6185,13 +5368,11 @@ class RootConstant : public FixedInputValueNodeT<0, RootConstant> {
 };
 
 class TrustedConstant : public FixedInputValueNodeT<0, TrustedConstant> {
-  using Base = FixedInputValueNodeT<0, TrustedConstant>;
-
  public:
   using OutputRegister = Register;
 
   explicit TrustedConstant(uint64_t bitfield, compiler::HeapObjectRef object,
-                           IndirectPointerTag tag)
+                           TrustedPointerTag tag)
       : Base(bitfield), object_(object), tag_(tag) {}
 
   static constexpr OpProperties kProperties = OpProperties::TrustedPointer();
@@ -6203,19 +5384,17 @@ class TrustedConstant : public FixedInputValueNodeT<0, TrustedConstant> {
   void PrintParams(std::ostream&) const;
 
   compiler::HeapObjectRef object() const { return object_; }
-  IndirectPointerTag tag() const { return tag_; }
+  TrustedPointerTag tag() const { return tag_; }
 
   void DoLoadToRegister(MaglevAssembler*, OutputRegister) const;
   DirectHandle<Object> DoReify(LocalIsolate* isolate) const;
 
  private:
   const compiler::HeapObjectRef object_;
-  const IndirectPointerTag tag_;
+  const TrustedPointerTag tag_;
 };
 
 class CreateArrayLiteral : public FixedInputValueNodeT<0, CreateArrayLiteral> {
-  using Base = FixedInputValueNodeT<0, CreateArrayLiteral>;
-
  public:
   explicit CreateArrayLiteral(uint64_t bitfield,
                               compiler::HeapObjectRef constant_elements,
@@ -6234,12 +5413,13 @@ class CreateArrayLiteral : public FixedInputValueNodeT<0, CreateArrayLiteral> {
   static constexpr OpProperties kProperties =
       OpProperties::Call() | OpProperties::CanAllocate() |
       OpProperties::CanThrow() | OpProperties::LazyDeopt() |
-      OpProperties::NotIdempotent();
+      OpProperties::NotIdempotent() |
+      // The runtime call may make prototype maps fast.
+      OpProperties::CanWrite();
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   NodeType type() const { return NodeType::kJSArray; }
 
@@ -6251,8 +5431,6 @@ class CreateArrayLiteral : public FixedInputValueNodeT<0, CreateArrayLiteral> {
 
 class CreateShallowArrayLiteral
     : public FixedInputValueNodeT<0, CreateShallowArrayLiteral> {
-  using Base = FixedInputValueNodeT<0, CreateShallowArrayLiteral>;
-
  public:
   explicit CreateShallowArrayLiteral(uint64_t bitfield,
                                      compiler::HeapObjectRef constant_elements,
@@ -6274,7 +5452,6 @@ class CreateShallowArrayLiteral
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   NodeType type() const { return NodeType::kJSArray; }
 
@@ -6286,8 +5463,6 @@ class CreateShallowArrayLiteral
 
 class CreateObjectLiteral
     : public FixedInputValueNodeT<0, CreateObjectLiteral> {
-  using Base = FixedInputValueNodeT<0, CreateObjectLiteral>;
-
  public:
   explicit CreateObjectLiteral(
       uint64_t bitfield,
@@ -6308,12 +5483,13 @@ class CreateObjectLiteral
   static constexpr OpProperties kProperties =
       OpProperties::Call() | OpProperties::CanAllocate() |
       OpProperties::CanThrow() | OpProperties::LazyDeopt() |
-      OpProperties::NotIdempotent();
+      OpProperties::NotIdempotent() |
+      // The runtime call may make prototype maps fast.
+      OpProperties::CanWrite();
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   NodeType type() const { return NodeType::kJSReceiver; }
 
@@ -6325,8 +5501,6 @@ class CreateObjectLiteral
 
 class CreateShallowObjectLiteral
     : public FixedInputValueNodeT<0, CreateShallowObjectLiteral> {
-  using Base = FixedInputValueNodeT<0, CreateShallowObjectLiteral>;
-
  public:
   explicit CreateShallowObjectLiteral(
       uint64_t bitfield,
@@ -6352,7 +5526,6 @@ class CreateShallowObjectLiteral
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   NodeType type() const { return NodeType::kJSReceiver; }
 
@@ -6370,6 +5543,8 @@ enum class ObjectType {
   kDefault,
   kConsString,
   kHeapNumber,
+  // TODO(375937549): only needed for TF compatibility.
+  kFixedArray,
 };
 
 // The type of a VirtualObject field. Extend as needed.
@@ -6380,6 +5555,11 @@ enum class FieldType {
   kTrustedPointer,
   kInt32,
   kFloat64,
+};
+
+enum class FieldConstness {
+  kMutable,
+  kConstAfterInit,
 };
 
 constexpr int FieldSizeOf(FieldType type) {
@@ -6395,20 +5575,30 @@ constexpr int FieldSizeOf(FieldType type) {
     case FieldType::kNone:
       UNREACHABLE();
   }
+  UNREACHABLE();
 }
 
 // Describes a single field within an object, consisting of the field offset and
 // type. For convenience, we also maintain the link to the VirtualObject's
 // corresponding slot index.
 struct Field {
-  constexpr Field(int offset, FieldType type)
-      : slot_index(kNoSlotIndex), offset(offset), type(type) {}
-  constexpr Field(int slot_index, int offset, FieldType type)
-      : slot_index(slot_index), offset(offset), type(type) {}
+  constexpr Field(int offset, FieldType type,
+                  FieldConstness constness = FieldConstness::kMutable)
+      : slot_index(kNoSlotIndex),
+        offset(offset),
+        type(type),
+        constness(constness) {}
+  constexpr Field(int slot_index, int offset, FieldType type,
+                  FieldConstness constness = FieldConstness::kMutable)
+      : slot_index(slot_index),
+        offset(offset),
+        type(type),
+        constness(constness) {}
   static constexpr int kNoSlotIndex = -1;
   int slot_index;
   int offset;
   FieldType type;
+  FieldConstness constness;
 };
 
 // Describes the layout of an entire object. This can be seen as a set of header
@@ -6497,14 +5687,21 @@ constexpr auto MakeOffsetToSlotMap(const std::array<Field, N>& fields) {
 
 // Helper macros for Shape class definitions. They are undef'd at the end of
 // this file.
-#define DEF_SHAPE_FIELD_ENUM(NAME, OFFSET, TYPE) NAME##_slot,
+#define DEF_SHAPE_FIELD_ENUM(NAME, ...) NAME##_slot,
 
-#define DEF_SHAPE_FIELD_DESC(NAME, OFFSET, TYPE) \
+#define DEF_SHAPE_FIELD_DESC_3(NAME, OFFSET, TYPE) \
   static constexpr vobj::Field NAME##_desc = {NAME##_slot, OFFSET, TYPE};
+#define DEF_SHAPE_FIELD_DESC_4(NAME, OFFSET, TYPE, CONSTNESS)            \
+  static constexpr vobj::Field NAME##_desc = {NAME##_slot, OFFSET, TYPE, \
+                                              CONSTNESS};
+#define GET_DEF_SHAPE_FIELD_DESC_MACRO(_1, _2, _3, _4, NAME, ...) NAME
+#define DEF_SHAPE_FIELD_DESC(...)                                     \
+  GET_DEF_SHAPE_FIELD_DESC_MACRO(__VA_ARGS__, DEF_SHAPE_FIELD_DESC_4, \
+                                 DEF_SHAPE_FIELD_DESC_3)(__VA_ARGS__)
 
-#define DEF_SHAPE_FIELD_LIST(NAME, OFFSET, TYPE) , NAME##_desc
+#define DEF_SHAPE_FIELD_LIST(NAME, ...) , NAME##_desc
 
-#define DEF_SHAPE_STATIC_ASSERTS(NAME, OFFSET, TYPE)        \
+#define DEF_SHAPE_STATIC_ASSERTS(NAME, OFFSET, TYPE, ...)   \
   static_assert(NAME##_slot == NAME##_desc.slot_index);     \
   static_assert(FieldSizeOf(NAME##_desc.type) >=            \
                 vobj::detail::kOffsetToSlotMapElementSize); \
@@ -6544,7 +5741,6 @@ struct VirtualHeapObjectShapeBase {
 }  // namespace vobj
 
 struct VirtualHeapObjectShape {
-  using Base = vobj::VirtualHeapObjectShapeBase;
   // Default values, override in subclasses if needed.
   // Body slots are any non-header slots, e.g.:
   // * FixedArray elements.
@@ -6552,19 +5748,38 @@ struct VirtualHeapObjectShape {
   static constexpr bool kInstancesHaveStaticSize = true;
   static constexpr vobj::ObjectType kObjectType = vobj::ObjectType::kDefault;
   static constexpr vobj::FieldType kBodyFieldType = vobj::FieldType::kNone;
-#define FIELD_LIST(V) V(map, HeapObject::kMapOffset, vobj::FieldType::kTagged)
-  DEF_SHAPE(Base, FIELD_LIST);
+#define FIELD_LIST(V) \
+  V(map, offsetof(HeapObject, map_), vobj::FieldType::kTagged)
+  DEF_SHAPE(vobj::VirtualHeapObjectShapeBase, FIELD_LIST);
 #undef FIELD_LIST
+};
+
+class VirtualObject;
+// To avoid infinite recursion when iterating recursive VirtualObjects, we use
+// VirtualObjectAncestors to keep track of already-visited VirtualObjects and to
+// avoid revisiting them. It's a simple ad-hoc linked list of VirtualObjects.
+// The reasoning behind using a linked-list (rather than say, a
+// absl::flat_hash_set) is that:
+//    1. The vast majority of VirtualObjects will not be deeply nested, so the
+//       linear search of ancestors should be very cheap.
+//    2. It's stack-allocated, meaning cheap to create and no need for any heap
+//       allocation.
+struct VirtualObjectAncestors {
+  const VirtualObject* object;
+  const VirtualObjectAncestors* parent;
+  bool Contains(const VirtualObject* obj) const {
+    for (const VirtualObjectAncestors* cur = this; cur; cur = cur->parent) {
+      if (cur->object == obj) return true;
+    }
+    return false;
+  }
 };
 
 // VirtualObject is a ValueNode only for convenience, it should never be added
 // to the Maglev graph.
 class VirtualObject : public FixedInputValueNodeT<0, VirtualObject> {
-  using Base = FixedInputValueNodeT<0, VirtualObject>;
-
  public:
-  explicit VirtualObject(uint64_t bitfield, uint32_t id,
-                         MaglevGraphBuilder* builder,
+  explicit VirtualObject(uint64_t bitfield, uint32_t id, Zone* zone,
                          const vobj::ObjectLayout* object_layout,
                          compiler::OptionalMapRef map, uint32_t slot_count);
 
@@ -6575,13 +5790,17 @@ class VirtualObject : public FixedInputValueNodeT<0, VirtualObject> {
   constexpr bool has_static_map() const {
     return object_type() != vobj::ObjectType::kConsString;
   }
-  compiler::MapRef map() const {
-    DCHECK(has_static_map());
-    return *map_;
+  compiler::OptionalMapRef map() const {
+    // Unlike map_from_slot(), this returns a map for everything else except
+    // cons strings.
+    DCHECK_EQ(has_static_map(), map_.has_value());
+    return map_;
   }
   compiler::MapRef map_from_slot(compiler::JSHeapBroker* broker) const;
   compiler::OptionalMapRef TryGetMapFromSlot(
       compiler::JSHeapBroker* broker) const;
+
+  void AddDeoptUse(const VirtualObjectList& virtual_objects);
 
   uint32_t id() const { return id_; }
 
@@ -6591,10 +5810,14 @@ class VirtualObject : public FixedInputValueNodeT<0, VirtualObject> {
     return header_size() + body_fields * body_field_size();
   }
 
+  ValueNode* get_by_index(uint32_t i) const {
+    SBXCHECK_LT(i, slot_count());
+    return slots_[i] ? slots_[i]->UnwrapIdentities() : nullptr;
+  }
+
   ValueNode* get(uint32_t offset) const {
     uint32_t slot_index = object_layout_->SlotAtOffset(offset);
-    SBXCHECK_LT(slot_index, slot_count());
-    return slots_[slot_index];
+    return get_by_index(slot_index);
   }
 
   void set(uint32_t offset, ValueNode* value) {
@@ -6603,9 +5826,6 @@ class VirtualObject : public FixedInputValueNodeT<0, VirtualObject> {
     // TODO(victorgomes): Re-enable if this is needed again, otherwise remove
     // the DCHECK.
     // DCHECK(!IsSnapshot());
-    // Values set here can leak to the interpreter frame state. Conversions
-    // should be stored in known_node_aspects/NodeInfo.
-    DCHECK(!value->properties().is_conversion());
     set_by_index(object_layout_->SlotAtOffset(offset), value);
   }
 
@@ -6620,6 +5840,8 @@ class VirtualObject : public FixedInputValueNodeT<0, VirtualObject> {
   void set_allocation(InlinedAllocation* allocation) {
     allocation_ = allocation;
   }
+
+  const vobj::ObjectLayout* object_layout() const { return object_layout_; }
 
   bool compatible_for_merge(const VirtualObject* other) const {
     if (object_layout_->object_type != other->object_layout_->object_type) {
@@ -6645,36 +5867,49 @@ class VirtualObject : public FixedInputValueNodeT<0, VirtualObject> {
     kForDeopt,
   };
 
+  // Returns true iff all callbacks succeeded.
   template <typename Function>
-  inline void ForEachSlot(Function&& callback,
+  inline bool ForEachSlot(Function&& callback,
                           ForEachSlotIterationMode mode =
                               ForEachSlotIterationMode::kDefault) const {
     if (mode == ForEachSlotIterationMode::kForDeopt) {
       if (object_type() == vobj::ObjectType::kConsString) {
         // ConsString materialization uses a custom opcode that only cares about
         // these two fields.
-        vobj::Field fst = FieldForOffset(ConsString::kFirstOffset);
-        callback(slots_[fst.slot_index], fst);
-        vobj::Field snd = FieldForOffset(ConsString::kSecondOffset);
-        callback(slots_[snd.slot_index], snd);
-        return;
+        vobj::Field fst = FieldForOffset(offsetof(ConsString, first_));
+        if (!callback(slots_[fst.slot_index], fst)) {
+          return false;
+        }
+        vobj::Field snd = FieldForOffset(offsetof(ConsString, second_));
+        return callback(slots_[snd.slot_index], snd);
       }
-      if (object_type() == vobj::ObjectType::kHeapNumber) {
-        // HeapNumber materialization creates a literal object instead of
-        // slot traversal.
-        return;
-      }
+      // TODO(victorgomes): Constrain which objects may contain mutable
+      // HeapNumbers. Immutable HeapNumbers can be stored as a literal object
+      // instead of traversing their slots.
     }
     for (int i = 0; i < slot_count(); i++) {
-      callback(slots_[i], FieldForSlot(i));
+      vobj::Field field = FieldForSlot(i);
+#if TAGGED_SIZE_8_BYTES
+      // To keep the deoptimization data in sync with TF (which represents
+      // length and padding in a single Uint64), we skip the padding.
+      if (mode == ForEachSlotIterationMode::kForDeopt &&
+          object_type() == vobj::ObjectType::kFixedArray &&
+          field.offset == FixedArrayBase::kPaddingOffset) {
+        continue;
+      }
+#endif  // TAGGED_SIZE_8_BYTES
+      if (!callback(slots_[i], field)) {
+        return false;
+      }
     }
+    return true;
   }
 
   template <typename Function>
-  inline void ForEachSlot(
+  inline bool ForEachSlot(
       Function&& callback,
       ForEachSlotIterationMode mode = ForEachSlotIterationMode::kDefault) {
-    static_cast<const VirtualObject*>(this)->ForEachSlot(callback, mode);
+    return static_cast<const VirtualObject*>(this)->ForEachSlot(callback, mode);
   }
 
   // A runtime input is an input to the virtual object that has runtime
@@ -6682,11 +5917,13 @@ class VirtualObject : public FixedInputValueNodeT<0, VirtualObject> {
   template <typename Function>
   inline void ForEachNestedRuntimeInput(
       VirtualObjectList virtual_objects, Function&& f,
-      ForEachSlotIterationMode mode = ForEachSlotIterationMode::kDefault);
+      ForEachSlotIterationMode mode = ForEachSlotIterationMode::kDefault,
+      const VirtualObjectAncestors* ancestors = nullptr);
   template <typename Function>
   inline void ForEachNestedRuntimeInput(
       VirtualObjectList virtual_objects, Function&& f,
-      ForEachSlotIterationMode mode = ForEachSlotIterationMode::kDefault) const;
+      ForEachSlotIterationMode mode = ForEachSlotIterationMode::kDefault,
+      const VirtualObjectAncestors* ancestors = nullptr) const;
 
   template <typename Function>
   inline std::optional<VirtualObject*> Merge(const VirtualObject* other,
@@ -6695,7 +5932,7 @@ class VirtualObject : public FixedInputValueNodeT<0, VirtualObject> {
     VirtualObject* result = Clone(new_object_id, zone, /* empty_clone */ true);
     DCHECK(compatible_for_merge(other));
     for (int i = 0; i < slot_count(); i++) {
-      if (auto success = MergeValue(slots_[i], other->slots_[i])) {
+      if (auto success = MergeValue(get_by_index(i), other->get_by_index(i))) {
         result->set_by_index(i, *success);
       } else {
         return {};
@@ -6715,7 +5952,7 @@ class VirtualObject : public FixedInputValueNodeT<0, VirtualObject> {
 
     // Copy content
     for (int i = 0; i < slot_count(); i++) {
-      result->set_by_index(i, slots_[i]);
+      result->set_by_index(i, get_by_index(i));
     }
 
     result->set_allocation(allocation());
@@ -6752,11 +5989,14 @@ class VirtualObject : public FixedInputValueNodeT<0, VirtualObject> {
   vobj::Field FieldForSlot(int i) const {
     DCHECK_LT(i, slot_count());
     if (i < header_slot_count()) {
-      return object_layout_->header_fields[i];
+      vobj::Field f = object_layout_->header_fields[i];
+      return f;
     }
     int offset = header_size() + (i - header_slot_count()) * body_field_size();
     return vobj::Field{i, offset, object_layout_->body_field_type};
   }
+
+  static constexpr ValueNode* kUninitializedSlotValue = nullptr;
 
  private:
   friend class NodeBase;  // For this ctor:
@@ -6772,9 +6012,6 @@ class VirtualObject : public FixedInputValueNodeT<0, VirtualObject> {
   }
 
   void set_by_index(uint32_t i, ValueNode* value) {
-    // Values set here can leak to the interpreter. Conversions should be stored
-    // in known_node_aspects/NodeInfo.
-    DCHECK(!value->properties().is_conversion());
     // TODO(jgruber): Indices are commonly passed in from places that read
     // potentially attacker-corrupted heap objects. Either we catch all such
     // usages with CHECKs, or we add one here. Honestly I like neither option
@@ -6782,9 +6019,6 @@ class VirtualObject : public FixedInputValueNodeT<0, VirtualObject> {
     SBXCHECK_LT(i, slot_count());
     slots_[i] = value;
   }
-
-  static ValueNode* InitialFieldValue(MaglevGraphBuilder* builder,
-                                      vobj::FieldType type);
 
   // If set, duplicates the map constant stored in slots_.
   // TODO(jgruber): Consider removing this; note removal is slightly
@@ -6802,188 +6036,270 @@ class VirtualObject : public FixedInputValueNodeT<0, VirtualObject> {
 };
 
 struct VirtualJSReceiverShape : VirtualHeapObjectShape {
-  using Base = VirtualHeapObjectShape;
-#define FIELD_LIST(V)                                        \
-  V(properties_or_hash, JSReceiver::kPropertiesOrHashOffset, \
+#define FIELD_LIST(V)                                              \
+  V(properties_or_hash, offsetof(JSReceiver, properties_or_hash_), \
     vobj::FieldType::kTagged)
-  DEF_SHAPE(Base, FIELD_LIST);
+  DEF_SHAPE(VirtualHeapObjectShape, FIELD_LIST);
 #undef FIELD_LIST
 };
 
 struct VirtualJSObjectShape : VirtualJSReceiverShape {
-  using Base = VirtualJSReceiverShape;
   static constexpr bool kInstancesHaveStaticSize = false;
   static constexpr vobj::FieldType kBodyFieldType = vobj::FieldType::kTagged;
 #define FIELD_LIST(V) \
-  V(elements, JSObject::kElementsOffset, vobj::FieldType::kTagged)
-  DEF_SHAPE(Base, FIELD_LIST);
+  V(elements, offsetof(JSObject, elements_), vobj::FieldType::kTagged)
+  DEF_SHAPE(VirtualJSReceiverShape, FIELD_LIST);
 #undef FIELD_LIST
 };
 
 struct VirtualJSArrayShape : VirtualJSObjectShape {
-  using Base = VirtualJSObjectShape;
 #define FIELD_LIST(V) \
-  V(length, JSArray::kLengthOffset, vobj::FieldType::kTagged)
-  DEF_SHAPE(Base, FIELD_LIST);
+  V(length, offsetof(JSArray, length_), vobj::FieldType::kTagged)
+  DEF_SHAPE(VirtualJSObjectShape, FIELD_LIST);
 #undef FIELD_LIST
 };
 
+// We never modify the [[IteratedObject]] of a JSArrayIterator. This is
+// different from what the specification says, which is changing the
+// [[IteratedObject]] field to undefined when the iteration ends. Keeping it
+// constant allows for generating more efficient code, since we don't need to
+// re-read the iterated_object inside loops.
+
 struct VirtualJSArrayIteratorShape : VirtualJSObjectShape {
-  using Base = VirtualJSObjectShape;
   using T = JSArrayIterator;
-#define FIELD_LIST(V)                                                    \
-  V(iterated_object, T::kIteratedObjectOffset, vobj::FieldType::kTagged) \
-  V(next_index, T::kNextIndexOffset, vobj::FieldType::kTagged)           \
-  V(kind, T::kKindOffset, vobj::FieldType::kTagged)
-  DEF_SHAPE(Base, FIELD_LIST);
+#define FIELD_LIST(V)                                                         \
+  V(iterated_object, offsetof(T, iterated_object_), vobj::FieldType::kTagged, \
+    vobj::FieldConstness::kConstAfterInit)                                    \
+  V(next_index, offsetof(T, next_index_), vobj::FieldType::kTagged)           \
+  V(kind, offsetof(T, kind_), vobj::FieldType::kTagged,                       \
+    vobj::FieldConstness::kConstAfterInit)
+  DEF_SHAPE(VirtualJSObjectShape, FIELD_LIST);
 #undef FIELD_LIST
 };
 
 struct VirtualJSStringIteratorShape : VirtualJSObjectShape {
-  using Base = VirtualJSObjectShape;
   using T = JSStringIterator;
-#define FIELD_LIST(V)                                   \
-  V(string, T::kStringOffset, vobj::FieldType::kTagged) \
-  V(index, T::kIndexOffset, vobj::FieldType::kTagged)
-  DEF_SHAPE(Base, FIELD_LIST);
+#define FIELD_LIST(V)                                       \
+  V(string, offsetof(T, string_), vobj::FieldType::kTagged) \
+  V(index, offsetof(T, index_), vobj::FieldType::kTagged)
+  DEF_SHAPE(VirtualJSObjectShape, FIELD_LIST);
+#undef FIELD_LIST
+};
+
+struct VirtualJSMapIteratorShape : VirtualJSObjectShape {
+  using T = JSCollectionIterator;
+#define FIELD_LIST(V)                                     \
+  V(table, offsetof(T, table_), vobj::FieldType::kTagged) \
+  V(index, offsetof(T, index_), vobj::FieldType::kTagged)
+  DEF_SHAPE(VirtualJSObjectShape, FIELD_LIST);
 #undef FIELD_LIST
 };
 
 struct VirtualJSIteratorResultShape : VirtualJSObjectShape {
-  using Base = VirtualJSObjectShape;
   using T = JSIteratorResult;
 #define FIELD_LIST(V)                                 \
   V(value, T::kValueOffset, vobj::FieldType::kTagged) \
   V(index, T::kDoneOffset, vobj::FieldType::kTagged)
-  DEF_SHAPE(Base, FIELD_LIST);
+  DEF_SHAPE(VirtualJSObjectShape, FIELD_LIST);
 #undef FIELD_LIST
 };
 
 struct VirtualJSPrimitiveWrapperShape : VirtualJSObjectShape {
-  using Base = VirtualJSObjectShape;
   using T = JSPrimitiveWrapper;
-#define FIELD_LIST(V) V(value, T::kValueOffset, vobj::FieldType::kTagged)
-  DEF_SHAPE(Base, FIELD_LIST);
+#define FIELD_LIST(V) V(value, offsetof(T, value_), vobj::FieldType::kTagged)
+  DEF_SHAPE(VirtualJSObjectShape, FIELD_LIST);
 #undef FIELD_LIST
 };
 
 struct VirtualJSRegExpShape : VirtualJSObjectShape {
-  using Base = VirtualJSObjectShape;
   using T = JSRegExp;
 #define FIELD_LIST(V)                                         \
-  V(data, T::kDataOffset,                                     \
+  V(data, offsetof(T, data_),                                 \
     V8_ENABLE_SANDBOX_BOOL ? vobj::FieldType::kTrustedPointer \
                            : vobj::FieldType::kTagged)        \
-  V(source, T::kSourceOffset, vobj::FieldType::kTagged)       \
-  V(flags, T::kFlagsOffset, vobj::FieldType::kTagged)
-  DEF_SHAPE(Base, FIELD_LIST);
+  V(flags, offsetof(T, flags_), vobj::FieldType::kTagged)
+  DEF_SHAPE(VirtualJSObjectShape, FIELD_LIST);
 #undef FIELD_LIST
 };
 
 struct VirtualJSGeneratorObjectShape : VirtualJSObjectShape {
-  using Base = VirtualJSObjectShape;
   using T = JSGeneratorObject;
-#define FIELD_LIST(V)                                                        \
-  V(function, T::kFunctionOffset, vobj::FieldType::kTagged)                  \
-  V(context, T::kContextOffset, vobj::FieldType::kTagged)                    \
-  V(receiver, T::kReceiverOffset, vobj::FieldType::kTagged)                  \
-  V(input_or_debug_pos, T::kInputOrDebugPosOffset, vobj::FieldType::kTagged) \
-  V(resume_mode, T::kResumeModeOffset, vobj::FieldType::kTagged)             \
-  V(continuation, T::kContinuationOffset, vobj::FieldType::kTagged)          \
-  V(parameters_and_registers, T::kParametersAndRegistersOffset,              \
-    vobj::FieldType::kTagged)
-  DEF_SHAPE(Base, FIELD_LIST);
+#define FIELD_LIST(V)                                                   \
+  V(function, offsetof(T, function_), vobj::FieldType::kTagged)         \
+  V(context, offsetof(T, context_), vobj::FieldType::kTagged)           \
+  V(receiver, offsetof(T, receiver_), vobj::FieldType::kTagged)         \
+  V(input_or_debug_pos, offsetof(T, input_or_debug_pos_),               \
+    vobj::FieldType::kTagged)                                           \
+  V(resume_mode, offsetof(T, resume_mode_), vobj::FieldType::kTagged)   \
+  V(continuation, offsetof(T, continuation_), vobj::FieldType::kTagged) \
+  V(parameters_and_registers, offsetof(T, parameters_and_registers_),   \
+    vobj::FieldType::kTagged)                                           \
+  V(yielded_value, offsetof(T, yielded_value_), vobj::FieldType::kTagged)
+
+  DEF_SHAPE(VirtualJSObjectShape, FIELD_LIST);
 #undef FIELD_LIST
 };
 
 struct VirtualJSAsyncGeneratorObjectShape : VirtualJSGeneratorObjectShape {
-  using Base = VirtualJSGeneratorObjectShape;
   using T = JSAsyncGeneratorObject;
-#define FIELD_LIST(V)                                 \
-  V(queue, T::kQueueOffset, vobj::FieldType::kTagged) \
-  V(is_awaiting, T::kIsAwaitingOffset, vobj::FieldType::kTagged)
-  DEF_SHAPE(Base, FIELD_LIST);
+#define FIELD_LIST(V)                                     \
+  V(queue, offsetof(T, queue_), vobj::FieldType::kTagged) \
+  V(is_awaiting, offsetof(T, is_awaiting_), vobj::FieldType::kTagged)
+  DEF_SHAPE(VirtualJSGeneratorObjectShape, FIELD_LIST);
 #undef FIELD_LIST
-  static_assert(kHeaderSize == T::kHeaderSize);
+  static_assert(kHeaderSize == sizeof(T));
+};
+
+struct VirtualJSAsyncFunctionObjectShape : VirtualJSObjectShape {
+  using T = JSAsyncFunctionObject;
+#define FIELD_LIST(V)                                                     \
+  V(function, offsetof(T, function_), vobj::FieldType::kTagged)           \
+  V(context, offsetof(T, context_), vobj::FieldType::kTagged)             \
+  V(receiver, offsetof(T, receiver_), vobj::FieldType::kTagged)           \
+  V(input_or_debug_pos, offsetof(T, input_or_debug_pos_),                 \
+    vobj::FieldType::kTagged)                                             \
+  V(resume_mode, offsetof(T, resume_mode_), vobj::FieldType::kTagged)     \
+  V(continuation, offsetof(T, continuation_), vobj::FieldType::kTagged)   \
+  V(parameters_and_registers, offsetof(T, parameters_and_registers_),     \
+    vobj::FieldType::kTagged)                                             \
+  V(yielded_value, offsetof(T, yielded_value_), vobj::FieldType::kTagged) \
+  V(promise, offsetof(T, promise_), vobj::FieldType::kTagged)             \
+  V(await_resolve_closure, offsetof(T, await_resolve_closure_),           \
+    vobj::FieldType::kTagged)                                             \
+  V(await_reject_closure, offsetof(T, await_reject_closure_),             \
+    vobj::FieldType::kTagged)
+  DEF_SHAPE(VirtualJSObjectShape, FIELD_LIST);
+#undef FIELD_LIST
+};
+
+struct VirtualJSPromiseObjectShape : VirtualJSObjectShape {
+  using T = JSPromise;
+#define FIELD_LIST(V)                                 \
+  V(reactions_or_result, T::kReactionsOrResultOffset, \
+    vobj::FieldType::kTagged)                         \
+  V(flags, T::kFlagsOffset, vobj::FieldType::kTagged) \
+  DEF_SHAPE(VirtualJSObjectShape, FIELD_LIST);
+#undef FIELD_LIST
+};
+
+struct VirtualAsyncResumeTaskShape : VirtualHeapObjectShape {
+  using T = AsyncResumeTask;
+#ifdef V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA
+#define FIELD_LIST(V)                                                       \
+  V(continuation_preserved_embedder_data,                                   \
+    ObjectTraits<Microtask>::kContinuationPreservedEmbedderDataOffset,      \
+    vobj::FieldType::kTagged)                                               \
+  V(generator, ObjectTraits<T>::kGeneratorOffset, vobj::FieldType::kTagged) \
+  V(value, ObjectTraits<T>::kValueOffset, vobj::FieldType::kTagged)         \
+  V(kind, ObjectTraits<T>::kKindOffset, vobj::FieldType::kTagged)
+#else
+#define FIELD_LIST(V)                                                       \
+  V(generator, ObjectTraits<T>::kGeneratorOffset, vobj::FieldType::kTagged) \
+  V(value, ObjectTraits<T>::kValueOffset, vobj::FieldType::kTagged)         \
+  V(kind, ObjectTraits<T>::kKindOffset, vobj::FieldType::kTagged)
+#endif
+  DEF_SHAPE(VirtualHeapObjectShape, FIELD_LIST);
+#undef FIELD_LIST
 };
 
 struct VirtualFixedArrayShape : VirtualHeapObjectShape {
-  using Base = VirtualHeapObjectShape;
-
   // The instance size is determined by array length, and array elements are
+  // tagged.
+  static constexpr bool kInstancesHaveStaticSize = false;
+  static constexpr vobj::ObjectType kObjectType = vobj::ObjectType::kFixedArray;
+  static constexpr vobj::FieldType kBodyFieldType = vobj::FieldType::kTagged;
+#if TAGGED_SIZE_8_BYTES
+#define OPTIONAL_PADDING(V) \
+  V(optional_padding, FixedArrayBase::kPaddingOffset, vobj::FieldType::kInt32)
+#else
+#define OPTIONAL_PADDING(V)
+#endif  // TAGGED_SIZE_8_BYTES
+#define FIELD_LIST(V)                                               \
+  V(length, FixedArrayBase::kLengthOffset, vobj::FieldType::kInt32) \
+  OPTIONAL_PADDING(V)
+  DEF_SHAPE(VirtualHeapObjectShape, FIELD_LIST);
+#undef OPTIONAL_PADDING
+#undef FIELD_LIST
+};
+
+struct ContextShape : VirtualHeapObjectShape {
+  // The instance size is determined by context length, and context elements are
   // tagged.
   static constexpr bool kInstancesHaveStaticSize = false;
   static constexpr vobj::FieldType kBodyFieldType = vobj::FieldType::kTagged;
 
 #define FIELD_LIST(V) \
-  V(length, FixedArrayBase::kLengthOffset, vobj::FieldType::kTagged)
+  V(length, offsetof(Context, length_), vobj::FieldType::kTagged)
 
-  DEF_SHAPE(Base, FIELD_LIST);
+  DEF_SHAPE(VirtualHeapObjectShape, FIELD_LIST);
 #undef FIELD_LIST
 };
 
 struct VirtualSloppyArgumentsElementsShape : VirtualFixedArrayShape {
-  using Base = VirtualFixedArrayShape;
   using T = SloppyArgumentsElements;
   static constexpr bool kInstancesHaveStaticSize = false;
   static constexpr vobj::FieldType kBodyFieldType = vobj::FieldType::kTagged;
 #define FIELD_LIST(V)                                         \
   V(context, offsetof(T, context_), vobj::FieldType::kTagged) \
   V(arguments, offsetof(T, arguments_), vobj::FieldType::kTagged)
-  DEF_SHAPE(Base, FIELD_LIST);
+  DEF_SHAPE(VirtualFixedArrayShape, FIELD_LIST);
 #undef FIELD_LIST
 };
 
 struct VirtualPrimitiveHeapObjectShape : VirtualHeapObjectShape {};
 
 struct VirtualHeapNumberShape : VirtualPrimitiveHeapObjectShape {
-  using Base = VirtualPrimitiveHeapObjectShape;
   using T = HeapNumber;
-  // Special handling needed; deopt materialization uses a special path.
-  // TODO(jgruber): .. but could it take the standard path instead?
+  // Special handling needed; instances may be mutable object fields and thus
+  // must never be deduplicated in deopt frames.
   static constexpr vobj::ObjectType kObjectType = vobj::ObjectType::kHeapNumber;
-#define FIELD_LIST(V) V(value, T::kValueOffset, vobj::FieldType::kFloat64)
-  DEF_SHAPE(Base, FIELD_LIST);
+#define FIELD_LIST(V) V(value, offsetof(T, value_), vobj::FieldType::kFloat64)
+  DEF_SHAPE(VirtualPrimitiveHeapObjectShape, FIELD_LIST);
 #undef FIELD_LIST
 };
 
 struct VirtualNameShape : VirtualPrimitiveHeapObjectShape {
-  using Base = VirtualPrimitiveHeapObjectShape;
   using T = Name;
 #define FIELD_LIST(V) \
   V(raw_hash_field, offsetof(T, raw_hash_field_), vobj::FieldType::kInt32)
-  DEF_SHAPE(Base, FIELD_LIST);
+  DEF_SHAPE(VirtualPrimitiveHeapObjectShape, FIELD_LIST);
 #undef FIELD_LIST
 };
 
 struct VirtualStringShape : VirtualNameShape {
-  using Base = VirtualNameShape;
   using T = String;
 #define FIELD_LIST(V) V(length, offsetof(T, length_), vobj::FieldType::kInt32)
-  DEF_SHAPE(Base, FIELD_LIST);
+  DEF_SHAPE(VirtualNameShape, FIELD_LIST);
 #undef FIELD_LIST
 };
 
 struct VirtualConsStringShape : VirtualNameShape {
-  using Base = VirtualStringShape;
   using T = ConsString;
   // Special handling needed; the map may be non-constant, and deopt
   // materialization uses a special path.
   static constexpr vobj::ObjectType kObjectType = vobj::ObjectType::kConsString;
-#define FIELD_LIST(V)                                 \
-  V(first, T::kFirstOffset, vobj::FieldType::kTagged) \
-  V(second, T::kSecondOffset, vobj::FieldType::kTagged)
-  DEF_SHAPE(Base, FIELD_LIST);
+#define FIELD_LIST(V)                                     \
+  V(first, offsetof(T, first_), vobj::FieldType::kTagged) \
+  V(second, offsetof(T, second_), vobj::FieldType::kTagged)
+  DEF_SHAPE(VirtualStringShape, FIELD_LIST);
 #undef FIELD_LIST
 };
 
 struct VirtualFixedDoubleArrayShape : VirtualHeapObjectShape {
-  using Base = VirtualHeapObjectShape;
   static constexpr bool kInstancesHaveStaticSize = false;
+  static constexpr vobj::ObjectType kObjectType = vobj::ObjectType::kFixedArray;
   static constexpr vobj::FieldType kBodyFieldType = vobj::FieldType::kFloat64;
-#define FIELD_LIST(V) \
-  V(length, FixedArrayBase::kLengthOffset, vobj::FieldType::kTagged)
-  DEF_SHAPE(Base, FIELD_LIST);
+#if TAGGED_SIZE_8_BYTES
+#define OPTIONAL_PADDING(V) \
+  V(optional_padding, FixedArrayBase::kPaddingOffset, vobj::FieldType::kInt32)
+#else
+#define OPTIONAL_PADDING(V)
+#endif  // TAGGED_SIZE_8_BYTES
+#define FIELD_LIST(V)                                               \
+  V(length, FixedArrayBase::kLengthOffset, vobj::FieldType::kInt32) \
+  OPTIONAL_PADDING(V)
+  DEF_SHAPE(VirtualHeapObjectShape, FIELD_LIST);
+#undef OPTIONAL_PADDING
 #undef FIELD_LIST
 };
 
@@ -6993,7 +6309,7 @@ class VirtualObjectList {
 
   explicit VirtualObjectList(VirtualObject* head) : head_(head) {}
 
-  class Iterator final {
+  class V8_GSL_POINTER Iterator final {
    public:
     explicit Iterator(VirtualObject* entry) : entry_(entry) {}
 
@@ -7089,6 +6405,16 @@ class VirtualObjectList {
   VirtualObject* head_;
 };
 
+inline VirtualObjectList DeoptFrame::GetVirtualObjects() const {
+  if (type() == DeoptFrame::FrameType::kInterpretedFrame) {
+    // Recover virtual object list using the last object before the
+    // deopt frame creation.
+    return VirtualObjectList(as_interpreted().last_virtual_object());
+  }
+  DCHECK_NOT_NULL(parent());
+  return parent()->GetVirtualObjects();
+}
+
 enum class EscapeAnalysisResult {
   kUnknown,
   kElided,
@@ -7096,8 +6422,6 @@ enum class EscapeAnalysisResult {
 };
 
 class InlinedAllocation : public FixedInputValueNodeT<1, InlinedAllocation> {
-  using Base = FixedInputValueNodeT<1, InlinedAllocation>;
-
  public:
   using List = base::ThreadedList<InlinedAllocation>;
 
@@ -7106,14 +6430,9 @@ class InlinedAllocation : public FixedInputValueNodeT<1, InlinedAllocation> {
         object_(object),
         escape_analysis_result_(EscapeAnalysisResult::kUnknown) {}
 
-  Input allocation_block_input() { return input(0); }
-  ConstInput allocation_block_input() const { return input(0); }
-  AllocationBlock* allocation_block();
-  const AllocationBlock* allocation_block() const;
-
   static constexpr OpProperties kProperties = OpProperties::NotIdempotent();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(AllocationBlock)
+  DECLARE_INPUT_TYPES(Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -7121,12 +6440,16 @@ class InlinedAllocation : public FixedInputValueNodeT<1, InlinedAllocation> {
 
   void VerifyInputs() const;
 
+  AllocationBlock* allocation_block();
+  const AllocationBlock* allocation_block() const;
+
   NodeType type(compiler::JSHeapBroker* broker) {
     VirtualObject* obj = object();
     if (obj->object_type() == vobj::ObjectType::kConsString) {
       return NodeType::kString;
     }
-    return StaticTypeForMap(obj->map(), broker);
+    DCHECK(obj->has_static_map());
+    return StaticTypeForMap(*obj->map(), broker);
   }
 
   size_t size() const { return object_->size(); }
@@ -7145,10 +6468,21 @@ class InlinedAllocation : public FixedInputValueNodeT<1, InlinedAllocation> {
     non_escaping_use_count_ = std::max(non_escaping_use_count_ - n, 0);
   }
   void AddNonEscapingUses(int n = 1) {
-    DCHECK(!HasBeenAnalysed());
+    // In Maglev, AddNonEscapingUse is always called before the PostHocPhase,
+    // which is where InlinedAllocations are marked as HasBeenAnalyzed.
+    // In Turbolev, however, InlinedAllocations are marked as HasBeenAnalyzed
+    // during the TurbolevEscapeAnalysis phase, which isn't the last phase of
+    // the pipeline, and subsequent phases can end up calling AddNonEscapingUses
+    // on nodes that have been analyzed. This is safe as long it's only called
+    // on objects that are marked as HasEscaped: for objects marked as
+    // HasBeenElided, adding a non-escaping use basically means that we've added
+    // them as input to a DeoptFrame, but this is only allowed if the
+    // VirtualObjects of this DeoptFrame are in the right state, which is hard
+    // to guarantee.
+    DCHECK(!HasBeenAnalysed() || HasEscaped());
     non_escaping_use_count_ += n;
   }
-  bool IsEscaping() const {
+  bool HasEscapingUses() const {
     DCHECK(!HasBeenAnalysed());
     return use_count_ > non_escaping_use_count_;
   }
@@ -7211,13 +6545,14 @@ void ValueNode::remove_use() {
 template <typename Function>
 inline void VirtualObject::ForEachNestedRuntimeInput(
     VirtualObjectList virtual_objects, Function&& f,
-    ForEachSlotIterationMode mode) const {
+    ForEachSlotIterationMode mode,
+    const VirtualObjectAncestors* ancestors) const {
   ForEachSlot(
-      [&](ValueNode* value, const vobj::Field& desc) {
+      [&](ValueNode* value, const vobj::Field& desc) -> bool {
         value = value->UnwrapIdentities();
         if (IsConstantNode(value->opcode())) {
           // No location assigned to constants.
-          return;
+          return true;
         }
         // Special nodes.
         switch (value->opcode()) {
@@ -7235,8 +6570,12 @@ inline void VirtualObject::ForEachNestedRuntimeInput(
             // Check if it has escaped.
             if (inner_vobject &&
                 (!alloc->HasBeenAnalysed() || alloc->HasBeenElided())) {
-              inner_vobject->ForEachNestedRuntimeInput(virtual_objects, f,
-                                                       mode);
+              if (ancestors && ancestors->Contains(inner_vobject)) {
+                break;
+              }
+              VirtualObjectAncestors next_ancestors{inner_vobject, ancestors};
+              inner_vobject->ForEachNestedRuntimeInput(virtual_objects, f, mode,
+                                                       &next_ancestors);
             } else {
               f(value);
             }
@@ -7246,6 +6585,7 @@ inline void VirtualObject::ForEachNestedRuntimeInput(
             f(value);
             break;
         }
+        return true;
       },
       mode);
 }
@@ -7253,16 +6593,17 @@ inline void VirtualObject::ForEachNestedRuntimeInput(
 template <typename Function>
 inline void VirtualObject::ForEachNestedRuntimeInput(
     VirtualObjectList virtual_objects, Function&& f,
-    ForEachSlotIterationMode mode) {
+    ForEachSlotIterationMode mode, const VirtualObjectAncestors* ancestors) {
   ForEachSlot(
-      [&](ValueNode*& value, const vobj::Field& desc) {
+      [&](ValueNode*& value, const vobj::Field& desc) -> bool {
         // Subtle: this modifies the location of the caller's `value` in-place.
         // TODO(jgruber): Change the behavior of all related ForEach functions
         // such that they don't do anything besides iteration.
-        value = value->UnwrapIdentities();
+        value =
+            value->UnwrapIdentitiesAndUpdateUseCountForDeopt(virtual_objects);
         if (IsConstantNode(value->opcode())) {
           // No location assigned to constants.
-          return;
+          return true;
         }
         // Special nodes.
         switch (value->opcode()) {
@@ -7280,8 +6621,12 @@ inline void VirtualObject::ForEachNestedRuntimeInput(
             // Check if it has escaped.
             if (inner_vobject &&
                 (!alloc->HasBeenAnalysed() || alloc->HasBeenElided())) {
-              inner_vobject->ForEachNestedRuntimeInput(virtual_objects, f,
-                                                       mode);
+              if (ancestors && ancestors->Contains(inner_vobject)) {
+                break;
+              }
+              VirtualObjectAncestors next_ancestors{inner_vobject, ancestors};
+              inner_vobject->ForEachNestedRuntimeInput(virtual_objects, f, mode,
+                                                       &next_ancestors);
             } else {
               f(value);
             }
@@ -7291,13 +6636,12 @@ inline void VirtualObject::ForEachNestedRuntimeInput(
             f(value);
             break;
         }
+        return true;
       },
       mode);
 }
 
 class AllocationBlock : public FixedInputValueNodeT<0, AllocationBlock> {
-  using Base = FixedInputValueNodeT<0, AllocationBlock>;
-
  public:
   explicit AllocationBlock(uint64_t bitfield, AllocationType allocation_type)
       : Base(bitfield), allocation_type_(allocation_type) {}
@@ -7340,8 +6684,6 @@ class AllocationBlock : public FixedInputValueNodeT<0, AllocationBlock> {
 };
 
 class ArgumentsLength : public FixedInputValueNodeT<0, ArgumentsLength> {
-  using Base = FixedInputValueNodeT<0, ArgumentsLength>;
-
  public:
   explicit ArgumentsLength(uint64_t bitfield) : Base(bitfield) {}
 
@@ -7349,19 +6691,17 @@ class ArgumentsLength : public FixedInputValueNodeT<0, ArgumentsLength> {
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
+
+  NodeType type() const { return NodeType::kSmi; }
 };
 
 class RestLength : public FixedInputValueNodeT<0, RestLength> {
-  using Base = FixedInputValueNodeT<0, RestLength>;
-
  public:
   explicit RestLength(uint64_t bitfield, int formal_parameter_count)
       : Base(bitfield), formal_parameter_count_(formal_parameter_count) {}
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   int formal_parameter_count() const { return formal_parameter_count_; }
 
@@ -7372,8 +6712,6 @@ class RestLength : public FixedInputValueNodeT<0, RestLength> {
 };
 
 class ArgumentsElements : public FixedInputValueNodeT<1, ArgumentsElements> {
-  using Base = FixedInputValueNodeT<1, ArgumentsElements>;
-
  public:
   explicit ArgumentsElements(uint64_t bitfield, CreateArgumentsType type,
                              int formal_parameter_count)
@@ -7384,31 +6722,31 @@ class ArgumentsElements : public FixedInputValueNodeT<1, ArgumentsElements> {
   static constexpr OpProperties kProperties = OpProperties::Call() |
                                               OpProperties::CanAllocate() |
                                               OpProperties::NotIdempotent();
-
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input arguments_count_input() { return input(0); }
+  DECLARE_INPUTS(ArgumentsCount)
+  DECLARE_INPUT_TYPES(Tagged)
 
   int MaxCallStackArgs() const { return 0; }
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   CreateArgumentsType create_arguments_type() const { return type_; }
   int formal_parameter_count() const { return formal_parameter_count_; }
 
  private:
+  friend class MaglevGraphBuilder;
+
+  bool maybe_mutated() const { return maybe_mutated_; }
+  void set_maybe_mutated() { maybe_mutated_ = true; }
+
   CreateArgumentsType type_;
   int formal_parameter_count_;
+  bool maybe_mutated_ = false;
 };
 
 // TODO(victorgomes): This node is currently not eliminated by the escape
 // analysis.
 class AllocateElementsArray
     : public FixedInputValueNodeT<1, AllocateElementsArray> {
-  using Base = FixedInputValueNodeT<1, AllocateElementsArray>;
-
  public:
   explicit AllocateElementsArray(uint64_t bitfield, ElementsKind elements_kind,
                                  AllocationType allocation_type)
@@ -7419,11 +6757,8 @@ class AllocateElementsArray
   static constexpr OpProperties kProperties =
       OpProperties::CanAllocate() | OpProperties::EagerDeopt() |
       OpProperties::DeferredCall() | OpProperties::NotIdempotent();
-
-  Input length_input() { return input(0); }
-
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
+  DECLARE_INPUTS(Length)
+  DECLARE_INPUT_TYPES(Int32)
 
   int MaxCallStackArgs() const { return 0; }
   void SetValueLocationConstraints();
@@ -7440,8 +6775,6 @@ class AllocateElementsArray
 
 class CreateFunctionContext
     : public FixedInputValueNodeT<1, CreateFunctionContext> {
-  using Base = FixedInputValueNodeT<1, CreateFunctionContext>;
-
  public:
   explicit CreateFunctionContext(uint64_t bitfield,
                                  compiler::ScopeInfoRef scope_info,
@@ -7455,14 +6788,12 @@ class CreateFunctionContext
   uint32_t slot_count() const { return slot_count_; }
   ScopeType scope_type() const { return scope_type_; }
 
-  Input context() { return input(0); }
-
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties =
       OpProperties::Call() | OpProperties::CanAllocate() |
       OpProperties::LazyDeopt() | OpProperties::NotIdempotent();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context)
+  DECLARE_INPUT_TYPES(Tagged)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -7478,29 +6809,33 @@ class CreateFunctionContext
 };
 
 class FastCreateClosure : public FixedInputValueNodeT<1, FastCreateClosure> {
-  using Base = FixedInputValueNodeT<1, FastCreateClosure>;
-
  public:
   explicit FastCreateClosure(
       uint64_t bitfield, compiler::SharedFunctionInfoRef shared_function_info,
-      compiler::FeedbackCellRef feedback_cell)
+      compiler::FeedbackCellRef feedback_cell,
+      compiler::OptionalContextRef specialization_context,
+      ContextScopeInfo context_scope_info)
       : Base(bitfield),
         shared_function_info_(shared_function_info),
-        feedback_cell_(feedback_cell) {}
+        feedback_cell_(feedback_cell),
+        specialization_context_(specialization_context),
+        context_scope_info_(context_scope_info) {}
 
   compiler::SharedFunctionInfoRef shared_function_info() const {
     return shared_function_info_;
   }
   compiler::FeedbackCellRef feedback_cell() const { return feedback_cell_; }
-
-  Input context() { return input(0); }
+  compiler::OptionalContextRef specialization_context() const {
+    return specialization_context_;
+  }
+  ContextScopeInfo context_scope_info() const { return context_scope_info_; }
 
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties =
       OpProperties::Call() | OpProperties::CanAllocate() |
       OpProperties::LazyDeopt() | OpProperties::NotIdempotent();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context)
+  DECLARE_INPUT_TYPES(Tagged)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -7512,12 +6847,12 @@ class FastCreateClosure : public FixedInputValueNodeT<1, FastCreateClosure> {
  private:
   const compiler::SharedFunctionInfoRef shared_function_info_;
   const compiler::FeedbackCellRef feedback_cell_;
+  const compiler::OptionalContextRef specialization_context_;
+  const ContextScopeInfo context_scope_info_;
 };
 
 class CreateRegExpLiteral
     : public FixedInputValueNodeT<0, CreateRegExpLiteral> {
-  using Base = FixedInputValueNodeT<0, CreateRegExpLiteral>;
-
  public:
   explicit CreateRegExpLiteral(uint64_t bitfield, compiler::StringRef pattern,
                                const compiler::FeedbackSource& feedback,
@@ -7536,7 +6871,6 @@ class CreateRegExpLiteral
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
  private:
   compiler::StringRef pattern_;
@@ -7545,32 +6879,33 @@ class CreateRegExpLiteral
 };
 
 class CreateClosure : public FixedInputValueNodeT<1, CreateClosure> {
-  using Base = FixedInputValueNodeT<1, CreateClosure>;
-
  public:
   explicit CreateClosure(uint64_t bitfield,
                          compiler::SharedFunctionInfoRef shared_function_info,
                          compiler::FeedbackCellRef feedback_cell,
-                         bool pretenured)
+                         compiler::OptionalContextRef specialization_context,
+                         ContextScopeInfo context_scope_info)
       : Base(bitfield),
         shared_function_info_(shared_function_info),
         feedback_cell_(feedback_cell),
-        pretenured_(pretenured) {}
+        specialization_context_(specialization_context),
+        context_scope_info_(context_scope_info) {}
 
   compiler::SharedFunctionInfoRef shared_function_info() const {
     return shared_function_info_;
   }
   compiler::FeedbackCellRef feedback_cell() const { return feedback_cell_; }
-  bool pretenured() const { return pretenured_; }
-
-  Input context() { return input(0); }
+  compiler::OptionalContextRef specialization_context() const {
+    return specialization_context_;
+  }
+  ContextScopeInfo context_scope_info() const { return context_scope_info_; }
 
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::Call() |
                                               OpProperties::CanAllocate() |
                                               OpProperties::NotIdempotent();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context)
+  DECLARE_INPUT_TYPES(Tagged)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -7582,7 +6917,8 @@ class CreateClosure : public FixedInputValueNodeT<1, CreateClosure> {
  private:
   const compiler::SharedFunctionInfoRef shared_function_info_;
   const compiler::FeedbackCellRef feedback_cell_;
-  const bool pretenured_;
+  const compiler::OptionalContextRef specialization_context_;
+  const ContextScopeInfo context_scope_info_;
 };
 
 #define ASSERT_CONDITION(V) \
@@ -7620,22 +6956,15 @@ inline std::ostream& operator<<(std::ostream& os, const AssertCondition cond) {
 }
 
 class AssertInt32 : public FixedInputNodeT<2, AssertInt32> {
-  using Base = FixedInputNodeT<2, AssertInt32>;
-
  public:
   explicit AssertInt32(uint64_t bitfield, AssertCondition condition,
                        AbortReason reason)
       : Base(bitfield), condition_(condition), reason_(reason) {}
 
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kInt32, ValueRepresentation::kInt32};
-
-  Input left_input() { return input(0); }
-  Input right_input() { return input(1); }
+  DECLARE_BINOP(Int32, Int32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const;
 
   auto options() const { return std::tuple{condition_, reason_}; }
 
@@ -7647,9 +6976,83 @@ class AssertInt32 : public FixedInputNodeT<2, AssertInt32> {
   AbortReason reason_;
 };
 
-class CheckMaps : public FixedInputNodeT<1, CheckMaps> {
-  using Base = FixedInputNodeT<1, CheckMaps>;
+class AssertRangeInt32 : public FixedInputNodeT<1, AssertRangeInt32> {
+ public:
+  AssertRangeInt32(uint64_t bitfield, Range range)
+      : Base(bitfield), range_(range) {}
 
+  DECLARE_UNOP(Int32)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+  void PrintParams(std::ostream&) const;
+
+  Range range() const { return range_; }
+
+ private:
+  Range range_;
+};
+
+class AssertRangeFloat64 : public FixedInputNodeT<1, AssertRangeFloat64> {
+ public:
+  AssertRangeFloat64(uint64_t bitfield, Range range)
+      : Base(bitfield), range_(range) {}
+
+  DECLARE_UNOP(Float64)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+  void PrintParams(std::ostream&) const;
+
+  Range range() const { return range_; }
+
+ private:
+  Range range_;
+};
+
+class CheckHomomorphicMap : public FixedInputNodeT<1, CheckHomomorphicMap> {
+  using Base = FixedInputNodeT<1, CheckHomomorphicMap>;
+
+ public:
+  explicit CheckHomomorphicMap(
+      uint64_t bitfield, compiler::NameRef name,
+      compiler::WeakHomomorphicFixedArrayRef homomorphic_array,
+      int handler_value, CheckType check_type)
+      : Base(CheckTypeBitField::update(bitfield, check_type)),
+        name_(name),
+        homomorphic_array_(homomorphic_array),
+        handler_value_(handler_value) {}
+
+  static constexpr OpProperties kProperties = OpProperties::EagerDeopt() |
+                                              OpProperties::CanRead() |
+                                              OpProperties::DeferredCall();
+  DECLARE_INPUTS(Object)
+  DECLARE_INPUT_TYPES(Tagged)
+
+  int handler_value() const { return handler_value_; }
+  compiler::NameRef name() const { return name_; }
+  compiler::WeakHomomorphicFixedArrayRef homomorphic_array() const {
+    return homomorphic_array_;
+  }
+  CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
+
+  auto options() const {
+    return std::tuple{name_, homomorphic_array_, handler_value_, check_type()};
+  }
+
+  int MaxCallStackArgs() const;
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+  void PrintParams(std::ostream&) const;
+
+ private:
+  using CheckTypeBitField = NextBitField<CheckType, 1>;
+  const compiler::NameRef name_;
+  const compiler::WeakHomomorphicFixedArrayRef homomorphic_array_;
+  const int handler_value_;
+};
+
+class CheckMaps : public FixedInputNodeT<1, CheckMaps> {
  public:
   explicit CheckMaps(uint64_t bitfield, const compiler::ZoneRefSet<Map>& maps,
                      CheckType check_type)
@@ -7662,14 +7065,14 @@ class CheckMaps : public FixedInputNodeT<1, CheckMaps> {
 
   static constexpr OpProperties kProperties =
       OpProperties::EagerDeopt() | OpProperties::CanRead();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Receiver)
+  DECLARE_INPUT_TYPES(Tagged)
 
   const compiler::ZoneRefSet<Map>& maps() const { return maps_; }
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
-
-  static constexpr int kReceiverIndex = 0;
-  Input receiver_input() { return input(kReceiverIndex); }
+  void set_check_type(CheckType check_type) {
+    set_bitfield(CheckTypeBitField::update(bitfield(), check_type));
+  }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -7684,8 +7087,6 @@ class CheckMaps : public FixedInputNodeT<1, CheckMaps> {
 
 class CheckMapsWithMigrationAndDeopt
     : public FixedInputNodeT<1, CheckMapsWithMigrationAndDeopt> {
-  using Base = FixedInputNodeT<1, CheckMapsWithMigrationAndDeopt>;
-
  public:
   explicit CheckMapsWithMigrationAndDeopt(uint64_t bitfield,
                                           const compiler::ZoneRefSet<Map>& maps,
@@ -7701,15 +7102,14 @@ class CheckMapsWithMigrationAndDeopt
       OpProperties::EagerDeopt() | OpProperties::DeferredCall() |
       OpProperties::CanAllocate() | OpProperties::CanWrite() |
       OpProperties::CanRead();
-
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Receiver)
+  DECLARE_INPUT_TYPES(Tagged)
 
   const compiler::ZoneRefSet<Map>& maps() const { return maps_; }
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
-
-  static constexpr int kReceiverIndex = 0;
-  Input receiver_input() { return input(kReceiverIndex); }
+  void set_check_type(CheckType check_type) {
+    set_bitfield(CheckTypeBitField::update(bitfield(), check_type));
+  }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -7725,8 +7125,6 @@ class CheckMapsWithMigrationAndDeopt
 
 class CheckMapsWithAlreadyLoadedMap
     : public FixedInputNodeT<2, CheckMapsWithAlreadyLoadedMap> {
-  using Base = FixedInputNodeT<2, CheckMapsWithAlreadyLoadedMap>;
-
  public:
   explicit CheckMapsWithAlreadyLoadedMap(uint64_t bitfield,
                                          const compiler::ZoneRefSet<Map>& maps)
@@ -7737,13 +7135,10 @@ class CheckMapsWithAlreadyLoadedMap
 
   static constexpr OpProperties kProperties =
       OpProperties::EagerDeopt() | OpProperties::CanRead();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Receiver, Map)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   const compiler::ZoneRefSet<Map>& maps() const { return maps_; }
-
-  Input object_input() { return input(0); }
-  Input map_input() { return input(1); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -7756,21 +7151,16 @@ class CheckMapsWithAlreadyLoadedMap
 };
 
 class CheckValue : public FixedInputNodeT<1, CheckValue> {
-  using Base = FixedInputNodeT<1, CheckValue>;
-
  public:
   explicit CheckValue(uint64_t bitfield, const compiler::HeapObjectRef value,
                       DeoptimizeReason reason)
       : Base(bitfield | ReasonField::encode(reason)), value_(value) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_UNOP(Tagged)
 
   compiler::HeapObjectRef value() const { return value_; }
 
-  static constexpr int kTargetIndex = 0;
-  Input target_input() { return input(kTargetIndex); }
 
 #ifdef V8_COMPRESS_POINTERS
   void MarkTaggedInputsAsDecompressing() {
@@ -7791,21 +7181,15 @@ class CheckValue : public FixedInputNodeT<1, CheckValue> {
 };
 
 class CheckValueEqualsInt32 : public FixedInputNodeT<1, CheckValueEqualsInt32> {
-  using Base = FixedInputNodeT<1, CheckValueEqualsInt32>;
-
  public:
   explicit CheckValueEqualsInt32(uint64_t bitfield, int32_t value,
                                  DeoptimizeReason reason)
       : Base(bitfield | ReasonField::encode(reason)), value_(value) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
+  DECLARE_UNOP(Int32)
 
   int32_t value() const { return value_; }
-
-  static constexpr int kTargetIndex = 0;
-  Input target_input() { return input(kTargetIndex); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -7820,21 +7204,15 @@ class CheckValueEqualsInt32 : public FixedInputNodeT<1, CheckValueEqualsInt32> {
 };
 
 class CheckFloat64SameValue : public FixedInputNodeT<1, CheckFloat64SameValue> {
-  using Base = FixedInputNodeT<1, CheckFloat64SameValue>;
-
  public:
   explicit CheckFloat64SameValue(uint64_t bitfield, Float64 value,
                                  DeoptimizeReason reason)
       : Base(bitfield | ReasonField::encode(reason)), value_(value) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kFloat64};
+  DECLARE_UNOP(Float64)
 
   Float64 value() const { return value_; }
-
-  static constexpr int kTargetIndex = 0;
-  Input target_input() { return input(kTargetIndex); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -7850,8 +7228,6 @@ class CheckFloat64SameValue : public FixedInputNodeT<1, CheckFloat64SameValue> {
 
 class CheckValueEqualsString
     : public FixedInputNodeT<1, CheckValueEqualsString> {
-  using Base = FixedInputNodeT<1, CheckValueEqualsString>;
-
  public:
   explicit CheckValueEqualsString(uint64_t bitfield,
                                   compiler::InternalizedStringRef value,
@@ -7862,13 +7238,9 @@ class CheckValueEqualsString
   static constexpr OpProperties kProperties = OpProperties::CanAllocate() |
                                               OpProperties::EagerDeopt() |
                                               OpProperties::DeferredCall();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_UNOP(Tagged)
 
   compiler::InternalizedStringRef value() const { return value_; }
-
-  static constexpr int kTargetIndex = 0;
-  Input target_input() { return input(kTargetIndex); }
 
   int MaxCallStackArgs() const { return 0; }
   void SetValueLocationConstraints();
@@ -7884,20 +7256,12 @@ class CheckValueEqualsString
 };
 
 class CheckDynamicValue : public FixedInputNodeT<2, CheckDynamicValue> {
-  using Base = FixedInputNodeT<2, CheckDynamicValue>;
-
  public:
   explicit CheckDynamicValue(uint64_t bitfield, DeoptimizeReason reason)
       : Base(bitfield | ReasonField::encode(reason)) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
-
-  static constexpr int kFirstIndex = 0;
-  static constexpr int kSecondIndex = 1;
-  Input first_input() { return input(kFirstIndex); }
-  Input second_input() { return input(kSecondIndex); }
+  DECLARE_BINOP(Tagged, Tagged)
 
 #ifdef V8_COMPRESS_POINTERS
   void MarkTaggedInputsAsDecompressing() {
@@ -7915,19 +7279,11 @@ class CheckDynamicValue : public FixedInputNodeT<2, CheckDynamicValue> {
 };
 
 class CheckSmi : public FixedInputNodeT<1, CheckSmi> {
-  using Base = FixedInputNodeT<1, CheckSmi>;
-
  public:
   explicit CheckSmi(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  static constexpr int kReceiverIndex = 0;
-  Input receiver_input() { return input(kReceiverIndex); }
-
-  using Node::set_input;
+  DECLARE_UNOP(Tagged)
 
 #ifdef V8_COMPRESS_POINTERS
   void MarkTaggedInputsAsDecompressing() {
@@ -7937,27 +7293,20 @@ class CheckSmi : public FixedInputNodeT<1, CheckSmi> {
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class CheckNumber : public FixedInputNodeT<1, CheckNumber> {
-  using Base = FixedInputNodeT<1, CheckNumber>;
-
  public:
   explicit CheckNumber(uint64_t bitfield, Object::Conversion mode)
       : Base(bitfield), mode_(mode) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_UNOP(Tagged)
 
-  static constexpr int kReceiverIndex = 0;
-  Input receiver_input() { return input(kReceiverIndex); }
   Object::Conversion mode() const { return mode_; }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   auto options() const { return std::tuple{mode_}; }
 
@@ -7966,17 +7315,11 @@ class CheckNumber : public FixedInputNodeT<1, CheckNumber> {
 };
 
 class CheckHeapObject : public FixedInputNodeT<1, CheckHeapObject> {
-  using Base = FixedInputNodeT<1, CheckHeapObject>;
-
  public:
   explicit CheckHeapObject(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  static constexpr int kReceiverIndex = 0;
-  Input receiver_input() { return input(kReceiverIndex); }
+  DECLARE_UNOP(Tagged)
 
 #ifdef V8_COMPRESS_POINTERS
   void MarkTaggedInputsAsDecompressing() {
@@ -7986,27 +7329,21 @@ class CheckHeapObject : public FixedInputNodeT<1, CheckHeapObject> {
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class CheckSymbol : public FixedInputNodeT<1, CheckSymbol> {
-  using Base = FixedInputNodeT<1, CheckSymbol>;
-
  public:
   explicit CheckSymbol(uint64_t bitfield, CheckType check_type)
       : Base(CheckTypeBitField::update(bitfield, check_type)) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Receiver)
+  DECLARE_INPUT_TYPES(Tagged)
 
-  static constexpr int kReceiverIndex = 0;
-  Input receiver_input() { return input(kReceiverIndex); }
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   auto options() const { return std::tuple{check_type()}; }
 
@@ -8015,8 +7352,6 @@ class CheckSymbol : public FixedInputNodeT<1, CheckSymbol> {
 };
 
 class CheckInstanceType : public FixedInputNodeT<1, CheckInstanceType> {
-  using Base = FixedInputNodeT<1, CheckInstanceType>;
-
  public:
   explicit CheckInstanceType(uint64_t bitfield, CheckType check_type,
                              const InstanceType first_instance_type,
@@ -8028,11 +7363,7 @@ class CheckInstanceType : public FixedInputNodeT<1, CheckInstanceType> {
   }
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  static constexpr int kReceiverIndex = 0;
-  Input receiver_input() { return input(kReceiverIndex); }
+  DECLARE_UNOP(Tagged)
 
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
 
@@ -8054,23 +7385,18 @@ class CheckInstanceType : public FixedInputNodeT<1, CheckInstanceType> {
 };
 
 class CheckString : public FixedInputNodeT<1, CheckString> {
-  using Base = FixedInputNodeT<1, CheckString>;
-
  public:
   explicit CheckString(uint64_t bitfield, CheckType check_type)
       : Base(CheckTypeBitField::update(bitfield, check_type)) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Receiver)
+  DECLARE_INPUT_TYPES(Tagged)
 
-  static constexpr int kReceiverIndex = 0;
-  Input receiver_input() { return input(kReceiverIndex); }
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   auto options() const { return std::tuple{check_type()}; }
 
@@ -8078,50 +7404,21 @@ class CheckString : public FixedInputNodeT<1, CheckString> {
   using CheckTypeBitField = NextBitField<CheckType, 1>;
 };
 
-class CheckSeqOneByteString : public FixedInputNodeT<1, CheckSeqOneByteString> {
-  using Base = FixedInputNodeT<1, CheckSeqOneByteString>;
-
- public:
-  explicit CheckSeqOneByteString(uint64_t bitfield, CheckType check_type)
-      : Base(CheckTypeBitField::update(bitfield, check_type)) {}
-
-  static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  static constexpr int kReceiverIndex = 0;
-  Input receiver_input() { return input(kReceiverIndex); }
-  CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-
-  auto options() const { return std::tuple{check_type()}; }
-
- private:
-  using CheckTypeBitField = NextBitField<CheckType, 1>;
-};
 
 class CheckStringOrStringWrapper
     : public FixedInputNodeT<1, CheckStringOrStringWrapper> {
-  using Base = FixedInputNodeT<1, CheckStringOrStringWrapper>;
-
  public:
   explicit CheckStringOrStringWrapper(uint64_t bitfield, CheckType check_type)
       : Base(CheckTypeBitField::update(bitfield, check_type)) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Receiver)
+  DECLARE_INPUT_TYPES(Tagged)
 
-  static constexpr int kReceiverIndex = 0;
-  Input receiver_input() { return input(kReceiverIndex); }
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   auto options() const { return std::tuple{check_type()}; }
 
@@ -8130,23 +7427,18 @@ class CheckStringOrStringWrapper
 };
 
 class CheckStringOrOddball : public FixedInputNodeT<1, CheckStringOrOddball> {
-  using Base = FixedInputNodeT<1, CheckStringOrOddball>;
-
  public:
   explicit CheckStringOrOddball(uint64_t bitfield, CheckType check_type)
       : Base(CheckTypeBitField::update(bitfield, check_type)) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Receiver)
+  DECLARE_INPUT_TYPES(Tagged)
 
-  static constexpr int kReceiverIndex = 0;
-  Input receiver_input() { return input(kReceiverIndex); }
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   auto options() const { return std::tuple{check_type()}; }
 
@@ -8156,23 +7448,18 @@ class CheckStringOrOddball : public FixedInputNodeT<1, CheckStringOrOddball> {
 
 class CheckDetectableCallable
     : public FixedInputNodeT<1, CheckDetectableCallable> {
-  using Base = FixedInputNodeT<1, CheckDetectableCallable>;
-
  public:
   explicit CheckDetectableCallable(uint64_t bitfield, CheckType check_type)
       : Base(CheckTypeBitField::update(bitfield, check_type)) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Receiver)
+  DECLARE_INPUT_TYPES(Tagged)
 
-  static constexpr int kReceiverIndex = 0;
-  Input receiver_input() { return input(kReceiverIndex); }
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream& out) const {}
 
   auto options() const { return std::tuple{check_type()}; }
 
@@ -8182,8 +7469,6 @@ class CheckDetectableCallable
 
 class CheckMapsWithMigration
     : public FixedInputNodeT<1, CheckMapsWithMigration> {
-  using Base = FixedInputNodeT<1, CheckMapsWithMigration>;
-
  public:
   explicit CheckMapsWithMigration(uint64_t bitfield,
                                   const compiler::ZoneRefSet<Map>& maps,
@@ -8194,14 +7479,15 @@ class CheckMapsWithMigration
       OpProperties::EagerDeopt() | OpProperties::DeferredCall() |
       OpProperties::CanAllocate() | OpProperties::CanWrite() |
       OpProperties::CanRead();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Receiver)
+  DECLARE_INPUT_TYPES(Tagged)
 
   const compiler::ZoneRefSet<Map>& maps() const { return maps_; }
 
-  static constexpr int kReceiverIndex = 0;
-  Input receiver_input() { return input(kReceiverIndex); }
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
+  void set_check_type(CheckType check_type) {
+    set_bitfield(CheckTypeBitField::update(bitfield(), check_type));
+  }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -8214,8 +7500,6 @@ class CheckMapsWithMigration
 };
 
 class MigrateMapIfNeeded : public FixedInputValueNodeT<2, MigrateMapIfNeeded> {
-  using Base = FixedInputValueNodeT<2, MigrateMapIfNeeded>;
-
  public:
   explicit MigrateMapIfNeeded(uint64_t bitfield) : Base(bitfield) {}
 
@@ -8223,64 +7507,67 @@ class MigrateMapIfNeeded : public FixedInputValueNodeT<2, MigrateMapIfNeeded> {
       OpProperties::EagerDeopt() | OpProperties::DeferredCall() |
       OpProperties::CanAllocate() | OpProperties::CanWrite() |
       OpProperties::CanRead();
-
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
-
-  static constexpr int kMapIndex = 0;
-  static constexpr int kObjectIndex = 1;
-
-  Input object_input() { return input(kObjectIndex); }
-  Input map_input() { return input(kMapIndex); }
+  DECLARE_INPUTS(Map, Object)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class CheckCacheIndicesNotCleared
     : public FixedInputNodeT<2, CheckCacheIndicesNotCleared> {
-  using Base = FixedInputNodeT<2, CheckCacheIndicesNotCleared>;
-
  public:
   explicit CheckCacheIndicesNotCleared(uint64_t bitfield) : Base(bitfield) {}
+
   static constexpr OpProperties kProperties =
       OpProperties::EagerDeopt() | OpProperties::CanRead();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32};
-
-  static constexpr int kEnumIndices = 0;
-  Input indices_input() { return input(kEnumIndices); }
-  static constexpr int kCacheLength = 1;
-  Input length_input() { return input(kCacheLength); }
+  DECLARE_INPUTS(EnumIndices, CacheLength)
+  DECLARE_INPUT_TYPES(Tagged, Int32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
+};
+
+class CheckMaglevType : public FixedInputNodeT<1, CheckMaglevType> {
+ public:
+  explicit CheckMaglevType(uint64_t bitfield, NodeType expected_type)
+      : Base(bitfield), expected_type_(expected_type) {}
+
+  static constexpr OpProperties kProperties =
+      OpProperties::CanRead() | OpProperties::Call();
+  DECLARE_INPUTS(Value)
+  DECLARE_INPUT_TYPES(Tagged)
+
+  NodeType expected_type() const { return expected_type_; }
+  void set_expected_type(NodeType expected_type) {
+    expected_type_ = expected_type;
+  }
+
+  int MaxCallStackArgs() const;
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+  void PrintParams(std::ostream&) const;
+
+  auto options() const { return std::tuple{expected_type_}; }
+
+ private:
+  NodeType expected_type_;
 };
 
 class CheckJSDataViewBounds : public FixedInputNodeT<2, CheckJSDataViewBounds> {
-  using Base = FixedInputNodeT<2, CheckJSDataViewBounds>;
-
  public:
   explicit CheckJSDataViewBounds(uint64_t bitfield,
                                  ExternalArrayType element_type)
       : Base(bitfield), element_type_(element_type) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32};
-
-  static constexpr int kReceiverIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  Input receiver_input() { return input(kReceiverIndex); }
-  Input index_input() { return input(kIndexIndex); }
+  DECLARE_INPUTS(Index, ByteLength)
+  DECLARE_INPUT_TYPES(Int32, IntPtr)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   auto options() const { return std::tuple{element_type_}; }
 
@@ -8292,22 +7579,15 @@ class CheckJSDataViewBounds : public FixedInputNodeT<2, CheckJSDataViewBounds> {
 
 class LoadTypedArrayLength
     : public FixedInputValueNodeT<1, LoadTypedArrayLength> {
-  using Base = FixedInputValueNodeT<1, LoadTypedArrayLength>;
-
  public:
   explicit LoadTypedArrayLength(uint64_t bitfield, ElementsKind elements_kind)
       : Base(bitfield), elements_kind_(elements_kind) {}
   static constexpr OpProperties kProperties =
       OpProperties::IntPtr() | OpProperties::CanRead();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  static constexpr int kReceiverIndex = 0;
-  Input receiver_input() { return input(kReceiverIndex); }
+  DECLARE_UNOP(Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   auto options() const { return std::tuple{elements_kind_}; }
 
@@ -8317,47 +7597,67 @@ class LoadTypedArrayLength
   ElementsKind elements_kind_;
 };
 
-class CheckTypedArrayNotDetached
-    : public FixedInputNodeT<1, CheckTypedArrayNotDetached> {
-  using Base = FixedInputNodeT<1, CheckTypedArrayNotDetached>;
-
+class LoadDataViewByteLength
+    : public FixedInputValueNodeT<1, LoadDataViewByteLength> {
  public:
-  explicit CheckTypedArrayNotDetached(uint64_t bitfield) : Base(bitfield) {}
+  explicit LoadDataViewByteLength(uint64_t bitfield) : Base(bitfield) {}
   static constexpr OpProperties kProperties =
-      OpProperties::EagerDeopt() | OpProperties::CanRead();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  static constexpr int kObjectIndex = 0;
-  Input object_input() { return input(kObjectIndex); }
+      OpProperties::IntPtr() | OpProperties::CanRead();
+  DECLARE_UNOP(Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
+
+  auto options() const { return std::tuple{}; }
+};
+
+class LoadDataViewDataPointer
+    : public FixedInputValueNodeT<1, LoadDataViewDataPointer> {
+ public:
+  explicit LoadDataViewDataPointer(uint64_t bitfield) : Base(bitfield) {}
+  static constexpr OpProperties kProperties =
+      OpProperties::RawPtr() | OpProperties::CanRead();
+  DECLARE_UNOP(Tagged)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+
+  auto options() const { return std::tuple{}; }
+};
+
+class CheckTypedArrayValid : public FixedInputNodeT<1, CheckTypedArrayValid> {
+ public:
+  explicit CheckTypedArrayValid(uint64_t bitfield, TypedArrayAccessMode mode)
+      : Base(bitfield | AccessModeField::encode(mode)) {}
+  static constexpr OpProperties kProperties =
+      OpProperties::EagerDeopt() | OpProperties::CanRead();
+  DECLARE_UNOP(Tagged)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+
+  auto options() const { return std::tuple{access_mode()}; }
+
+  TypedArrayAccessMode access_mode() const {
+    return AccessModeField::decode(bitfield());
+  }
+
+ private:
+  using AccessModeField = NextBitField<TypedArrayAccessMode, 1>;
 };
 
 class CheckTypedArrayBounds : public FixedInputNodeT<2, CheckTypedArrayBounds> {
-  using Base = FixedInputNodeT<2, CheckTypedArrayBounds>;
-
  public:
   explicit CheckTypedArrayBounds(uint64_t bitfield) : Base(bitfield) {}
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kInt32, ValueRepresentation::kIntPtr};
-
-  static constexpr int kIndexIndex = 0;
-  static constexpr int kLengthIndex = 1;
-  Input index_input() { return input(kIndexIndex); }
-  Input length_input() { return input(kLengthIndex); }
+  DECLARE_INPUTS(Index, Length)
+  DECLARE_INPUT_TYPES(Int32, IntPtr)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class CheckInt32Condition : public FixedInputNodeT<2, CheckInt32Condition> {
-  using Base = FixedInputNodeT<2, CheckInt32Condition>;
-
  public:
   explicit CheckInt32Condition(uint64_t bitfield, AssertCondition condition,
                                DeoptimizeReason reason)
@@ -8365,13 +7665,7 @@ class CheckInt32Condition : public FixedInputNodeT<2, CheckInt32Condition> {
              ReasonField::encode(reason)) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kInt32, ValueRepresentation::kInt32};
-
-  static constexpr int kLeftIndex = 0;
-  static constexpr int kRightIndex = 1;
-  Input left_input() { return input(kLeftIndex); }
-  Input right_input() { return input(kRightIndex); }
+  DECLARE_BINOP(Int32, Int32)
 
   AssertCondition condition() const {
     return ConditionField::decode(bitfield());
@@ -8379,7 +7673,6 @@ class CheckInt32Condition : public FixedInputNodeT<2, CheckInt32Condition> {
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const;
 
   auto options() const { return std::tuple{condition(), deoptimize_reason()}; }
 
@@ -8387,91 +7680,145 @@ class CheckInt32Condition : public FixedInputNodeT<2, CheckInt32Condition> {
 
  private:
   using ConditionField =
-      ReasonField::Next<AssertCondition, base::bits::WhichPowerOfTwo<size_t>(
-                                             base::bits::RoundUpToPowerOfTwo32(
-                                                 kNumAssertConditions))>;
+      ReasonField::Next<AssertCondition,
+                        base::bits::WhichPowerOfTwo<size_t>(
+                            std::bit_ceil<uint32_t>(kNumAssertConditions))>;
 };
 
-class Throw : public FixedInputNodeT<1, Throw> {
-  using Base = FixedInputNodeT<1, Throw>;
-
+// AssumeMap is a hint for Turboshaft's LateLoadElimination: it tells it that
+// the input has a specific map (or set of possible maps). LateLoadElimination
+// then uses this for alias analysis: 2 objects with different maps cannot
+// alias. AssumeMaps are removed from the graph after LateLoadElimination.
+// Note that we only need to insert AssumeMap when Maglev has knowledge about
+// the map of something without inserting CheckMaps: when the graph contains a
+// CheckMap, the MachineLoweringPhase of Turboshaft will take care of inserting
+// an AssumeMap when lowering the CheckMap. So for instance, when Maglev loads a
+// property backing store, it doesn't insert a CheckMap because it knows that
+// the map is {property_array_map}, but Turboshaft needs an AssumeMap in order
+// to realize this.
+class AssumeMap : public FixedInputNodeT<1, AssumeMap> {
  public:
-  static constexpr OpProperties kProperties = OpProperties::CanThrow() |
-                                              OpProperties::Call() |
-                                              OpProperties::NotIdempotent();
+  explicit AssumeMap(uint64_t bitfield, const compiler::ZoneRefSet<Map>& maps)
+      : Base(bitfield), maps_(maps) {}
 
-#define THROW_FUNCTIONS_LIST(V)          \
-  V(kThrow)                              \
-  V(kReThrow)                            \
-  V(kThrowAccessedUninitializedVariable) \
-  V(kThrowSuperNotCalled)                \
-  V(kThrowSuperAlreadyCalledError)       \
-  V(kThrowIteratorError)                 \
-  V(kThrowSymbolIteratorInvalid)         \
-  V(kThrowConstructorNonCallableError)   \
-  V(kThrowRangeError)                    \
-  V(kThrowConstructorReturnedNonObject)
+  DECLARE_INPUTS(Object)
+  DECLARE_INPUT_TYPES(Tagged)
 
-  enum Function : uint8_t {
-#define DECLARE_FUNCTION(Name) Name,
-    THROW_FUNCTIONS_LIST(DECLARE_FUNCTION)
-#undef DECLARE_FUNCTION
-  };
+  // AssumeMap doesn't really read memory (it doesn't do anything: it's just a
+  // no-op eventually), but it's validity depends on memory not changing, so we
+  // mark it as CanRead.
+  static constexpr OpProperties kProperties = OpProperties::CanRead();
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
 
-  explicit Throw(uint64_t bitfield, Function function, bool has_input)
-      : Base(HasInputBitField::update(
-            FunctionBitField::update(bitfield, function), has_input)) {}
+  const compiler::ZoneRefSet<Map>& maps() { return maps_; }
+
+  auto options() const { return std::tuple{maps_}; }
+
+ private:
+  using CheckTypeBitField = NextBitField<CheckType, 1>;
+  const compiler::ZoneRefSet<Map> maps_;
+};
+
+class AssumeType : public NodeT<AssumeType> {
+ public:
+  explicit AssumeType(uint64_t bitfield, NodeType type)
+      : Base(bitfield), asserted_type_(type) {}
+
+  static constexpr OpProperties kProperties = OpProperties::Pure();
+
+  NodeType asserted_type() const { return asserted_type_; }
+  auto options() const { return std::tuple{asserted_type_}; }
+  void VerifyInputs() const { DCHECK_EQ(input_count(), 1); }
+#ifdef V8_COMPRESS_POINTERS
+  void MarkTaggedInputsAsDecompressing() { UNREACHABLE(); }
+#endif
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+
+ private:
+  const NodeType asserted_type_;
+};
+
+class Retain : public FixedInputNodeT<1, Retain> {
+ public:
+  explicit Retain(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties = OpProperties::NotIdempotent();
+
+  DECLARE_INPUTS(Value)
+  DECLARE_INPUT_TYPES(Tagged)
+
+#ifdef V8_COMPRESS_POINTERS
+  void MarkTaggedInputsAsDecompressing() {
+    // Don't need to decompress just to keep the object alive.
+  }
+#endif
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
+
+class TurbofanStaticAssert : public FixedInputNodeT<1, TurbofanStaticAssert> {
+ public:
+  explicit TurbofanStaticAssert(uint64_t bitfield) : Base(bitfield) {}
+
+  DECLARE_INPUTS(Check)
+  DECLARE_INPUT_TYPES(Tagged)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
+
+class AssertPeeled : public FixedInputNodeT<0, AssertPeeled> {
+ public:
+  explicit AssertPeeled(uint64_t bitfield, bool expect_peeled)
+      : Base(ExpectPeeledField::update(bitfield, expect_peeled)) {}
+
+  constexpr bool expect_peeled() const {
+    return ExpectPeeledField::decode(bitfield());
+  }
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+
+  auto options() const { return std::tuple{expect_peeled()}; }
+
+ private:
+  using ExpectPeeledField = NextBitField<bool, 1>;
+};
+
+class AssertEscapeAnalysisElided
+    : public FixedInputNodeT<1, AssertEscapeAnalysisElided> {
+ public:
+  explicit AssertEscapeAnalysisElided(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties = OpProperties::Pure();
+
+  DECLARE_INPUTS(Value)
+  DECLARE_INPUT_TYPES(Tagged)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
+
+class MajorGCForCompilerTesting
+    : public FixedInputNodeT<0, MajorGCForCompilerTesting> {
+ public:
+  explicit MajorGCForCompilerTesting(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties = OpProperties::NotIdempotent() |
+                                              OpProperties::CanAllocate() |
+                                              OpProperties::Call();
+  static constexpr typename Base::InputRepresentations kInputRepresentations{};
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const;
-  void MarkTaggedInputsAsDecompressing();
-
-  Function function() const { return FunctionBitField::decode(bitfield()); }
-
-  Runtime::FunctionId runtime_function() const {
-    switch (function()) {
-#define CASE(Name)            \
-  case Throw::Function::Name: \
-    return Runtime::Name;
-      THROW_FUNCTIONS_LIST(CASE)
-#undef CASE
-    }
-  }
-
-  bool has_input() const { return HasInputBitField::decode(bitfield()); }
-  Input value_input() {
-    DCHECK(has_input());
-    return input(0);
-  }
-
-  void VerifyInputs() const {}
-
-  auto options() const { return std::tuple{function(), has_input()}; }
-
-  void UpdateBitfield(Function function, bool has_input) {
-    set_bitfield(FunctionBitField::update(bitfield(), function));
-    set_bitfield(HasInputBitField::update(bitfield(), has_input));
-  }
-
- private:
-  static constexpr int kNumberOfBitsForFunction = 4;
-#define COUNT(Name) +1
-  static constexpr int kNumberOfFunctions = 0 THROW_FUNCTIONS_LIST(COUNT);
-#undef COUNT
-  static_assert(kNumberOfFunctions < 1 << kNumberOfBitsForFunction);
-  using FunctionBitField = NextBitField<Function, kNumberOfBitsForFunction>;
-
-  using HasInputBitField = FunctionBitField::Next<bool, 1>;
 };
 
 class DebugBreak : public FixedInputNodeT<0, DebugBreak> {
-  using Base = FixedInputNodeT<0, DebugBreak>;
-
  public:
   explicit DebugBreak(uint64_t bitfield) : Base(bitfield) {}
 
@@ -8479,19 +7826,15 @@ class DebugBreak : public FixedInputNodeT<0, DebugBreak> {
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
-class Dead : public NodeT<Dead> {
-  using Base = NodeT<Dead>;
-
+class Dead : public FixedInputNodeT<0, Dead> {
  public:
   static constexpr OpProperties kProperties =
       OpProperties::ForValueRepresentation(ValueRepresentation::kNone);
 
   void SetValueLocationConstraints() {}
   void GenerateCode(MaglevAssembler*, const ProcessingState&) { UNREACHABLE(); }
-  void PrintParams(std::ostream&) const {}
   void VerifyInputs() const {}
   void MarkTaggedInputsAsDecompressing() { UNREACHABLE(); }
 
@@ -8501,8 +7844,6 @@ class Dead : public NodeT<Dead> {
 
 class FunctionEntryStackCheck
     : public FixedInputNodeT<0, FunctionEntryStackCheck> {
-  using Base = FixedInputNodeT<0, FunctionEntryStackCheck>;
-
  public:
   explicit FunctionEntryStackCheck(uint64_t bitfield) : Base(bitfield) {}
 
@@ -8517,13 +7858,10 @@ class FunctionEntryStackCheck
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class CheckedInternalizedString
     : public FixedInputValueNodeT<1, CheckedInternalizedString> {
-  using Base = FixedInputValueNodeT<1, CheckedInternalizedString>;
-
  public:
   explicit CheckedInternalizedString(uint64_t bitfield, CheckType check_type)
       : Base(CheckTypeBitField::update(bitfield, check_type)) {
@@ -8532,16 +7870,12 @@ class CheckedInternalizedString
 
   static constexpr OpProperties kProperties =
       OpProperties::EagerDeopt() | OpProperties::TaggedValue();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_UNOP(Tagged)
 
-  static constexpr int kObjectIndex = 0;
-  Input object_input() { return Node::input(kObjectIndex); }
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   auto options() const { return std::tuple{check_type()}; }
 
@@ -8553,8 +7887,6 @@ class CheckedInternalizedString
 
 class CheckedObjectToIndex
     : public FixedInputValueNodeT<1, CheckedObjectToIndex> {
-  using Base = FixedInputValueNodeT<1, CheckedObjectToIndex>;
-
  public:
   explicit CheckedObjectToIndex(uint64_t bitfield, CheckType check_type)
       : Base(CheckTypeBitField::update(bitfield, check_type)) {}
@@ -8562,17 +7894,13 @@ class CheckedObjectToIndex
   static constexpr OpProperties kProperties =
       OpProperties::EagerDeopt() | OpProperties::Int32() |
       OpProperties::DeferredCall() | OpProperties::ConversionNode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_UNOP(Tagged)
 
-  static constexpr int kObjectIndex = 0;
-  Input object_input() { return Node::input(kObjectIndex); }
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   auto options() const { return std::tuple{check_type()}; }
 
@@ -8581,8 +7909,6 @@ class CheckedObjectToIndex
 };
 
 class GetTemplateObject : public FixedInputValueNodeT<1, GetTemplateObject> {
-  using Base = FixedInputValueNodeT<1, GetTemplateObject>;
-
  public:
   explicit GetTemplateObject(
       uint64_t bitfield, compiler::SharedFunctionInfoRef shared_function_info,
@@ -8594,10 +7920,8 @@ class GetTemplateObject : public FixedInputValueNodeT<1, GetTemplateObject> {
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties =
       OpProperties::GenericRuntimeOrBuiltinCall();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input description() { return input(0); }
+  DECLARE_INPUTS(Description)
+  DECLARE_INPUT_TYPES(Tagged)
 
   compiler::SharedFunctionInfoRef shared_function_info() {
     return shared_function_info_;
@@ -8607,7 +7931,6 @@ class GetTemplateObject : public FixedInputValueNodeT<1, GetTemplateObject> {
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
  private:
   compiler::SharedFunctionInfoRef shared_function_info_;
@@ -8615,52 +7938,34 @@ class GetTemplateObject : public FixedInputValueNodeT<1, GetTemplateObject> {
 };
 
 class HasInPrototypeChain
-    : public FixedInputValueNodeT<1, HasInPrototypeChain> {
-  using Base = FixedInputValueNodeT<1, HasInPrototypeChain>;
-
+    : public FixedInputValueNodeT<2, HasInPrototypeChain> {
  public:
-  explicit HasInPrototypeChain(uint64_t bitfield,
-                               compiler::HeapObjectRef prototype)
-      : Base(bitfield), prototype_(prototype) {}
-
+  explicit HasInPrototypeChain(uint64_t bitfield) : Base(bitfield) {}
   // The implementation can enter user code in the deferred call (due to
   // proxied getPrototypeOf).
   static constexpr OpProperties kProperties =
       OpProperties::DeferredCall() | OpProperties::CanCallUserCode();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input object() { return input(0); }
-
-  compiler::HeapObjectRef prototype() { return prototype_; }
+  DECLARE_INPUTS(Object, Prototype)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const;
-
- private:
-  compiler::HeapObjectRef prototype_;
 };
 
 class BuiltinStringFromCharCode
     : public FixedInputValueNodeT<1, BuiltinStringFromCharCode> {
-  using Base = FixedInputValueNodeT<1, BuiltinStringFromCharCode>;
-
  public:
   explicit BuiltinStringFromCharCode(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanAllocate() | OpProperties::DeferredCall();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  Input code_input() { return input(0); }
+  DECLARE_INPUTS(CharCode)
+  DECLARE_INPUT_TYPES(Int32)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   NodeType type() const { return NodeType::kString; }
 };
@@ -8668,9 +7973,6 @@ class BuiltinStringFromCharCode
 class BuiltinStringPrototypeCharCodeOrCodePointAt
     : public FixedInputValueNodeT<2,
                                   BuiltinStringPrototypeCharCodeOrCodePointAt> {
-  using Base =
-      FixedInputValueNodeT<2, BuiltinStringPrototypeCharCodeOrCodePointAt>;
-
  public:
   enum Mode {
     kCharCodeAt,
@@ -8684,13 +7986,8 @@ class BuiltinStringPrototypeCharCodeOrCodePointAt
   static constexpr OpProperties kProperties =
       OpProperties::CanAllocate() | OpProperties::CanRead() |
       OpProperties::DeferredCall() | OpProperties::Int32();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32};
-
-  static constexpr int kStringIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  Input string_input() { return input(kStringIndex); }
-  Input index_input() { return input(kIndexIndex); }
+  DECLARE_INPUTS(String, Index)
+  DECLARE_INPUT_TYPES(Tagged, Int32)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -8707,45 +8004,18 @@ class BuiltinStringPrototypeCharCodeOrCodePointAt
   using ModeField = NextBitField<Mode, 1>;
 };
 
-class BuiltinSeqOneByteStringCharCodeAt
-    : public FixedInputValueNodeT<2, BuiltinSeqOneByteStringCharCodeAt> {
-  using Base = FixedInputValueNodeT<2, BuiltinSeqOneByteStringCharCodeAt>;
-
- public:
-  explicit BuiltinSeqOneByteStringCharCodeAt(uint64_t bitfield)
-      : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties =
-      OpProperties::CanRead() | OpProperties::Int32();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32};
-
-  static constexpr int kStringIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  Input string_input() { return input(kStringIndex); }
-  Input index_input() { return input(kIndexIndex); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-
-  NodeType type() const { return NodeType::kNumber; }
-};
 
 class MapPrototypeGet : public FixedInputValueNodeT<2, MapPrototypeGet> {
-  using Base = FixedInputValueNodeT<2, MapPrototypeGet>;
-
  public:
   explicit MapPrototypeGet(uint64_t bitfield) : Base(bitfield) {}
 
+  // Looking up a string key can allocate and internalize the key in place.
   static constexpr OpProperties kProperties =
       OpProperties::Call() | OpProperties::CanAllocate() |
-      OpProperties::CanRead() | OpProperties::TaggedValue();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
-
-  Input table_input() { return input(0); }
-  Input key_input() { return input(1); }
+      OpProperties::CanRead() | OpProperties::CanWrite() |
+      OpProperties::TaggedValue();
+  DECLARE_INPUTS(Table, Key)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   int MaxCallStackArgs() const {
     // Only implemented in Turbolev.
@@ -8754,46 +8024,34 @@ class MapPrototypeGet : public FixedInputValueNodeT<2, MapPrototypeGet> {
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class MapPrototypeGetInt32Key
     : public FixedInputValueNodeT<2, MapPrototypeGetInt32Key> {
-  using Base = FixedInputValueNodeT<2, MapPrototypeGetInt32Key>;
-
  public:
   explicit MapPrototypeGetInt32Key(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::CanAllocate() |
                                               OpProperties::CanRead() |
                                               OpProperties::TaggedValue();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32};
-
-  Input table_input() { return input(0); }
-  Input key_input() { return input(1); }
+  DECLARE_INPUTS(Table, Key)
+  DECLARE_INPUT_TYPES(Tagged, Int32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class SetPrototypeHas : public FixedInputValueNodeT<2, SetPrototypeHas> {
-  using Base = FixedInputValueNodeT<2, SetPrototypeHas>;
-
  public:
   explicit SetPrototypeHas(uint64_t bitfield) : Base(bitfield) {}
 
-  // CanAllocate is needed, since finding strings in hash tables does an
-  // equality comparison which flattens strings.
+  // Looking up a string key can allocate and internalize the key in place.
   static constexpr OpProperties kProperties =
       OpProperties::Call() | OpProperties::CanAllocate() |
-      OpProperties::CanRead() | OpProperties::TaggedValue();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
-
-  Input table_input() { return input(0); }
-  Input key_input() { return input(1); }
+      OpProperties::CanRead() | OpProperties::CanWrite() |
+      OpProperties::TaggedValue();
+  DECLARE_INPUTS(Table, Key)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   int MaxCallStackArgs() const {
     // Only implemented in Turbolev.
@@ -8804,13 +8062,115 @@ class SetPrototypeHas : public FixedInputValueNodeT<2, SetPrototypeHas> {
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
+};
+
+class WeakMapPrototypeGet
+    : public FixedInputValueNodeT<2, WeakMapPrototypeGet> {
+ public:
+  explicit WeakMapPrototypeGet(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties = OpProperties::Call() |
+                                              OpProperties::CanRead() |
+                                              OpProperties::TaggedValue();
+  DECLARE_INPUTS(Receiver, Key)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
+
+  int MaxCallStackArgs() const { UNREACHABLE(); }
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
+
+class StringSlice : public FixedInputValueNodeT<3, StringSlice> {
+ public:
+  explicit StringSlice(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties =
+      OpProperties::Call() | OpProperties::CanAllocate() |
+      OpProperties::CanRead() | OpProperties::TaggedValue();
+
+  int MaxCallStackArgs() const { return 0; }
+
+  DECLARE_INPUTS(String, StartIndex, EndIndex)
+  DECLARE_INPUT_TYPES(Tagged, Int32, Int32)
+
+  NodeType type() const { return NodeType::kString; }
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
+
+class StringSubstring : public FixedInputValueNodeT<3, StringSubstring> {
+ public:
+  explicit StringSubstring(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties =
+      OpProperties::Call() | OpProperties::CanAllocate() |
+      OpProperties::CanRead() | OpProperties::TaggedValue();
+
+  int MaxCallStackArgs() const { return 0; }
+
+  DECLARE_INPUTS(String, From, To)
+  DECLARE_INPUT_TYPES(Tagged, Int32, Int32)
+
+  NodeType type() const { return NodeType::kString; }
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
+
+class ObjectIsArray : public FixedInputValueNodeT<1, ObjectIsArray> {
+ public:
+  explicit ObjectIsArray(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties =
+      OpProperties::Call() | OpProperties::CanAllocate() |
+      OpProperties::CanThrow() | OpProperties::CanRead() |
+      OpProperties::TaggedValue();
+
+  int MaxCallStackArgs() const {
+    // Only implemented in Turbolev.
+    UNREACHABLE();
+  }
+
+  DECLARE_INPUTS(Value)
+  DECLARE_INPUT_TYPES(Tagged)
+
+  NodeType type() const { return NodeType::kBoolean; }
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
+
+// Identity node that carries an EagerDeoptInfo for JS-to-Wasm wrapper inlining.
+// When a JS call targets a Wasm function with numeric parameters, the
+// conversion builtins cannot lazy-deopt because the frame state would be a
+// JSToWasmBuiltinContinuation that the deoptimizer cannot handle
+// (crbug.com/493307329). To avoid this, we eagerly deopt if a numeric
+// argument is a JSReceiver (since only JSReceivers can trigger user JS via
+// valueOf/Symbol.toPrimitive during conversion). This node is emitted before
+// the call so that Maglev's generic frame state traversal handles the eager
+// deopt frame correctly. The turbolev-graph-builder translates it into a
+// Turboshaft ProcessWasmArgumentOp, from which the wasm-in-js-inlining
+// reducer extracts the frame state and uses it for the eager deopt guard.
+class ProcessWasmArgument
+    : public FixedInputValueNodeT<1, ProcessWasmArgument> {
+ public:
+  explicit ProcessWasmArgument(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties = OpProperties::EagerDeopt() |
+                                              OpProperties::TaggedValue() |
+                                              OpProperties::NotIdempotent();
+
+  DECLARE_INPUTS(Value)
+  DECLARE_INPUT_TYPES(Tagged)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
 };
 
 class CreateFastArrayElements
     : public FixedInputValueNodeT<1, CreateFastArrayElements> {
-  using Base = FixedInputValueNodeT<1, CreateFastArrayElements>;
-
  public:
   explicit CreateFastArrayElements(uint64_t bitfield,
                                    AllocationType allocation_type)
@@ -8820,47 +8180,32 @@ class CreateFastArrayElements
 
   static constexpr OpProperties kProperties =
       OpProperties::CanAllocate() | OpProperties::NotIdempotent();
-
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  Input length_input() { return input(0); }
+  DECLARE_INPUTS(Length)
+  DECLARE_INPUT_TYPES(Int32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
  private:
   const AllocationType allocation_type_;
 };
 
 class NewConsString : public FixedInputValueNodeT<3, NewConsString> {
-  using Base = FixedInputValueNodeT<3, NewConsString>;
-
  public:
   explicit NewConsString(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::CanAllocate();
-
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kInt32, ValueRepresentation::kTagged,
-      ValueRepresentation::kTagged};
-
-  Input length_input() { return input(0); }
-  Input first_input() { return input(1); }
-  Input second_input() { return input(2); }
+  DECLARE_INPUTS(Length, First, Second)
+  DECLARE_INPUT_TYPES(Int32, Tagged, Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   NodeType type() const { return NodeType::kString; }
 };
 
 class TransitionAndStoreArrayElement
-    : public FixedInputValueNodeT<3, TransitionAndStoreArrayElement> {
-  using Base = FixedInputValueNodeT<3, TransitionAndStoreArrayElement>;
-
+    : public FixedInputNodeT<3, TransitionAndStoreArrayElement> {
  public:
   explicit TransitionAndStoreArrayElement(uint64_t bitfield,
                                           const compiler::MapRef& fast_map,
@@ -8869,13 +8214,8 @@ class TransitionAndStoreArrayElement
 
   static constexpr OpProperties kProperties =
       OpProperties::AnySideEffects() | OpProperties::DeferredCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32,
-      ValueRepresentation::kTagged};
-
-  Input array_input() { return input(0); }
-  Input index_input() { return input(1); }
-  Input value_input() { return input(2); }
+  DECLARE_INPUTS(Array, Index, Value)
+  DECLARE_INPUT_TYPES(Tagged, Int32, Tagged)
 
   compiler::MapRef fast_map() const { return fast_map_; }
   compiler::MapRef double_map() const { return double_map_; }
@@ -8886,8 +8226,6 @@ class TransitionAndStoreArrayElement
   }
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-
-  void PrintParams(std::ostream&) const {}
 
  private:
   const compiler::MapRef fast_map_;
@@ -8990,33 +8328,32 @@ class PolymorphicAccessInfo {
         return data_load_.holder_.equals(other.data_load_.holder_) &&
                data_load_.field_index_ == other.data_load_.field_index_;
     }
+    UNREACHABLE();
   }
 
   size_t hash_value() const {
-    size_t hash = base::hash_value(kind_);
-    hash = base::hash_combine(hash, base::hash_value(representation_.kind()));
-    for (auto map : maps()) {
-      hash = base::hash_combine(hash, map.hash_value());
-    }
+    base::Hasher hasher;
+    hasher.Add(kind_);
+    hasher.Add(representation_.kind());
+    hasher.AddRange(maps());
+
     switch (kind_) {
       case kNotFound:
       case kStringLength:
         break;
       case kModuleExport:
       case kConstant:
-        hash = base::hash_combine(hash, constant_.hash_value());
+        hasher.Add(constant_);
         break;
       case kConstantDouble:
-        hash = base::hash_combine(hash, base::hash_value(constant_double_));
+        hasher.Add(constant_double_);
         break;
       case kDataLoad:
-        hash = base::hash_combine(
-            hash, base::hash_value(data_load_.holder_.hash_value()));
-        hash = base::hash_combine(
-            hash, base::hash_value(data_load_.field_index_.index()));
+        hasher.Add(data_load_.holder_);
+        hasher.Add(data_load_.field_index_.bit_field());
         break;
     }
-    return hash;
+    return hasher.hash();
   }
 
  private:
@@ -9078,10 +8415,38 @@ enum class LoadType {
   kNumber,
   kInternalizedString,
   kContext,
-  kLastLoadType = kContext,
+  kAnyHeapObject,  // Can be a HeapNumber
+  kLastLoadType = kAnyHeapObject,
 };
 constexpr int kLoadTypeBitSize =
     std::bit_width(static_cast<unsigned>(LoadType::kLastLoadType));
+
+inline std::ostream& operator<<(std::ostream& os, LoadType type) {
+  switch (type) {
+    case LoadType::kUnknown:
+      os << "Unknown";
+      break;
+    case LoadType::kSmi:
+      os << "Smi";
+      break;
+    case LoadType::kHeapNumber:
+      os << "HeapNumber";
+      break;
+    case LoadType::kNumber:
+      os << "Number";
+      break;
+    case LoadType::kInternalizedString:
+      os << "InternalizedString";
+      break;
+    case LoadType::kContext:
+      os << "Context";
+      break;
+    case LoadType::kAnyHeapObject:
+      os << "AnyHeapObject";
+      break;
+  }
+  return os;
+}
 
 constexpr inline NodeType NodeTypeFromLoadType(LoadType type) {
   switch (type) {
@@ -9097,7 +8462,10 @@ constexpr inline NodeType NodeTypeFromLoadType(LoadType type) {
       return NodeType::kInternalizedString;
     case LoadType::kContext:
       return NodeType::kContext;
+    case LoadType::kAnyHeapObject:
+      return NodeType::kAnyHeapObject;
   }
+  UNREACHABLE();
 }
 
 // This is either a NameRef, or an enum value.
@@ -9111,6 +8479,8 @@ class PropertyKey {
     // TODO(leszeks): We could probably share kStringLength with
     // kTypedArrayLength if needed.
     kStringLength,
+    kArrayBufferViewByteLength,
+    kArrayBufferViewDataPointer,
     kNone,
   };
   static constexpr int kTypeMask = 0x7;
@@ -9127,6 +8497,12 @@ class PropertyKey {
   }
 
   static PropertyKey StringLength() { return PropertyKey(kStringLength); }
+  static PropertyKey ArrayBufferViewByteLength() {
+    return PropertyKey(kArrayBufferViewByteLength);
+  }
+  static PropertyKey ArrayBufferViewDataPointer() {
+    return PropertyKey(kArrayBufferViewDataPointer);
+  }
 
   static PropertyKey None() { return PropertyKey(kNone); }
 
@@ -9177,6 +8553,12 @@ inline std::ostream& operator<<(std::ostream& os, PropertyKey key) {
     case PropertyKey::kStringLength:
       os << "String length";
       break;
+    case PropertyKey::kArrayBufferViewByteLength:
+      os << "TypedArray/DataView byteLength";
+      break;
+    case PropertyKey::kArrayBufferViewDataPointer:
+      os << "TypedArray/DataView data pointer";
+      break;
     case PropertyKey::kNone:
       os << "None";
       break;
@@ -9184,134 +8566,128 @@ inline std::ostream& operator<<(std::ostream& os, PropertyKey key) {
   return os;
 }
 
-class LoadTaggedField : public FixedInputValueNodeT<1, LoadTaggedField> {
-  using Base = FixedInputValueNodeT<1, LoadTaggedField>;
+enum class IsArrayLength { kNo, kYes };
 
+class LoadTaggedField : public FixedInputValueNodeT<1, LoadTaggedField> {
  public:
-  explicit LoadTaggedField(uint64_t bitfield, const int offset, LoadType type,
-                           bool is_const, PropertyKey property_key)
-      : Base(bitfield | LoadTypeField::encode(type) |
-             IsConstantLoadField::encode(is_const)),
+  explicit LoadTaggedField(uint64_t bitfield, const int offset, NodeType type,
+                           PropertyConstness constness,
+                           PropertyKey property_key,
+                           IsArrayLength is_array_length,
+                           compiler::OptionalMapRef stable_field_map = {})
+      : Base(
+            bitfield | ConstnessField::encode(constness) |
+            IsArrayLengthField::encode(is_array_length == IsArrayLength::kYes)),
         offset_(offset),
-        property_key_(property_key) {}
+        type_(type),
+        property_key_(property_key),
+        stable_field_map_(stable_field_map) {}
 
   static constexpr OpProperties kProperties = OpProperties::CanRead();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_UNOP(Tagged)
 
   int offset() const { return offset_; }
-  LoadType load_type() const { return LoadTypeField::decode(bitfield()); }
-  bool is_const() const { return IsConstantLoadField::decode(bitfield()); }
+  NodeType type() const { return type_; }
+  PropertyConstness constness() const {
+    return ConstnessField::decode(bitfield());
+  }
+  bool is_const() const { return constness() == PropertyConstness::kConst; }
   PropertyKey property_key() const { return property_key_; }
+  compiler::OptionalMapRef stable_field_map() const {
+    return stable_field_map_;
+  }
+  IsArrayLength is_array_length() const {
+    return IsArrayLengthField::decode(bitfield()) ? IsArrayLength::kYes
+                                                  : IsArrayLength::kNo;
+  }
 
-  NodeType type() const { return NodeTypeFromLoadType(load_type()); }
-
-  using Base::input;
-  static constexpr int kObjectIndex = 0;
-  Input object_input() { return input(kObjectIndex); }
+  Range range() const {
+    if (type() == NodeType::kSmi) {
+      return Range::Smi();
+    }
+    return Range::All();
+  }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
   void PrintParams(std::ostream&) const;
 
   auto options() const {
-    return std::tuple{offset(), load_type(), is_const(), property_key()};
+    return std::tuple{offset(),          type(),
+                      constness(),       property_key(),
+                      is_array_length(), stable_field_map()};
   }
-
-  using Base::decompresses_tagged_result;
 
  private:
   const int offset_;
+  const NodeType type_;
   PropertyKey property_key_;
-  using LoadTypeField = NextBitField<LoadType, kLoadTypeBitSize>;
-  using IsConstantLoadField = LoadTypeField::Next<bool, 1>;
+  compiler::OptionalMapRef stable_field_map_;
+  using ConstnessField = NextBitField<PropertyConstness, 1>;
+  using IsArrayLengthField = ConstnessField::Next<bool, 1>;
 };
 
 class LoadContextSlotNoCells
     : public FixedInputValueNodeT<1, LoadContextSlotNoCells> {
-  using Base = FixedInputValueNodeT<1, LoadContextSlotNoCells>;
-
  public:
   explicit LoadContextSlotNoCells(uint64_t bitfield, const int offset,
-                                  bool is_const)
-      : Base(bitfield | IsConstantLoadField::encode(is_const)),
+                                  MaybeAssignedFlag assigned)
+      : Base(bitfield | MaybeAssignedField::encode(assigned)),
         offset_(offset) {}
-
   static constexpr OpProperties kProperties = OpProperties::CanRead();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_UNOP(Tagged)
 
   int offset() const { return offset_; }
-  bool is_const() const { return IsConstantLoadField::decode(bitfield()); }
-
-  using Base::input;
-  static constexpr int kObjectIndex = 0;
-  Input object_input() { return input(kObjectIndex); }
+  MaybeAssignedFlag maybe_assigned() const {
+    return MaybeAssignedField::decode(bitfield());
+  }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
   void PrintParams(std::ostream&) const;
 
-  auto options() const { return std::tuple{offset(), is_const()}; }
-
-  using Base::decompresses_tagged_result;
+  auto options() const { return std::tuple{offset(), maybe_assigned()}; }
 
  private:
   const int offset_;
-  using IsConstantLoadField = NextBitField<bool, 1>;
+  using MaybeAssignedField = NextBitField<MaybeAssignedFlag, 1>;
 };
 
 class LoadContextSlot : public FixedInputValueNodeT<1, LoadContextSlot> {
-  using Base = FixedInputValueNodeT<1, LoadContextSlot>;
-
  public:
-  explicit LoadContextSlot(uint64_t bitfield, const int offset, bool is_const)
-      : Base(bitfield | IsConstantLoadField::encode(is_const)),
-        offset_(offset) {}
+  explicit LoadContextSlot(uint64_t bitfield, const int offset)
+      : Base(bitfield), offset_(offset) {}
 
   static constexpr OpProperties kProperties = OpProperties::CanRead() |
                                               OpProperties::CanAllocate() |
                                               OpProperties::DeferredCall();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context)
+  DECLARE_INPUT_TYPES(Tagged)
 
   int offset() const { return offset_; }
-  bool is_const() const { return IsConstantLoadField::decode(bitfield()); }
-
-  using Base::input;
-  static constexpr int kContextIndex = 0;
-  Input context() { return input(kContextIndex); }
+  MaybeAssignedFlag maybe_assigned() const { return kMaybeAssigned; }
 
   int MaxCallStackArgs() const { return 0; }
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
   void PrintParams(std::ostream&) const;
 
-  auto options() const { return std::tuple{offset(), is_const()}; }
-
-  using Base::decompresses_tagged_result;
+  auto options() const { return std::tuple{offset()}; }
 
  private:
   const int offset_;
-  using IsConstantLoadField = NextBitField<bool, 1>;
 };
 
 class LoadFloat64 : public FixedInputValueNodeT<1, LoadFloat64> {
-  using Base = FixedInputValueNodeT<1, LoadFloat64>;
-
  public:
   explicit LoadFloat64(uint64_t bitfield, int offset)
       : Base(bitfield), offset_(offset) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanRead() | OpProperties::Float64();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_UNOP(Tagged)
 
   int offset() const { return offset_; }
-
-  static constexpr int kObjectIndex = 0;
-  Input object_input() { return input(kObjectIndex); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -9324,21 +8700,15 @@ class LoadFloat64 : public FixedInputValueNodeT<1, LoadFloat64> {
 };
 
 class LoadInt32 : public FixedInputValueNodeT<1, LoadInt32> {
-  using Base = FixedInputValueNodeT<1, LoadInt32>;
-
  public:
   explicit LoadInt32(uint64_t bitfield, int offset)
       : Base(bitfield), offset_(offset) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanRead() | OpProperties::Int32();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_UNOP(Tagged)
 
   int offset() const { return offset_; }
-
-  static constexpr int kObjectIndex = 0;
-  Input object_input() { return input(kObjectIndex); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -9352,52 +8722,37 @@ class LoadInt32 : public FixedInputValueNodeT<1, LoadInt32> {
 
 class LoadTaggedFieldByFieldIndex
     : public FixedInputValueNodeT<2, LoadTaggedFieldByFieldIndex> {
-  using Base = FixedInputValueNodeT<2, LoadTaggedFieldByFieldIndex>;
-
  public:
   explicit LoadTaggedFieldByFieldIndex(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::CanAllocate() |
                                               OpProperties::CanRead() |
                                               OpProperties::DeferredCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
-
-  static constexpr int kObjectIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  Input object_input() { return input(kObjectIndex); }
-  Input index_input() { return input(kIndexIndex); }
+  DECLARE_INPUTS(Object, Index)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
 #ifdef V8_COMPRESS_POINTERS
   void MarkTaggedInputsAsDecompressing() {
     // Only need to decompress the object, the index should be a Smi.
-    object_input().node()->SetTaggedResultNeedsDecompress();
+    ObjectInput().node()->SetTaggedResultNeedsDecompress();
   }
 #endif
 
   int MaxCallStackArgs() const { return 0; }
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class LoadFixedArrayElement
     : public FixedInputValueNodeT<2, LoadFixedArrayElement> {
-  using Base = FixedInputValueNodeT<2, LoadFixedArrayElement>;
-
  public:
   explicit LoadFixedArrayElement(uint64_t bitfield,
                                  LoadType type = LoadType::kUnknown)
       : Base(bitfield | LoadTypeField::encode(type)) {}
 
   static constexpr OpProperties kProperties = OpProperties::CanRead();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32};
-
-  static constexpr int kElementsIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  Input elements_input() { return input(kElementsIndex); }
-  Input index_input() { return input(kIndexIndex); }
+  DECLARE_INPUTS(Elements, Index)
+  DECLARE_INPUT_TYPES(Tagged, Int32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -9414,32 +8769,22 @@ class LoadFixedArrayElement
 
 class EnsureWritableFastElements
     : public FixedInputValueNodeT<2, EnsureWritableFastElements> {
-  using Base = FixedInputValueNodeT<2, EnsureWritableFastElements>;
-
  public:
   explicit EnsureWritableFastElements(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::CanAllocate() |
                                               OpProperties::DeferredCall() |
                                               OpProperties::CanWrite();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
-
-  static constexpr int kElementsIndex = 0;
-  static constexpr int kObjectIndex = 1;
-  Input elements_input() { return input(kElementsIndex); }
-  Input object_input() { return input(kObjectIndex); }
+  DECLARE_INPUTS(Elements, Object)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   int MaxCallStackArgs() const { return 0; }
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class ExtendPropertiesBackingStore
     : public FixedInputValueNodeT<2, ExtendPropertiesBackingStore> {
-  using Base = FixedInputValueNodeT<2, ExtendPropertiesBackingStore>;
-
  public:
   explicit ExtendPropertiesBackingStore(uint64_t bitfield,
                                         const compiler::MapRef& old_map,
@@ -9450,14 +8795,8 @@ class ExtendPropertiesBackingStore
       OpProperties::CanAllocate() | OpProperties::CanRead() |
       OpProperties::CanWrite() | OpProperties::DeferredCall() |
       OpProperties::EagerDeopt() | OpProperties::NotIdempotent();
-
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
-
-  static constexpr int kPropertyArrayIndex = 0;
-  static constexpr int kObjectIndex = 1;
-  Input property_array_input() { return input(kPropertyArrayIndex); }
-  Input object_input() { return input(kObjectIndex); }
+  DECLARE_INPUTS(PropertyArray, Object)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   int MaxCallStackArgs() const { return 0; }
   void SetValueLocationConstraints();
@@ -9474,8 +8813,6 @@ class ExtendPropertiesBackingStore
 
 class MaybeGrowFastElements
     : public FixedInputValueNodeT<4, MaybeGrowFastElements> {
-  using Base = FixedInputValueNodeT<4, MaybeGrowFastElements>;
-
  public:
   explicit MaybeGrowFastElements(uint64_t bitfield, ElementsKind elements_kind)
       : Base(bitfield), elements_kind_(elements_kind) {}
@@ -9483,25 +8820,14 @@ class MaybeGrowFastElements
   static constexpr OpProperties kProperties =
       OpProperties::CanAllocate() | OpProperties::DeferredCall() |
       OpProperties::CanWrite() | OpProperties::EagerDeopt();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged,
-      ValueRepresentation::kInt32, ValueRepresentation::kInt32};
-
-  static constexpr int kElementsIndex = 0;
-  static constexpr int kObjectIndex = 1;
-  static constexpr int kIndexIndex = 2;
-  static constexpr int kElementsLengthIndex = 3;
-  Input elements_input() { return input(kElementsIndex); }
-  Input object_input() { return input(kObjectIndex); }
-  Input index_input() { return input(kIndexIndex); }
-  Input elements_length_input() { return input(kElementsLengthIndex); }
+  DECLARE_INPUTS(Elements, Object, Index, ElementsLength)
+  DECLARE_INPUT_TYPES(Tagged, Tagged, Int32, Int32)
 
   ElementsKind elements_kind() const { return elements_kind_; }
 
   int MaxCallStackArgs() const { return 0; }
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   auto options() const { return std::tuple{elements_kind()}; }
 
@@ -9511,29 +8837,18 @@ class MaybeGrowFastElements
 
 class StoreFixedArrayElementWithWriteBarrier
     : public FixedInputNodeT<3, StoreFixedArrayElementWithWriteBarrier> {
-  using Base = FixedInputNodeT<3, StoreFixedArrayElementWithWriteBarrier>;
-
  public:
   explicit StoreFixedArrayElementWithWriteBarrier(uint64_t bitfield)
       : Base(bitfield) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanWrite() | OpProperties::DeferredCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32,
-      ValueRepresentation::kTagged};
-
-  static constexpr int kElementsIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  static constexpr int kValueIndex = 2;
-  Input elements_input() { return input(kElementsIndex); }
-  Input index_input() { return input(kIndexIndex); }
-  Input value_input() { return input(kValueIndex); }
+  DECLARE_INPUTS(Elements, Index, Value)
+  DECLARE_INPUT_TYPES(Tagged, Int32, Tagged)
 
   int MaxCallStackArgs() const { return 0; }
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 // StoreFixedArrayElementNoWriteBarrier never does a Deferred Call. However,
@@ -9544,24 +8859,14 @@ class StoreFixedArrayElementWithWriteBarrier
 // enough space for the register snapshot.
 class StoreFixedArrayElementNoWriteBarrier
     : public FixedInputNodeT<3, StoreFixedArrayElementNoWriteBarrier> {
-  using Base = FixedInputNodeT<3, StoreFixedArrayElementNoWriteBarrier>;
-
  public:
   explicit StoreFixedArrayElementNoWriteBarrier(uint64_t bitfield)
       : Base(bitfield) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanWrite() | OpProperties::DeferredCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32,
-      ValueRepresentation::kTagged};
-
-  static constexpr int kElementsIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  static constexpr int kValueIndex = 2;
-  Input elements_input() { return input(kElementsIndex); }
-  Input index_input() { return input(kIndexIndex); }
-  Input value_input() { return input(kValueIndex); }
+  DECLARE_INPUTS(Elements, Index, Value)
+  DECLARE_INPUT_TYPES(Tagged, Int32, Tagged)
 
   int MaxCallStackArgs() const {
     // StoreFixedArrayElementNoWriteBarrier never really does any call.
@@ -9569,220 +8874,188 @@ class StoreFixedArrayElementNoWriteBarrier
   }
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class LoadFixedDoubleArrayElement
     : public FixedInputValueNodeT<2, LoadFixedDoubleArrayElement> {
-  using Base = FixedInputValueNodeT<2, LoadFixedDoubleArrayElement>;
-
  public:
   explicit LoadFixedDoubleArrayElement(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanRead() | OpProperties::Float64();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32};
-
-  static constexpr int kElementsIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  Input elements_input() { return input(kElementsIndex); }
-  Input index_input() { return input(kIndexIndex); }
+  DECLARE_INPUTS(Elements, Index)
+  DECLARE_INPUT_TYPES(Tagged, Int32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class LoadHoleyFixedDoubleArrayElement
     : public FixedInputValueNodeT<2, LoadHoleyFixedDoubleArrayElement> {
-  using Base = FixedInputValueNodeT<2, LoadHoleyFixedDoubleArrayElement>;
-
  public:
   explicit LoadHoleyFixedDoubleArrayElement(uint64_t bitfield)
       : Base(bitfield) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanRead() | OpProperties::HoleyFloat64();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32};
-
-  static constexpr int kElementsIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  Input elements_input() { return input(kElementsIndex); }
-  Input index_input() { return input(kIndexIndex); }
+  DECLARE_INPUTS(Elements, Index)
+  DECLARE_INPUT_TYPES(Tagged, Int32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
-class LoadHoleyFixedDoubleArrayElementCheckedNotHole
-    : public FixedInputValueNodeT<
-          2, LoadHoleyFixedDoubleArrayElementCheckedNotHole> {
-  using Base =
-      FixedInputValueNodeT<2, LoadHoleyFixedDoubleArrayElementCheckedNotHole>;
-
+template <typename Derived, ValueRepresentation value_input_rep>
+class StoreFixedDoubleArrayElementT : public FixedInputNodeT<3, Derived> {
  public:
-  explicit LoadHoleyFixedDoubleArrayElementCheckedNotHole(uint64_t bitfield)
-      : Base(bitfield) {}
+  // Enable concise base access in derived nodes.
+  using Base = StoreFixedDoubleArrayElementT;
 
-  static constexpr OpProperties kProperties = OpProperties::CanRead() |
-                                              OpProperties::Float64() |
-                                              OpProperties::EagerDeopt();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32};
+  explicit StoreFixedDoubleArrayElementT(uint64_t bitfield)
+      : FixedInputNodeT<3, Derived>(bitfield) {}
 
-  static constexpr int kElementsIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  Input elements_input() { return input(kElementsIndex); }
-  Input index_input() { return input(kIndexIndex); }
+  static constexpr OpProperties kProperties = OpProperties::CanWrite();
+  DECLARE_INPUTS(Elements, Index, Value)
+  static constexpr typename Base::InputRepresentations kInputRepresentations{
+      ValueRepresentation::kTagged, ValueRepresentation::kInt32,
+      value_input_rep};
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
-
-#ifdef V8_ENABLE_UNDEFINED_DOUBLE
-class LoadHoleyFixedDoubleArrayElementCheckedNotUndefinedOrHole
-    : public FixedInputValueNodeT<
-          2, LoadHoleyFixedDoubleArrayElementCheckedNotUndefinedOrHole> {
-  using Base = FixedInputValueNodeT<
-      2, LoadHoleyFixedDoubleArrayElementCheckedNotUndefinedOrHole>;
-
- public:
-  explicit LoadHoleyFixedDoubleArrayElementCheckedNotUndefinedOrHole(
-      uint64_t bitfield)
-      : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::CanRead() |
-                                              OpProperties::Float64() |
-                                              OpProperties::EagerDeopt();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32};
-
-  static constexpr int kElementsIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  Input elements_input() { return input(kElementsIndex); }
-  Input index_input() { return input(kIndexIndex); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-};
-#endif  // V8_ENABLE_UNDEFINED_DOUBLE
 
 class StoreFixedDoubleArrayElement
-    : public FixedInputNodeT<3, StoreFixedDoubleArrayElement> {
-  using Base = FixedInputNodeT<3, StoreFixedDoubleArrayElement>;
-
+    : public StoreFixedDoubleArrayElementT<StoreFixedDoubleArrayElement,
+                                           ValueRepresentation::kFloat64> {
  public:
   explicit StoreFixedDoubleArrayElement(uint64_t bitfield) : Base(bitfield) {}
 
-  static constexpr OpProperties kProperties = OpProperties::CanWrite();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32,
-#ifdef V8_ENABLE_UNDEFINED_DOUBLE
-      ValueRepresentation::kHoleyFloat64
-#else
-      ValueRepresentation::kFloat64
-#endif  // V8_ENABLE_UNDEFINED_DOUBLE
-  };
+  void VerifyInputs() const;
+};
 
-  static constexpr int kElementsIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  static constexpr int kValueIndex = 2;
-  Input elements_input() { return input(kElementsIndex); }
-  Input index_input() { return input(kIndexIndex); }
-  Input value_input() { return input(kValueIndex); }
+// Writes the hole into an element, marking it absent. This is the only way a
+// hole gets into a double array on purpose, which is what lets
+// StoreFixedDoubleArrayElement mean "stores a number".
+class StoreFixedDoubleArrayHole
+    : public FixedInputNodeT<2, StoreFixedDoubleArrayHole> {
+ public:
+  explicit StoreFixedDoubleArrayHole(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties = OpProperties::CanWrite();
+  DECLARE_INPUTS(Elements, Index)
+  DECLARE_INPUT_TYPES(Tagged, Int32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
-class LoadSignedIntDataViewElement
-    : public FixedInputValueNodeT<3, LoadSignedIntDataViewElement> {
-  using Base = FixedInputValueNodeT<3, LoadSignedIntDataViewElement>;
+// Stores a value that can be undefined. HoleyFloat64 spells undefined in two
+// ways, while an element of the array only ever spells it as the undefined
+// NaN, so the store canonicalizes onto that one.
+class StoreFixedHoleyDoubleArrayElement
+    : public StoreFixedDoubleArrayElementT<StoreFixedHoleyDoubleArrayElement,
+                                           ValueRepresentation::kHoleyFloat64> {
+ public:
+  explicit StoreFixedHoleyDoubleArrayElement(uint64_t bitfield)
+      : Base(bitfield) {}
+};
+
+// LoadInt32DataViewElement handles loads for all integer DataView types whose
+// values fit in a 32-bit signed integer (Int8, Uint8, Uint8Clamped, Int16,
+// Uint16, Int32). Uint32 is handled separately by LoadUint32DataViewElement
+// because the loaded uint32 value range doesn't fit in an int32, so we need to
+// explicitly return a Uint32.
+class LoadInt32DataViewElement
+    : public FixedInputValueNodeT<4, LoadInt32DataViewElement> {
+  using Base = FixedInputValueNodeT<4, LoadInt32DataViewElement>;
 
  public:
-  explicit LoadSignedIntDataViewElement(uint64_t bitfield,
-                                        ExternalArrayType type)
-      : Base(bitfield), type_(type) {
+  explicit LoadInt32DataViewElement(uint64_t bitfield, ExternalArrayType type)
+      : Base(bitfield | ExternalArrayTypeField::encode(type)) {
     DCHECK(type == ExternalArrayType::kExternalInt8Array ||
+           type == ExternalArrayType::kExternalUint8Array ||
+           type == ExternalArrayType::kExternalUint8ClampedArray ||
            type == ExternalArrayType::kExternalInt16Array ||
+           type == ExternalArrayType::kExternalUint16Array ||
            type == ExternalArrayType::kExternalInt32Array);
   }
 
   static constexpr OpProperties kProperties =
       OpProperties::CanRead() | OpProperties::Int32();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32,
-      ValueRepresentation::kTagged};
-
-  static constexpr int kObjectIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  static constexpr int kIsLittleEndianIndex = 2;
-  Input object_input() { return input(kObjectIndex); }
-  Input index_input() { return input(kIndexIndex); }
-  Input is_little_endian_input() { return input(kIsLittleEndianIndex); }
-
-  bool is_little_endian_constant() {
-    return IsConstantNode(is_little_endian_input().node()->opcode());
-  }
+  DECLARE_INPUTS(Object, DataPointer, Index, IsLittleEndian)
+  DECLARE_INPUT_TYPES(Tagged, RawPtr, Int32, Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
-  auto options() const { return std::tuple{type_}; }
+  auto options() const { return std::tuple{external_array_type()}; }
 
-  ExternalArrayType external_array_type() const { return type_; }
+  ExternalArrayType external_array_type() const {
+    return ExternalArrayTypeField::decode(bitfield());
+  }
 
  private:
-  ExternalArrayType type_;
+  using ExternalArrayTypeField = NextBitField<ExternalArrayType, 4>;
+};
+
+class LoadUint32DataViewElement
+    : public FixedInputValueNodeT<4, LoadUint32DataViewElement> {
+  using Base = FixedInputValueNodeT<4, LoadUint32DataViewElement>;
+
+ public:
+  explicit LoadUint32DataViewElement(
+      uint64_t bitfield,
+      ExternalArrayType type = ExternalArrayType::kExternalUint32Array)
+      : Base(bitfield) {
+    DCHECK_EQ(type, ExternalArrayType::kExternalUint32Array);
+  }
+
+  static constexpr OpProperties kProperties =
+      OpProperties::CanRead() | OpProperties::Uint32();
+  DECLARE_INPUTS(Object, DataPointer, Index, IsLittleEndian)
+  DECLARE_INPUT_TYPES(Tagged, RawPtr, Int32, Tagged)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+
+  auto options() const { return std::tuple{external_array_type()}; }
+
+  ExternalArrayType external_array_type() const {
+    return ExternalArrayType::kExternalUint32Array;
+  }
 };
 
 class LoadDoubleDataViewElement
-    : public FixedInputValueNodeT<3, LoadDoubleDataViewElement> {
-  using Base = FixedInputValueNodeT<3, LoadDoubleDataViewElement>;
-  static constexpr ExternalArrayType type_ =
-      ExternalArrayType::kExternalFloat64Array;
+    : public FixedInputValueNodeT<4, LoadDoubleDataViewElement> {
+  using Base = FixedInputValueNodeT<4, LoadDoubleDataViewElement>;
 
  public:
   explicit LoadDoubleDataViewElement(uint64_t bitfield, ExternalArrayType type)
-      : Base(bitfield) {
-    DCHECK_EQ(type, type_);
+      : Base(bitfield | ExternalArrayTypeField::encode(type)) {
+    DCHECK(type == ExternalArrayType::kExternalFloat32Array ||
+           type == ExternalArrayType::kExternalFloat64Array);
   }
 
   static constexpr OpProperties kProperties =
       OpProperties::CanRead() | OpProperties::Float64();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32,
-      ValueRepresentation::kTagged};
-
-  static constexpr int kObjectIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  static constexpr int kIsLittleEndianIndex = 2;
-  Input object_input() { return input(kObjectIndex); }
-  Input index_input() { return input(kIndexIndex); }
-  Input is_little_endian_input() { return input(kIsLittleEndianIndex); }
-
-  bool is_little_endian_constant() {
-    return IsConstantNode(is_little_endian_input().node()->opcode());
-  }
+  DECLARE_INPUTS(Object, DataPointer, Index, IsLittleEndian)
+  DECLARE_INPUT_TYPES(Tagged, RawPtr, Int32, Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
-  auto options() const { return std::tuple{type_}; }
+  auto options() const { return std::tuple{external_array_type()}; }
+
+  ExternalArrayType external_array_type() const {
+    return ExternalArrayTypeField::decode(bitfield());
+  }
+
+ private:
+  using ExternalArrayTypeField = NextBitField<ExternalArrayType, 4>;
 };
 
 #define LOAD_TYPED_ARRAY(name, properties, ...)                        \
   class name : public FixedInputValueNodeT<2, name> {                  \
-    using Base = FixedInputValueNodeT<2, name>;                        \
-                                                                       \
    public:                                                             \
     explicit name(uint64_t bitfield, ElementsKind elements_kind)       \
         : Base(bitfield), elements_kind_(elements_kind) {              \
@@ -9792,17 +9065,11 @@ class LoadDoubleDataViewElement
                                                                        \
     static constexpr OpProperties kProperties =                        \
         OpProperties::CanRead() | properties;                          \
-    static constexpr typename Base::InputTypes kInputTypes{            \
-        ValueRepresentation::kTagged, ValueRepresentation::kInt32};    \
-                                                                       \
-    static constexpr int kObjectIndex = 0;                             \
-    static constexpr int kIndexIndex = 1;                              \
-    Input object_input() { return input(kObjectIndex); }               \
-    Input index_input() { return input(kIndexIndex); }                 \
+    DECLARE_INPUTS(Object, Index)                                      \
+    DECLARE_INPUT_TYPES(Tagged, Int32)                                 \
                                                                        \
     void SetValueLocationConstraints();                                \
     void GenerateCode(MaglevAssembler*, const ProcessingState&);       \
-    void PrintParams(std::ostream&) const {}                           \
                                                                        \
     auto options() const { return std::tuple{elements_kind_}; }        \
                                                                        \
@@ -9826,8 +9093,6 @@ LOAD_TYPED_ARRAY(LoadDoubleTypedArrayElement, OpProperties::Float64(),
 
 #define LOAD_CONSTANT_TYPED_ARRAY(name, properties, ...)                      \
   class name : public FixedInputValueNodeT<1, name> {                         \
-    using Base = FixedInputValueNodeT<1, name>;                               \
-                                                                              \
    public:                                                                    \
     explicit name(uint64_t bitfield, compiler::JSTypedArrayRef typed_array,   \
                   ElementsKind elements_kind)                                 \
@@ -9840,15 +9105,11 @@ LOAD_TYPED_ARRAY(LoadDoubleTypedArrayElement, OpProperties::Float64(),
                                                                               \
     static constexpr OpProperties kProperties =                               \
         OpProperties::CanRead() | properties;                                 \
-    static constexpr                                                          \
-        typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};   \
-                                                                              \
-    static constexpr int kIndexIndex = 0;                                     \
-    Input index_input() { return input(kIndexIndex); }                        \
+    DECLARE_INPUTS(Index)                                                     \
+    DECLARE_INPUT_TYPES(Int32)                                                \
                                                                               \
     void SetValueLocationConstraints();                                       \
     void GenerateCode(MaglevAssembler*, const ProcessingState&);              \
-    void PrintParams(std::ostream&) const {}                                  \
                                                                               \
     auto options() const { return std::tuple{typed_array_, elements_kind_}; } \
                                                                               \
@@ -9875,51 +9136,39 @@ LOAD_CONSTANT_TYPED_ARRAY(LoadDoubleConstantTypedArrayElement,
 
 #undef LOAD_CONSTANT_TYPED_ARRAY
 
-#define STORE_TYPED_ARRAY(name, properties, type, ...)                    \
-  class name : public FixedInputNodeT<3, name> {                          \
-    using Base = FixedInputNodeT<3, name>;                                \
-                                                                          \
-   public:                                                                \
-    explicit name(uint64_t bitfield, ElementsKind elements_kind)          \
-        : Base(bitfield), elements_kind_(elements_kind) {                 \
-      DCHECK(elements_kind ==                                             \
-             v8::internal::compiler::turboshaft::any_of(__VA_ARGS__));    \
-    }                                                                     \
-                                                                          \
-    static constexpr OpProperties kProperties = properties;               \
-    static constexpr typename Base::InputTypes kInputTypes{               \
-        ValueRepresentation::kTagged, ValueRepresentation::kInt32, type}; \
-                                                                          \
-    static constexpr int kObjectIndex = 0;                                \
-    static constexpr int kIndexIndex = 1;                                 \
-    static constexpr int kValueIndex = 2;                                 \
-    Input object_input() { return input(kObjectIndex); }                  \
-    Input index_input() { return input(kIndexIndex); }                    \
-    Input value_input() { return input(kValueIndex); }                    \
-                                                                          \
-    void SetValueLocationConstraints();                                   \
-    void GenerateCode(MaglevAssembler*, const ProcessingState&);          \
-    void PrintParams(std::ostream&) const {}                              \
-                                                                          \
-    ElementsKind elements_kind() const { return elements_kind_; }         \
-                                                                          \
-   private:                                                               \
-    ElementsKind elements_kind_;                                          \
+#define STORE_TYPED_ARRAY(name, properties, type, ...)                 \
+  class name : public FixedInputNodeT<3, name> {                       \
+   public:                                                             \
+    explicit name(uint64_t bitfield, ElementsKind elements_kind)       \
+        : Base(bitfield), elements_kind_(elements_kind) {              \
+      DCHECK(elements_kind ==                                          \
+             v8::internal::compiler::turboshaft::any_of(__VA_ARGS__)); \
+    }                                                                  \
+                                                                       \
+    static constexpr OpProperties kProperties = properties;            \
+    DECLARE_INPUTS(Object, Index, Value)                               \
+    DECLARE_INPUT_TYPES(Tagged, Int32, type)                           \
+                                                                       \
+    void SetValueLocationConstraints();                                \
+    void GenerateCode(MaglevAssembler*, const ProcessingState&);       \
+    void PrintParams(std::ostream&) const {}                           \
+                                                                       \
+    ElementsKind elements_kind() const { return elements_kind_; }      \
+                                                                       \
+   private:                                                            \
+    ElementsKind elements_kind_;                                       \
   };
 
-STORE_TYPED_ARRAY(StoreIntTypedArrayElement, OpProperties::CanWrite(),
-                  ValueRepresentation::kInt32, INT8_ELEMENTS, INT16_ELEMENTS,
-                  INT32_ELEMENTS, UINT8_ELEMENTS, UINT8_CLAMPED_ELEMENTS,
-                  UINT16_ELEMENTS, UINT16_ELEMENTS, UINT32_ELEMENTS)
+STORE_TYPED_ARRAY(StoreIntTypedArrayElement, OpProperties::CanWrite(), Int32,
+                  INT8_ELEMENTS, INT16_ELEMENTS, INT32_ELEMENTS, UINT8_ELEMENTS,
+                  UINT8_CLAMPED_ELEMENTS, UINT16_ELEMENTS, UINT16_ELEMENTS,
+                  UINT32_ELEMENTS)
 STORE_TYPED_ARRAY(StoreDoubleTypedArrayElement, OpProperties::CanWrite(),
-                  ValueRepresentation::kHoleyFloat64, FLOAT32_ELEMENTS,
-                  FLOAT64_ELEMENTS)
+                  Float64, FLOAT32_ELEMENTS, FLOAT64_ELEMENTS)
 #undef STORE_TYPED_ARRAY
 
 #define STORE_CONSTANT_TYPED_ARRAY(name, properties, type, ...)             \
   class name : public FixedInputNodeT<2, name> {                            \
-    using Base = FixedInputNodeT<2, name>;                                  \
-                                                                            \
    public:                                                                  \
     explicit name(uint64_t bitfield, compiler::JSTypedArrayRef typed_array, \
                   ElementsKind elements_kind)                               \
@@ -9931,13 +9180,8 @@ STORE_TYPED_ARRAY(StoreDoubleTypedArrayElement, OpProperties::CanWrite(),
     }                                                                       \
                                                                             \
     static constexpr OpProperties kProperties = properties;                 \
-    static constexpr typename Base::InputTypes kInputTypes{                 \
-        ValueRepresentation::kInt32, type};                                 \
-                                                                            \
-    static constexpr int kIndexIndex = 0;                                   \
-    static constexpr int kValueIndex = 1;                                   \
-    Input index_input() { return input(kIndexIndex); }                      \
-    Input value_input() { return input(kValueIndex); }                      \
+    DECLARE_INPUTS(Index, Value)                                            \
+    DECLARE_INPUT_TYPES(Int32, type)                                        \
                                                                             \
     void SetValueLocationConstraints();                                     \
     void GenerateCode(MaglevAssembler*, const ProcessingState&);            \
@@ -9952,108 +9196,93 @@ STORE_TYPED_ARRAY(StoreDoubleTypedArrayElement, OpProperties::CanWrite(),
   };
 
 STORE_CONSTANT_TYPED_ARRAY(StoreIntConstantTypedArrayElement,
-                           OpProperties::CanWrite(),
-                           ValueRepresentation::kInt32, INT8_ELEMENTS,
+                           OpProperties::CanWrite(), Int32, INT8_ELEMENTS,
                            INT16_ELEMENTS, INT32_ELEMENTS, UINT8_ELEMENTS,
                            UINT8_CLAMPED_ELEMENTS, UINT16_ELEMENTS,
                            UINT16_ELEMENTS, UINT32_ELEMENTS)
 STORE_CONSTANT_TYPED_ARRAY(StoreDoubleConstantTypedArrayElement,
-                           OpProperties::CanWrite(),
-                           ValueRepresentation::kHoleyFloat64, FLOAT32_ELEMENTS,
+                           OpProperties::CanWrite(), Float64, FLOAT32_ELEMENTS,
                            FLOAT64_ELEMENTS)
 #undef STORE_CONSTANT_TYPED_ARRAY
 
-class StoreSignedIntDataViewElement
-    : public FixedInputNodeT<4, StoreSignedIntDataViewElement> {
-  using Base = FixedInputNodeT<4, StoreSignedIntDataViewElement>;
+// StoreInt32DataViewElement handles stores for all integer DataView types
+// (Int8, Uint8, Uint8Clamped, Int16, Uint16, Int32, Uint32).
+// In JavaScript, all integer DataView setters (including Uint8/Uint16/Uint32)
+// perform ToNumber and truncate the value to 32 bits (ToInt32 / ToUint32).
+// Since truncation and memory store of the lower 8, 16, or 32 bits write the
+// exact same bit pattern regardless of signedness, a single Int32 store node
+// can represent all integer stores without needing a separate StoreUint32 node.
+class StoreInt32DataViewElement
+    : public FixedInputNodeT<5, StoreInt32DataViewElement> {
+  using Base = FixedInputNodeT<5, StoreInt32DataViewElement>;
 
  public:
-  explicit StoreSignedIntDataViewElement(uint64_t bitfield,
-                                         ExternalArrayType type)
-      : Base(bitfield), type_(type) {
+  explicit StoreInt32DataViewElement(uint64_t bitfield, ExternalArrayType type)
+      : Base(bitfield | ExternalArrayTypeField::encode(type)) {
     DCHECK(type == ExternalArrayType::kExternalInt8Array ||
+           type == ExternalArrayType::kExternalUint8Array ||
+           type == ExternalArrayType::kExternalUint8ClampedArray ||
            type == ExternalArrayType::kExternalInt16Array ||
-           type == ExternalArrayType::kExternalInt32Array);
+           type == ExternalArrayType::kExternalUint16Array ||
+           type == ExternalArrayType::kExternalInt32Array ||
+           type == ExternalArrayType::kExternalUint32Array);
   }
 
   static constexpr OpProperties kProperties = OpProperties::CanWrite();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32,
-      ValueRepresentation::kInt32, ValueRepresentation::kTagged};
-
-  static constexpr int kObjectIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  static constexpr int kValueIndex = 2;
-  static constexpr int kIsLittleEndianIndex = 3;
-  Input object_input() { return input(kObjectIndex); }
-  Input index_input() { return input(kIndexIndex); }
-  Input value_input() { return input(kValueIndex); }
-  Input is_little_endian_input() { return input(kIsLittleEndianIndex); }
-
-  bool is_little_endian_constant() {
-    return IsConstantNode(is_little_endian_input().node()->opcode());
-  }
+  DECLARE_INPUTS(Object, DataPointer, Index, Value, IsLittleEndian)
+  DECLARE_INPUT_TYPES(Tagged, RawPtr, Int32, Int32, Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
-  ExternalArrayType external_array_type() const { return type_; }
+  auto options() const { return std::tuple{external_array_type()}; }
+
+  ExternalArrayType external_array_type() const {
+    return ExternalArrayTypeField::decode(bitfield());
+  }
 
  private:
-  ExternalArrayType type_;
+  using ExternalArrayTypeField = NextBitField<ExternalArrayType, 4>;
 };
 
 class StoreDoubleDataViewElement
-    : public FixedInputNodeT<4, StoreDoubleDataViewElement> {
-  using Base = FixedInputNodeT<4, StoreDoubleDataViewElement>;
+    : public FixedInputNodeT<5, StoreDoubleDataViewElement> {
+  using Base = FixedInputNodeT<5, StoreDoubleDataViewElement>;
 
  public:
   explicit StoreDoubleDataViewElement(uint64_t bitfield, ExternalArrayType type)
-      : Base(bitfield) {
-    DCHECK_EQ(type, ExternalArrayType::kExternalFloat64Array);
+      : Base(bitfield | ExternalArrayTypeField::encode(type)) {
+    DCHECK(type == ExternalArrayType::kExternalFloat32Array ||
+           type == ExternalArrayType::kExternalFloat64Array);
   }
 
   static constexpr OpProperties kProperties = OpProperties::CanWrite();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32,
-      ValueRepresentation::kHoleyFloat64, ValueRepresentation::kTagged};
-
-  static constexpr int kObjectIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  static constexpr int kValueIndex = 2;
-  static constexpr int kIsLittleEndianIndex = 3;
-  Input object_input() { return input(kObjectIndex); }
-  Input index_input() { return input(kIndexIndex); }
-  Input value_input() { return input(kValueIndex); }
-  Input is_little_endian_input() { return input(kIsLittleEndianIndex); }
-
-  bool is_little_endian_constant() {
-    return IsConstantNode(is_little_endian_input().node()->opcode());
-  }
+  DECLARE_INPUTS(Object, DataPointer, Index, Value, IsLittleEndian)
+  DECLARE_INPUT_TYPES(Tagged, RawPtr, Int32, Float64, Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
+
+  auto options() const { return std::tuple{external_array_type()}; }
+
+  ExternalArrayType external_array_type() const {
+    return ExternalArrayTypeField::decode(bitfield());
+  }
+
+ private:
+  using ExternalArrayTypeField = NextBitField<ExternalArrayType, 4>;
 };
 
 class StoreInt32 : public FixedInputNodeT<2, StoreInt32> {
-  using Base = FixedInputNodeT<2, StoreInt32>;
-
  public:
   explicit StoreInt32(uint64_t bitfield, int offset)
       : Base(bitfield), offset_(offset) {}
 
   static constexpr OpProperties kProperties = OpProperties::CanWrite();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32};
+  DECLARE_INPUTS(Object, Value)
+  DECLARE_INPUT_TYPES(Tagged, Int32)
 
   int offset() const { return offset_; }
-
-  static constexpr int kObjectIndex = 0;
-  static constexpr int kValueIndex = 1;
-  Input object_input() { return input(kObjectIndex); }
-  Input value_input() { return input(kValueIndex); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -10064,22 +9293,15 @@ class StoreInt32 : public FixedInputNodeT<2, StoreInt32> {
 };
 
 class StoreFloat64 : public FixedInputNodeT<2, StoreFloat64> {
-  using Base = FixedInputNodeT<2, StoreFloat64>;
-
  public:
   explicit StoreFloat64(uint64_t bitfield, int offset)
       : Base(bitfield), offset_(offset) {}
 
   static constexpr OpProperties kProperties = OpProperties::CanWrite();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kFloat64};
+  DECLARE_INPUTS(Object, Value)
+  DECLARE_INPUT_TYPES(Tagged, Float64)
 
   int offset() const { return offset_; }
-
-  static constexpr int kObjectIndex = 0;
-  static constexpr int kValueIndex = 1;
-  Input object_input() { return input(kObjectIndex); }
-  Input value_input() { return input(kValueIndex); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -10091,24 +9313,36 @@ class StoreFloat64 : public FixedInputNodeT<2, StoreFloat64> {
 
 enum class StoreTaggedMode : uint8_t {
   kDefault,
+  kDefaultToContext,
   kInitializing,
-  kTransitioning
+  kInitializingToContext,
+  kTransitioning,
 };
-inline bool IsInitializingOrTransitioning(StoreTaggedMode mode) {
+inline bool IsInitializing(StoreTaggedMode mode) {
   return mode == StoreTaggedMode::kInitializing ||
-         mode == StoreTaggedMode::kTransitioning;
+         mode == StoreTaggedMode::kInitializingToContext;
+}
+inline bool IsInitializingOrTransitioning(StoreTaggedMode mode) {
+  return IsInitializing(mode) || mode == StoreTaggedMode::kTransitioning;
+}
+inline bool IsDefaultStoreToContext(StoreTaggedMode mode) {
+  return mode == StoreTaggedMode::kDefaultToContext ||
+         mode == StoreTaggedMode::kInitializingToContext;
 }
 
 class StoreTaggedFieldNoWriteBarrier
     : public FixedInputNodeT<2, StoreTaggedFieldNoWriteBarrier> {
-  using Base = FixedInputNodeT<2, StoreTaggedFieldNoWriteBarrier>;
-
  public:
   explicit StoreTaggedFieldNoWriteBarrier(
       uint64_t bitfield, int offset, StoreTaggedMode store_mode,
-      PropertyKey property_key = PropertyKey::None())
-      : Base(bitfield | InitializingOrTransitioningField::encode(
-                            IsInitializingOrTransitioning(store_mode))),
+      PropertyKey property_key = PropertyKey::None(),
+      MaybeAssignedFlag maybe_assigned = kMaybeAssigned)
+      : Base(
+            bitfield |
+            InitializingOrTransitioningField::encode(
+                IsInitializingOrTransitioning(store_mode)) |
+            IsStoreToContextField::encode(IsDefaultStoreToContext(store_mode)) |
+            MaybeAssignedField::encode(maybe_assigned)),
         offset_(offset),
         property_key_(property_key) {}
 
@@ -10120,22 +9354,23 @@ class StoreTaggedFieldNoWriteBarrier
   // the register snapshot.
   static constexpr OpProperties kProperties =
       OpProperties::CanWrite() | OpProperties::DeferredCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Object, Value)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   int offset() const { return offset_; }
   bool initializing_or_transitioning() const {
     return InitializingOrTransitioningField::decode(bitfield());
   }
-
-  static constexpr int kObjectIndex = 0;
-  static constexpr int kValueIndex = 1;
-  Input object_input() { return input(kObjectIndex); }
-  Input value_input() { return input(kValueIndex); }
+  bool is_store_to_context() const {
+    return IsStoreToContextField::decode(bitfield());
+  }
+  MaybeAssignedFlag maybe_assigned() const {
+    return MaybeAssignedField::decode(bitfield());
+  }
 
 #ifdef V8_COMPRESS_POINTERS
   void MarkTaggedInputsAsDecompressing() {
-    object_input().node()->SetTaggedResultNeedsDecompress();
+    ObjectInput().node()->SetTaggedResultNeedsDecompress();
     // Don't need to decompress value to store it.
   }
 #endif
@@ -10154,33 +9389,40 @@ class StoreTaggedFieldNoWriteBarrier
 
  private:
   using InitializingOrTransitioningField = NextBitField<bool, 1>;
+  using IsStoreToContextField = InitializingOrTransitioningField::Next<bool, 1>;
+  using MaybeAssignedField = IsStoreToContextField::Next<MaybeAssignedFlag, 1>;
 
   const int offset_;
   const PropertyKey property_key_;
 };
 
 class StoreMap : public FixedInputNodeT<1, StoreMap> {
-  using Base = FixedInputNodeT<1, StoreMap>;
-
  public:
   enum class Kind {
     kInitializing,
     kInlinedAllocation,
     kTransitioning,
   };
-  explicit StoreMap(uint64_t bitfield, compiler::MapRef map, Kind kind)
-      : Base(bitfield | KindField::encode(kind)), map_(map) {}
+  explicit StoreMap(uint64_t bitfield, compiler::MapRef map, Kind kind);
 
   static constexpr OpProperties kProperties =
       OpProperties::CanWrite() | OpProperties::DeferredCall();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  static constexpr int kObjectIndex = 0;
-  Input object_input() { return input(kObjectIndex); }
+  DECLARE_UNOP(Tagged)
 
   compiler::MapRef map() const { return map_; }
   Kind kind() const { return KindField::decode(bitfield()); }
+  bool NoWriteBarrier() const;
+
+  bool is_transitioning() const {
+    switch (kind()) {
+      case Kind::kInitializing:
+      case Kind::kInlinedAllocation:
+        return false;
+      case Kind::kTransitioning:
+        return true;
+    }
+    UNREACHABLE();
+  }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -10189,44 +9431,47 @@ class StoreMap : public FixedInputNodeT<1, StoreMap> {
 
  private:
   using KindField = NextBitField<Kind, 3>;
+  using MapInReadOnlySpaceField = KindField::Next<bool, 1>;
   const compiler::MapRef map_;
 };
 std::ostream& operator<<(std::ostream& os, StoreMap::Kind);
 
 class StoreTaggedFieldWithWriteBarrier
     : public FixedInputNodeT<2, StoreTaggedFieldWithWriteBarrier> {
-  using Base = FixedInputNodeT<2, StoreTaggedFieldWithWriteBarrier>;
-
  public:
-  explicit StoreTaggedFieldWithWriteBarrier(uint64_t bitfield, int offset,
-                                            StoreTaggedMode store_mode,
-                                            bool value_can_be_smi,
-                                            PropertyKey property_key)
-      : Base(bitfield |
-             InitializingOrTransitioningField::encode(
-                 IsInitializingOrTransitioning(store_mode)) |
-             ValueCanBeSmiField::encode(value_can_be_smi)),
+  explicit StoreTaggedFieldWithWriteBarrier(
+      uint64_t bitfield, int offset, StoreTaggedMode store_mode,
+      bool value_can_be_smi, PropertyKey property_key = PropertyKey::None(),
+      MaybeAssignedFlag maybe_assigned = kMaybeAssigned)
+      : Base(
+            bitfield |
+            InitializingOrTransitioningField::encode(
+                IsInitializingOrTransitioning(store_mode)) |
+            IsStoreToContextField::encode(IsDefaultStoreToContext(store_mode)) |
+            MaybeAssignedField::encode(maybe_assigned) |
+            ValueCanBeSmiField::encode(value_can_be_smi)),
         offset_(offset),
         property_key_(property_key) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanWrite() | OpProperties::DeferredCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Object, Value)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   int offset() const { return offset_; }
   bool initializing_or_transitioning() const {
     return InitializingOrTransitioningField::decode(bitfield());
   }
-
-  static constexpr int kObjectIndex = 0;
-  static constexpr int kValueIndex = 1;
-  Input object_input() { return input(kObjectIndex); }
-  Input value_input() { return input(kValueIndex); }
+  bool is_store_to_context() const {
+    return IsStoreToContextField::decode(bitfield());
+  }
+  MaybeAssignedFlag maybe_assigned() const {
+    return MaybeAssignedField::decode(bitfield());
+  }
 
 #ifdef V8_COMPRESS_POINTERS
   void MarkTaggedInputsAsDecompressing() {
-    object_input().node()->SetTaggedResultNeedsDecompress();
+    ObjectInput().node()->SetTaggedResultNeedsDecompress();
     // Don't need to decompress value to store it.
   }
 #endif
@@ -10247,16 +9492,105 @@ class StoreTaggedFieldWithWriteBarrier
 
  private:
   using InitializingOrTransitioningField = NextBitField<bool, 1>;
-  using ValueCanBeSmiField = InitializingOrTransitioningField::Next<bool, 1>;
+  using IsStoreToContextField = InitializingOrTransitioningField::Next<bool, 1>;
+  using MaybeAssignedField = IsStoreToContextField::Next<MaybeAssignedFlag, 1>;
+  using ValueCanBeSmiField = MaybeAssignedField::Next<bool, 1>;
 
   const int offset_;
   const PropertyKey property_key_;
 };
 
+class StoreSmiContextCell : public FixedInputNodeT<2, StoreSmiContextCell> {
+ public:
+  explicit StoreSmiContextCell(uint64_t bitfield, compiler::ContextRef context,
+                               int slot_offset)
+      : Base(bitfield), context_(context), slot_offset_(slot_offset) {}
+
+  static constexpr OpProperties kProperties =
+      OpProperties::CanWrite() | OpProperties::DeferredCall();
+  DECLARE_INPUTS(Cell, Value)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
+
+  compiler::ContextRef context() const { return context_; }
+  int slot_offset() const { return slot_offset_; }
+  MaybeAssignedFlag maybe_assigned() const { return kMaybeAssigned; }
+
+  int offset() const { return offsetof(ContextCell, tagged_value_); }
+
+#ifdef V8_COMPRESS_POINTERS
+  void MarkTaggedInputsAsDecompressing() {
+    CellInput().node()->SetTaggedResultNeedsDecompress();
+    // Don't need to decompress values to store.
+  }
+#endif
+
+  int MaxCallStackArgs() const {
+    // StoreTaggedFieldNoWriteBarrier never really does any call.
+    return 0;
+  }
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+  void PrintParams(std::ostream&) const;
+
+ private:
+  const compiler::ContextRef context_;
+  const int slot_offset_;
+};
+
+class StoreInt32ContextCell : public FixedInputNodeT<2, StoreInt32ContextCell> {
+ public:
+  explicit StoreInt32ContextCell(uint64_t bitfield,
+                                 compiler::ContextRef context, int slot_offset)
+      : Base(bitfield), context_(context), slot_offset_(slot_offset) {}
+
+  static constexpr OpProperties kProperties = OpProperties::CanWrite();
+  DECLARE_INPUTS(Cell, Value)
+  DECLARE_INPUT_TYPES(Tagged, Int32)
+
+  compiler::ContextRef context() const { return context_; }
+  int slot_offset() const { return slot_offset_; }
+  MaybeAssignedFlag maybe_assigned() const { return kMaybeAssigned; }
+
+  int offset() const { return offsetof(ContextCell, double_value_); }
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+  void PrintParams(std::ostream&) const;
+
+ private:
+  const compiler::ContextRef context_;
+  const int slot_offset_;
+};
+
+class StoreFloat64ContextCell
+    : public FixedInputNodeT<2, StoreFloat64ContextCell> {
+ public:
+  explicit StoreFloat64ContextCell(uint64_t bitfield,
+                                   compiler::ContextRef context,
+                                   int slot_offset)
+      : Base(bitfield), context_(context), slot_offset_(slot_offset) {}
+
+  static constexpr OpProperties kProperties = OpProperties::CanWrite();
+  DECLARE_INPUTS(Cell, Value)
+  DECLARE_INPUT_TYPES(Tagged, Float64)
+
+  compiler::ContextRef context() const { return context_; }
+  int slot_offset() const { return slot_offset_; }
+  MaybeAssignedFlag maybe_assigned() const { return kMaybeAssigned; }
+
+  int offset() const { return offsetof(ContextCell, double_value_); }
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+  void PrintParams(std::ostream&) const;
+
+ private:
+  const compiler::ContextRef context_;
+  const int slot_offset_;
+};
+
 class StoreContextSlotWithWriteBarrier
     : public FixedInputNodeT<2, StoreContextSlotWithWriteBarrier> {
-  using Base = FixedInputNodeT<2, StoreContextSlotWithWriteBarrier>;
-
  public:
   explicit StoreContextSlotWithWriteBarrier(uint64_t bitfield, int index)
       : Base(bitfield), index_(index) {}
@@ -10264,21 +9598,17 @@ class StoreContextSlotWithWriteBarrier
   static constexpr OpProperties kProperties = OpProperties::CanWrite() |
                                               OpProperties::DeferredCall() |
                                               OpProperties::LazyDeopt();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context, NewValue)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   int offset() const { return Context::OffsetOfElementAt(index()); }
   int index() const { return index_; }
-
-  static constexpr int kContextIndex = 0;
-  static constexpr int kNewValueIndex = 1;
-  Input context_input() { return input(kContextIndex); }
-  Input new_value_input() { return input(kNewValueIndex); }
+  MaybeAssignedFlag maybe_assigned() const { return kMaybeAssigned; }
 
 #ifdef V8_COMPRESS_POINTERS
   void MarkTaggedInputsAsDecompressing() {
-    context_input().node()->SetTaggedResultNeedsDecompress();
-    new_value_input().node()->SetTaggedResultNeedsDecompress();
+    ContextInput().node()->SetTaggedResultNeedsDecompress();
+    NewValueInput().node()->SetTaggedResultNeedsDecompress();
   }
 #endif
 
@@ -10293,12 +9623,10 @@ class StoreContextSlotWithWriteBarrier
 
 class StoreTrustedPointerFieldWithWriteBarrier
     : public FixedInputNodeT<2, StoreTrustedPointerFieldWithWriteBarrier> {
-  using Base = FixedInputNodeT<2, StoreTrustedPointerFieldWithWriteBarrier>;
-
  public:
   explicit StoreTrustedPointerFieldWithWriteBarrier(uint64_t bitfield,
                                                     int offset,
-                                                    IndirectPointerTag tag,
+                                                    TrustedPointerTag tag,
                                                     StoreTaggedMode store_mode)
       : Base(bitfield | InitializingOrTransitioningField::encode(
                             IsInitializingOrTransitioning(store_mode))),
@@ -10307,23 +9635,18 @@ class StoreTrustedPointerFieldWithWriteBarrier
 
   static constexpr OpProperties kProperties =
       OpProperties::CanWrite() | OpProperties::DeferredCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Object, Value)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   int offset() const { return offset_; }
-  IndirectPointerTag tag() const { return tag_; }
+  TrustedPointerTag tag() const { return tag_; }
   bool initializing_or_transitioning() const {
     return InitializingOrTransitioningField::decode(bitfield());
   }
 
-  static constexpr int kObjectIndex = 0;
-  static constexpr int kValueIndex = 1;
-  Input object_input() { return input(kObjectIndex); }
-  Input value_input() { return input(kValueIndex); }
-
 #ifdef V8_COMPRESS_POINTERS
   void MarkTaggedInputsAsDecompressing() {
-    object_input().node()->SetTaggedResultNeedsDecompress();
+    ObjectInput().node()->SetTaggedResultNeedsDecompress();
     // value is never compressed.
   }
 #endif
@@ -10337,12 +9660,10 @@ class StoreTrustedPointerFieldWithWriteBarrier
   using InitializingOrTransitioningField = NextBitField<bool, 1>;
 
   const int offset_;
-  const IndirectPointerTag tag_;
+  const TrustedPointerTag tag_;
 };
 
 class LoadGlobal : public FixedInputValueNodeT<1, LoadGlobal> {
-  using Base = FixedInputValueNodeT<1, LoadGlobal>;
-
  public:
   explicit LoadGlobal(uint64_t bitfield, compiler::NameRef name,
                       const compiler::FeedbackSource& feedback,
@@ -10354,14 +9675,12 @@ class LoadGlobal : public FixedInputValueNodeT<1, LoadGlobal> {
 
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context)
+  DECLARE_INPUT_TYPES(Tagged)
 
   compiler::NameRef name() const { return name_; }
   compiler::FeedbackSource feedback() const { return feedback_; }
   TypeofMode typeof_mode() const { return typeof_mode_; }
-
-  Input context() { return input(0); }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -10375,8 +9694,6 @@ class LoadGlobal : public FixedInputValueNodeT<1, LoadGlobal> {
 };
 
 class StoreGlobal : public FixedInputValueNodeT<2, StoreGlobal> {
-  using Base = FixedInputValueNodeT<2, StoreGlobal>;
-
  public:
   explicit StoreGlobal(uint64_t bitfield, compiler::NameRef name,
                        const compiler::FeedbackSource& feedback)
@@ -10384,14 +9701,11 @@ class StoreGlobal : public FixedInputValueNodeT<2, StoreGlobal> {
 
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context, Value)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   compiler::NameRef name() const { return name_; }
   compiler::FeedbackSource feedback() const { return feedback_; }
-
-  Input context() { return input(0); }
-  Input value() { return input(1); }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -10405,35 +9719,22 @@ class StoreGlobal : public FixedInputValueNodeT<2, StoreGlobal> {
 
 class UpdateJSArrayLength
     : public FixedInputValueNodeT<3, UpdateJSArrayLength> {
-  using Base = FixedInputValueNodeT<3, UpdateJSArrayLength>;
-
  public:
   explicit UpdateJSArrayLength(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::CanWrite();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kInt32, ValueRepresentation::kTagged,
-      ValueRepresentation::kInt32};
 
   // TODO(pthier): Use a more natural order once we can define the result
   // register to be equal to any input register.
   // The current order avoids any extra moves in the common case where index is
   // less than length
-  static constexpr int kLengthIndex = 0;
-  static constexpr int kObjectIndex = 1;
-  static constexpr int kIndexIndex = 2;
-  Input length_input() { return input(kLengthIndex); }
-  Input object_input() { return input(kObjectIndex); }
-  Input index_input() { return input(kIndexIndex); }
+  static constexpr OpProperties kProperties = OpProperties::CanWrite();
+  DECLARE_INPUTS(Length, Object, Index)
+  DECLARE_INPUT_TYPES(Int32, Tagged, Int32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class LoadNamedGeneric : public FixedInputValueNodeT<2, LoadNamedGeneric> {
-  using Base = FixedInputValueNodeT<2, LoadNamedGeneric>;
-
  public:
   explicit LoadNamedGeneric(uint64_t bitfield, compiler::NameRef name,
                             const compiler::FeedbackSource& feedback)
@@ -10441,16 +9742,11 @@ class LoadNamedGeneric : public FixedInputValueNodeT<2, LoadNamedGeneric> {
 
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context, Object)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   compiler::NameRef name() const { return name_; }
   compiler::FeedbackSource feedback() const { return feedback_; }
-
-  static constexpr int kContextIndex = 0;
-  static constexpr int kObjectIndex = 1;
-  Input context() { return input(kContextIndex); }
-  Input object_input() { return input(kObjectIndex); }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -10464,8 +9760,6 @@ class LoadNamedGeneric : public FixedInputValueNodeT<2, LoadNamedGeneric> {
 
 class LoadNamedFromSuperGeneric
     : public FixedInputValueNodeT<3, LoadNamedFromSuperGeneric> {
-  using Base = FixedInputValueNodeT<3, LoadNamedFromSuperGeneric>;
-
  public:
   explicit LoadNamedFromSuperGeneric(uint64_t bitfield, compiler::NameRef name,
                                      const compiler::FeedbackSource& feedback)
@@ -10473,19 +9767,11 @@ class LoadNamedFromSuperGeneric
 
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged,
-      ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context, Receiver, LookupStartObject)
+  DECLARE_INPUT_TYPES(Tagged, Tagged, Tagged)
 
   compiler::NameRef name() const { return name_; }
   compiler::FeedbackSource feedback() const { return feedback_; }
-
-  static constexpr int kContextIndex = 0;
-  static constexpr int kReceiverIndex = 1;
-  static constexpr int kLookupStartObjectIndex = 2;
-  Input context() { return input(kContextIndex); }
-  Input receiver() { return input(kReceiverIndex); }
-  Input lookup_start_object() { return input(kLookupStartObjectIndex); }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -10497,9 +9783,48 @@ class LoadNamedFromSuperGeneric
   const compiler::FeedbackSource feedback_;
 };
 
-class SetNamedGeneric : public FixedInputValueNodeT<3, SetNamedGeneric> {
-  using Base = FixedInputValueNodeT<3, SetNamedGeneric>;
+class LoadDictionaryField
+    : public FixedInputValueNodeT<3, LoadDictionaryField> {
+ public:
+  explicit LoadDictionaryField(uint64_t bitfield, compiler::NameRef name,
+                               int dictionary_index,
+                               compiler::FeedbackSource feedback, bool is_super)
+      : Base(bitfield),
+        name_(name),
+        dictionary_index_(dictionary_index),
+        feedback_(feedback),
+        is_super_(is_super) {
+    set_temporaries_needed(3);
+  }
 
+  static constexpr OpProperties kProperties =
+      OpProperties::JSCall() | OpProperties::DeferredCall();
+
+  DECLARE_INPUTS(Context, Object, Receiver)
+  DECLARE_INPUT_TYPES(Tagged, Tagged, Tagged)
+
+  int MaxCallStackArgs() const;
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler* masm, const ProcessingState& state);
+  void PrintParams(std::ostream& os) const;
+
+  compiler::NameRef name() const { return name_; }
+  int dictionary_index() const { return dictionary_index_; }
+  compiler::FeedbackSource feedback() const { return feedback_; }
+  bool is_super() const { return is_super_; }
+
+  auto options() const {
+    return std::tuple{name_, dictionary_index_, feedback_, is_super_};
+  }
+
+ private:
+  const compiler::NameRef name_;
+  const int dictionary_index_;
+  const compiler::FeedbackSource feedback_;
+  const bool is_super_;
+};
+
+class SetNamedGeneric : public FixedInputValueNodeT<3, SetNamedGeneric> {
  public:
   explicit SetNamedGeneric(uint64_t bitfield, compiler::NameRef name,
                            const compiler::FeedbackSource& feedback)
@@ -10507,19 +9832,11 @@ class SetNamedGeneric : public FixedInputValueNodeT<3, SetNamedGeneric> {
 
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged,
-      ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context, Object, Value)
+  DECLARE_INPUT_TYPES(Tagged, Tagged, Tagged)
 
   compiler::NameRef name() const { return name_; }
   compiler::FeedbackSource feedback() const { return feedback_; }
-
-  static constexpr int kContextIndex = 0;
-  static constexpr int kObjectIndex = 1;
-  static constexpr int kValueIndex = 2;
-  Input context() { return input(kContextIndex); }
-  Input object_input() { return input(kObjectIndex); }
-  Input value_input() { return input(kValueIndex); }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -10533,112 +9850,124 @@ class SetNamedGeneric : public FixedInputValueNodeT<3, SetNamedGeneric> {
 
 class LoadEnumCacheLength
     : public FixedInputValueNodeT<1, LoadEnumCacheLength> {
-  using Base = FixedInputValueNodeT<1, LoadEnumCacheLength>;
-
  public:
   explicit LoadEnumCacheLength(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanRead() | OpProperties::Int32();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  static constexpr int kMapInput = 0;
-  Input map_input() { return input(kMapInput); }
+  DECLARE_INPUTS(Map)
+  DECLARE_INPUT_TYPES(Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class StringAt : public FixedInputValueNodeT<2, StringAt> {
-  using Base = FixedInputValueNodeT<2, StringAt>;
-
  public:
   explicit StringAt(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::CanRead() |
                                               OpProperties::CanAllocate() |
                                               OpProperties::DeferredCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32};
-
-  static constexpr int kStringIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  Input string_input() { return input(kStringIndex); }
-  Input index_input() { return input(kIndexIndex); }
+  DECLARE_INPUTS(String, Index)
+  DECLARE_INPUT_TYPES(Tagged, Int32)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   NodeType type() const { return NodeType::kString; }
 };
 
-class SeqOneByteStringAt : public FixedInputValueNodeT<2, SeqOneByteStringAt> {
-  using Base = FixedInputValueNodeT<2, SeqOneByteStringAt>;
-
- public:
-  explicit SeqOneByteStringAt(uint64_t bitfield) : Base(bitfield) {}
-
-  static constexpr OpProperties kProperties = OpProperties::CanRead();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kInt32};
-
-  static constexpr int kStringIndex = 0;
-  static constexpr int kIndexIndex = 1;
-  Input string_input() { return input(kStringIndex); }
-  Input index_input() { return input(kIndexIndex); }
-
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
-
-  NodeType type() const { return NodeType::kInternalizedString; }
-};
 
 class StringLength : public FixedInputValueNodeT<1, StringLength> {
-  using Base = FixedInputValueNodeT<1, StringLength>;
-
  public:
   explicit StringLength(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanRead() | OpProperties::Int32();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(String)
+  DECLARE_INPUT_TYPES(Tagged)
 
-  static constexpr int kObjectIndex = 0;
-  Input object_input() { return input(kObjectIndex); }
+  Range range() const { return Range(0, String::kMaxLength); }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
-class StringConcat : public FixedInputValueNodeT<2, StringConcat> {
-  using Base = FixedInputValueNodeT<2, StringConcat>;
-
+class StringIndexOf : public FixedInputValueNodeT<3, StringIndexOf> {
  public:
-  explicit StringConcat(uint64_t bitfield) : Base(bitfield) {}
+  explicit StringIndexOf(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties = OpProperties::Call() |
+                                              OpProperties::CanAllocate() |
+                                              OpProperties::CanRead();
+
+  int MaxCallStackArgs() const { return 0; }
+
+  DECLARE_INPUTS(String, SearchString, Position)
+  DECLARE_INPUT_TYPES(Tagged, Tagged, Tagged)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
+
+#ifdef V8_INTL_SUPPORT
+class StringLocaleCompareIntl
+    : public FixedInputValueNodeT<4, StringLocaleCompareIntl> {
+ public:
+  explicit StringLocaleCompareIntl(uint64_t bitfield) : Base(bitfield) {}
+
+  // CanCallUserCode covers ToString conversion of receiver/compareString
+  // performed by the localeCompare builtin on bailout.
+  static constexpr OpProperties kProperties =
+      OpProperties::Call() | OpProperties::CanCallUserCode() |
+      OpProperties::CanAllocate() | OpProperties::LazyDeopt() |
+      OpProperties::CanThrow();
+
+  int MaxCallStackArgs() const { return 0; }
+
+  DECLARE_INPUTS(LocaleCompareFn, Left, Right, Locales)
+  DECLARE_INPUT_TYPES(Tagged, Tagged, Tagged, Tagged)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
+#endif  // V8_INTL_SUPPORT
+
+class StringConcat : public FixedInputValueNodeT<2, StringConcat> {
+ public:
+  using MinLengthField = NextBitField<uint32_t, 8>;
+  static constexpr uint32_t kNoMinLength = MinLengthField::kMax;
+  static_assert(kNoMinLength > ConsString::kMinLength);
+
+  explicit StringConcat(uint64_t bitfield)
+      : Base(bitfield | MinLengthField::encode(kNoMinLength)) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::Call() | OpProperties::CanAllocate() |
       OpProperties::LazyDeopt() | OpProperties::CanThrow();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
-
-  Input lhs() { return Node::input(0); }
-  Input rhs() { return Node::input(1); }
+  DECLARE_BINOP(Tagged, Tagged)
 
   int MaxCallStackArgs() const { return 0; }
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   NodeType type() const { return NodeType::kString; }
+
+  template <typename Cb>
+  uint32_t MinLength(const Cb& Compute) {
+    uint32_t cur = MinLengthField::decode(bitfield());
+    if (cur == kNoMinLength) {
+      cur = Compute();
+      if (cur >= kNoMinLength) {
+        cur = kNoMinLength - 1;
+      }
+      set_bitfield(MinLengthField::update(bitfield(), cur));
+    }
+    return cur;
+  }
 };
 
 /*
@@ -10652,18 +9981,10 @@ class StringConcat : public FixedInputValueNodeT<2, StringConcat> {
  *
  */
 class ConsStringMap : public FixedInputValueNodeT<2, ConsStringMap> {
-  using Base = FixedInputValueNodeT<2, ConsStringMap>;
-
  public:
   explicit ConsStringMap(uint64_t bitfield) : Base(bitfield) {}
 
-  static constexpr OpProperties kProperties = OpProperties::TaggedValue();
-
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
-
-  Input lhs() { return Node::input(0); }
-  Input rhs() { return Node::input(1); }
+  DECLARE_BINOP(Tagged, Tagged)
 
 #ifdef V8_STATIC_ROOTS
   void MarkTaggedInputsAsDecompressing() const {
@@ -10674,55 +9995,41 @@ class ConsStringMap : public FixedInputValueNodeT<2, ConsStringMap> {
   int MaxCallStackArgs() const { return 0; }
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class UnwrapStringWrapper
     : public FixedInputValueNodeT<1, UnwrapStringWrapper> {
-  using Base = FixedInputValueNodeT<1, UnwrapStringWrapper>;
-
  public:
   explicit UnwrapStringWrapper(uint64_t bitfield) : Base(bitfield) {}
 
-  static constexpr OpProperties kProperties = OpProperties::TaggedValue();
-
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input value_input() { return Node::input(0); }
+  DECLARE_UNOP(Tagged)
 
   int MaxCallStackArgs() const { return 0; }
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   NodeType type() const { return NodeType::kString; }
 };
 
 class DefineNamedOwnGeneric
     : public FixedInputValueNodeT<3, DefineNamedOwnGeneric> {
-  using Base = FixedInputValueNodeT<3, DefineNamedOwnGeneric>;
-
  public:
   explicit DefineNamedOwnGeneric(uint64_t bitfield, compiler::NameRef name,
+                                 bool in_literal,
                                  const compiler::FeedbackSource& feedback)
-      : Base(bitfield), name_(name), feedback_(feedback) {}
+      : Base(bitfield | InLiteralField::encode(in_literal)),
+        name_(name),
+        feedback_(feedback) {}
 
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged,
-      ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context, Object, Value)
+  DECLARE_INPUT_TYPES(Tagged, Tagged, Tagged)
 
   compiler::NameRef name() const { return name_; }
   compiler::FeedbackSource feedback() const { return feedback_; }
 
-  static constexpr int kContextIndex = 0;
-  static constexpr int kObjectIndex = 1;
-  static constexpr int kValueIndex = 2;
-  Input context() { return input(kContextIndex); }
-  Input object_input() { return input(kObjectIndex); }
-  Input value_input() { return input(kValueIndex); }
+  bool in_literal() const { return InLiteralField::decode(bitfield()); }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -10730,14 +10037,13 @@ class DefineNamedOwnGeneric
   void PrintParams(std::ostream&) const;
 
  private:
+  using InLiteralField = NextBitField<bool, 1>;
   const compiler::NameRef name_;
   const compiler::FeedbackSource feedback_;
 };
 
 class StoreInArrayLiteralGeneric
     : public FixedInputValueNodeT<4, StoreInArrayLiteralGeneric> {
-  using Base = FixedInputValueNodeT<4, StoreInArrayLiteralGeneric>;
-
  public:
   explicit StoreInArrayLiteralGeneric(uint64_t bitfield,
                                       const compiler::FeedbackSource& feedback)
@@ -10745,33 +10051,20 @@ class StoreInArrayLiteralGeneric
 
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged,
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context, Object, Name, Value)
+  DECLARE_INPUT_TYPES(Tagged, Tagged, Tagged, Tagged)
 
   compiler::FeedbackSource feedback() const { return feedback_; }
-
-  static constexpr int kContextIndex = 0;
-  static constexpr int kObjectIndex = 1;
-  static constexpr int kNameIndex = 2;
-  static constexpr int kValueIndex = 3;
-  Input context() { return input(kContextIndex); }
-  Input object_input() { return input(kObjectIndex); }
-  Input name_input() { return input(kNameIndex); }
-  Input value_input() { return input(kValueIndex); }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
  private:
   const compiler::FeedbackSource feedback_;
 };
 
 class GetKeyedGeneric : public FixedInputValueNodeT<3, GetKeyedGeneric> {
-  using Base = FixedInputValueNodeT<3, GetKeyedGeneric>;
-
  public:
   explicit GetKeyedGeneric(uint64_t bitfield,
                            const compiler::FeedbackSource& feedback)
@@ -10779,31 +10072,20 @@ class GetKeyedGeneric : public FixedInputValueNodeT<3, GetKeyedGeneric> {
 
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged,
-      ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context, Object, Key)
+  DECLARE_INPUT_TYPES(Tagged, Tagged, Tagged)
 
   compiler::FeedbackSource feedback() const { return feedback_; }
-
-  static constexpr int kContextIndex = 0;
-  static constexpr int kObjectIndex = 1;
-  static constexpr int kKeyIndex = 2;
-  Input context() { return input(kContextIndex); }
-  Input object_input() { return input(kObjectIndex); }
-  Input key_input() { return input(kKeyIndex); }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
  private:
   const compiler::FeedbackSource feedback_;
 };
 
 class SetKeyedGeneric : public FixedInputValueNodeT<4, SetKeyedGeneric> {
-  using Base = FixedInputValueNodeT<4, SetKeyedGeneric>;
-
  public:
   explicit SetKeyedGeneric(uint64_t bitfield,
                            const compiler::FeedbackSource& feedback)
@@ -10811,25 +10093,14 @@ class SetKeyedGeneric : public FixedInputValueNodeT<4, SetKeyedGeneric> {
 
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged,
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Context, Object, Key, Value)
+  DECLARE_INPUT_TYPES(Tagged, Tagged, Tagged, Tagged)
 
   compiler::FeedbackSource feedback() const { return feedback_; }
-
-  static constexpr int kContextIndex = 0;
-  static constexpr int kObjectIndex = 1;
-  static constexpr int kKeyIndex = 2;
-  static constexpr int kValueIndex = 3;
-  Input context() { return input(kContextIndex); }
-  Input object_input() { return input(kObjectIndex); }
-  Input key_input() { return input(kKeyIndex); }
-  Input value_input() { return input(kValueIndex); }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
  private:
   const compiler::FeedbackSource feedback_;
@@ -10837,8 +10108,6 @@ class SetKeyedGeneric : public FixedInputValueNodeT<4, SetKeyedGeneric> {
 
 class DefineKeyedOwnGeneric
     : public FixedInputValueNodeT<5, DefineKeyedOwnGeneric> {
-  using Base = FixedInputValueNodeT<5, DefineKeyedOwnGeneric>;
-
  public:
   explicit DefineKeyedOwnGeneric(uint64_t bitfield,
                                  const compiler::FeedbackSource& feedback)
@@ -10846,36 +10115,20 @@ class DefineKeyedOwnGeneric
 
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged,
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged,
-      ValueRepresentation::kTagged};
-
-  compiler::FeedbackSource feedback() const { return feedback_; }
-
-  static constexpr int kContextIndex = 0;
-  static constexpr int kObjectIndex = 1;
-  static constexpr int kKeyIndex = 2;
-  static constexpr int kValueIndex = 3;
-  static constexpr int kFlagsIndex = 4;
-  Input context() { return input(kContextIndex); }
-  Input object_input() { return input(kObjectIndex); }
-  Input key_input() { return input(kKeyIndex); }
-  Input value_input() { return input(kValueIndex); }
-  Input flags_input() { return input(kFlagsIndex); }
+  DECLARE_INPUTS(Context, Object, Key, Value, Flags)
+  DECLARE_INPUT_TYPES(Tagged, Tagged, Tagged, Tagged, Tagged)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
+
+  compiler::FeedbackSource feedback() const { return feedback_; }
 
  private:
   const compiler::FeedbackSource feedback_;
 };
 
 class GapMove : public FixedInputNodeT<0, GapMove> {
-  using Base = FixedInputNodeT<0, GapMove>;
-
  public:
   GapMove(uint64_t bitfield, compiler::AllocatedOperand source,
           compiler::AllocatedOperand target)
@@ -10894,8 +10147,6 @@ class GapMove : public FixedInputNodeT<0, GapMove> {
 };
 
 class ConstantGapMove : public FixedInputNodeT<0, ConstantGapMove> {
-  using Base = FixedInputNodeT<0, ConstantGapMove>;
-
  public:
   ConstantGapMove(uint64_t bitfield, ValueNode* node,
                   compiler::AllocatedOperand target)
@@ -10921,28 +10172,43 @@ class MergePointInterpreterFrameState;
 // we set up the interpreter frame state for code generation. At that point we
 // can generate correctly-sized phis.
 class Phi : public ValueNodeT<Phi> {
-  using Base = ValueNodeT<Phi>;
-
  public:
   using List = base::ThreadedList<Phi>;
 
   // TODO(jgruber): More intuitive constructors, if possible.
   Phi(uint64_t bitfield, MergePointInterpreterFrameState* merge_state,
       interpreter::Register owner)
+      : Phi(bitfield, merge_state, owner, NodeType::kUnknown) {}
+
+  Phi(uint64_t bitfield, MergePointInterpreterFrameState* merge_state,
+      interpreter::Register owner, NodeType type)
       : Base(bitfield),
         owner_(owner),
         merge_state_(merge_state),
-        type_(NodeType::kUnknown),
+        type_(type),
         post_loop_type_(NodeType::kUnknown) {
     DCHECK_NOT_NULL(merge_state);
   }
 
-  Input backedge_input() { return input(input_count() - 1); }
+  // The back-edge is always the last input, but not always at index 1: a
+  // resumable loop can be entered through its resume edges alone, leaving its
+  // header without a forward edge.
+  int backedge_index() const {
+    DCHECK(is_loop_phi());
+    return input_count() - 1;
+  }
+  Input backedge_input() { return input(backedge_index()); }
+  ValueNode* backedge() { return backedge_input().node(); }
+  ValueNode* forward_edge() {
+    DCHECK_EQ(backedge_index(), 1);
+    return input_node(0);
+  }
 
   interpreter::Register owner() const { return owner_; }
   const MergePointInterpreterFrameState* merge_state() const {
     return merge_state_;
   }
+  MergePointInterpreterFrameState* merge_state() { return merge_state_; }
 
   using Node::initialize_input_null;
   using Node::reduce_input_count;
@@ -10952,7 +10218,7 @@ class Phi : public ValueNodeT<Phi> {
   bool is_loop_phi() const;
 
   bool is_backedge_offset(int i) const {
-    return is_loop_phi() && i == input_count() - 1;
+    return is_loop_phi() && i == backedge_index();
   }
 
   void VerifyInputs() const;
@@ -10974,8 +10240,8 @@ class Phi : public ValueNodeT<Phi> {
   // Records a use hint for this Phi. If {force_same_loop} is true, the hint
   // is recorded as a same-loop use, which is important for loop-related
   // optimizations like Phi untagging.
-  void RecordUseReprHint(UseRepresentationSet repr_mask,
-                         bool force_same_loop = false);
+  V8_EXPORT_PRIVATE void RecordUseReprHint(UseRepresentationSet repr_mask,
+                                           bool force_same_loop = false);
 
   UseRepresentationSet use_repr_hints() { return use_repr_hints_; }
   UseRepresentationSet same_loop_use_repr_hints() {
@@ -10989,55 +10255,27 @@ class Phi : public ValueNodeT<Phi> {
 
   NodeType post_loop_type() const { return post_loop_type_; }
   void merge_post_loop_type(NodeType type) {
-    DCHECK(!has_key());
     post_loop_type_ = UnionType(post_loop_type_, type);
   }
   void set_post_loop_type(NodeType type) {
-    DCHECK(!has_key());
     DCHECK(is_unmerged_loop_phi());
     post_loop_type_ = type;
   }
   void promote_post_loop_type() {
-    DCHECK(!has_key());
     DCHECK(is_unmerged_loop_phi());
-    DCHECK(NodeTypeIs(post_loop_type_, type_));
+    // TODO(428667907): Ideally we should bail out early for the kNone type.
+    DCHECK(NodeTypeIs(post_loop_type_, type_, NodeTypeIsVariant::kAllowNone));
     type_ = post_loop_type_;
   }
 
   void merge_type(NodeType type) {
-    DCHECK(!has_key());
     type_ = UnionType(type_, type);
   }
   void set_type(NodeType type) {
-    DCHECK(!has_key());
     type_ = type;
   }
   NodeType type() const {
-    DCHECK(!has_key());
     return type_;
-  }
-
-  using Key = compiler::turboshaft::SnapshotTable<ValueNode*>::Key;
-  Key key() const {
-    DCHECK(has_key());
-    return key_;
-  }
-  void set_key(Key key) {
-    set_bitfield(bitfield() | HasKeyFlag::encode(true));
-    key_ = key;
-  }
-
-  // True if the {key_} field has been initialized.
-  bool has_key() const { return HasKeyFlag::decode(bitfield()); }
-
-  // Remembers if a use is unsafely untagged. If that happens we must ensure to
-  // stay within the smi range, even when untagging.
-  void SetUseRequires31BitValue();
-  bool uses_require_31_bit_value() const {
-    return Requires31BitValueFlag::decode(bitfield());
-  }
-  void set_uses_require_31_bit_value() {
-    set_bitfield(bitfield() | Requires31BitValueFlag::encode(true));
   }
 
   // Check if a phi has cleared the loop.
@@ -11046,83 +10284,52 @@ class Phi : public ValueNodeT<Phi> {
  private:
   Phi** next() { return &next_; }
 
-  using HasKeyFlag = NextBitField<bool, 1>;
-  using Requires31BitValueFlag = HasKeyFlag::Next<bool, 1>;
-  using LoopPhiAfterLoopFlag = Requires31BitValueFlag::Next<bool, 1>;
-
   const interpreter::Register owner_;
 
   UseRepresentationSet use_repr_hints_ = {};
   UseRepresentationSet same_loop_use_repr_hints_ = {};
 
   Phi* next_ = nullptr;
-  MergePointInterpreterFrameState* const merge_state_;
+  MergePointInterpreterFrameState* merge_state_;
 
-  union {
-    struct {
-      // The type of this Phi based on its predecessors' types.
-      NodeType type_;
-      // {type_} for loop Phis should always be Unknown until their backedge has
-      // been bound (because we don't know what will be the type of the
-      // backedge). However, once the backedge is bound, we might be able to
-      // refine it. {post_loop_type_} is thus used to keep track of loop Phi
-      // types: for loop Phis, we update {post_loop_type_} when we merge
-      // predecessors, but keep {type_} as Unknown. Once the backedge is bound,
-      // we set {type_} as {post_loop_type_}.
-      NodeType post_loop_type_;
-    };
-    // After graph building, {type_} and {post_loop_type_} are not used anymore,
-    // so we reuse this memory to store the SnapshotTable Key for this Phi for
-    // phi untagging.
-    Key key_;
-  };
+  // The type of this Phi based on its predecessors' types.
+  NodeType type_;
+  // {type_} for loop Phis should always be Unknown until their backedge has
+  // been bound (because we don't know what will be the type of the
+  // backedge). However, once the backedge is bound, we might be able to
+  // refine it. {post_loop_type_} is thus used to keep track of loop Phi
+  // types: for loop Phis, we update {post_loop_type_} when we merge
+  // predecessors, but keep {type_} as Unknown. Once the backedge is bound,
+  // we set {type_} as {post_loop_type_}.
+  NodeType post_loop_type_;
 
   friend base::ThreadedListTraits<Phi>;
+  friend MergePointInterpreterFrameState;
 };
 
-class Call : public ValueNodeT<Call> {
-  using Base = ValueNodeT<Call>;
-
+class Call : public VarargsValueNodeT<2, Call> {
  public:
   enum class TargetType { kJSFunction, kAny };
-  // We assume function and context as fixed inputs.
-  static constexpr int kFunctionIndex = 0;
-  static constexpr int kContextIndex = 1;
-  static constexpr int kFixedInputCount = 2;
-
-  // We need enough inputs to have these fixed inputs plus the maximum arguments
-  // to a function call.
-  static_assert(kMaxInputs >= kFixedInputCount + Code::kMaxArguments);
 
   // This ctor is used when for variable input counts.
   // Inputs must be initialized manually.
   Call(uint64_t bitfield, ConvertReceiverMode mode, TargetType target_type,
-       ValueNode* function, ValueNode* context)
-      : Base(bitfield), receiver_mode_(mode), target_type_(target_type) {
-    set_input(kFunctionIndex, function);
+       ValueNode* function, ValueNode* context,
+       const compiler::FeedbackSource& feedback = {})
+      : Base(bitfield),
+        receiver_mode_(mode),
+        target_type_(target_type),
+        feedback_(feedback) {
+    set_input(kTargetIndex, function);
     set_input(kContextIndex, context);
   }
 
-  static constexpr OpProperties kProperties = OpProperties::JSCall();
+  // Eager deopt frame is attached, since this might be a call to a
+  // builtin that could be reduced during MaglevGraphOptimizer.
+  static constexpr OpProperties kProperties =
+      OpProperties::EagerDeopt() | OpProperties::JSCall();
+  DECLARE_INPUTS(Target, Context)
 
-  Input function() { return input(kFunctionIndex); }
-  ConstInput function() const { return input(kFunctionIndex); }
-  Input context() { return input(kContextIndex); }
-  ConstInput context() const { return input(kContextIndex); }
-  int num_args() const { return input_count() - kFixedInputCount; }
-  Input arg(int i) { return input(i + kFixedInputCount); }
-  void set_arg(int i, ValueNode* node) {
-    set_input(i + kFixedInputCount, node);
-  }
-  auto args() {
-    return std::views::transform(std::views::iota(0, num_args()),
-                                 [&](int i) { return arg(i); });
-  }
-
-  void VerifyInputs() const;
-#ifdef V8_COMPRESS_POINTERS
-  void MarkTaggedInputsAsDecompressing();
-#endif
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -11130,72 +10337,40 @@ class Call : public ValueNodeT<Call> {
 
   ConvertReceiverMode receiver_mode() const { return receiver_mode_; }
   TargetType target_type() const { return target_type_; }
+  const compiler::FeedbackSource& feedback() const { return feedback_; }
 
  private:
   ConvertReceiverMode receiver_mode_;
   TargetType target_type_;
+  compiler::FeedbackSource feedback_;
 };
 
-class Construct : public ValueNodeT<Construct> {
-  using Base = ValueNodeT<Construct>;
-
+class Construct : public VarargsValueNodeT<3, Construct> {
  public:
-  // We assume function and context as fixed inputs.
-  static constexpr int kFunctionIndex = 0;
-  static constexpr int kNewTargetIndex = 1;
-  static constexpr int kContextIndex = 2;
-  static constexpr int kFixedInputCount = 3;
-
-  // We need enough inputs to have these fixed inputs plus the maximum arguments
-  // to a function call.
-  static_assert(kMaxInputs >= kFixedInputCount + Code::kMaxArguments);
-
   // This ctor is used when for variable input counts.
   // Inputs must be initialized manually.
   Construct(uint64_t bitfield, const compiler::FeedbackSource& feedback,
             ValueNode* function, ValueNode* new_target, ValueNode* context)
       : Base(bitfield), feedback_(feedback) {
-    set_input(kFunctionIndex, function);
+    set_input(kTargetIndex, function);
     set_input(kNewTargetIndex, new_target);
     set_input(kContextIndex, context);
   }
 
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-
-  Input function() { return input(kFunctionIndex); }
-  ConstInput function() const { return input(kFunctionIndex); }
-  Input new_target() { return input(kNewTargetIndex); }
-  ConstInput new_target() const { return input(kNewTargetIndex); }
-  Input context() { return input(kContextIndex); }
-  ConstInput context() const { return input(kContextIndex); }
-  int num_args() const { return input_count() - kFixedInputCount; }
-  Input arg(int i) { return input(i + kFixedInputCount); }
-  void set_arg(int i, ValueNode* node) {
-    set_input(i + kFixedInputCount, node);
-  }
-  auto args() {
-    return std::views::transform(std::views::iota(0, num_args()),
-                                 [&](int i) { return arg(i); });
-  }
+  DECLARE_INPUTS(Target, NewTarget, Context)
 
   compiler::FeedbackSource feedback() const { return feedback_; }
 
-  void VerifyInputs() const;
-#ifdef V8_COMPRESS_POINTERS
-  void MarkTaggedInputsAsDecompressing();
-#endif
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
  private:
   const compiler::FeedbackSource feedback_;
 };
 
-class CallBuiltin : public ValueNodeT<CallBuiltin> {
-  using Base = ValueNodeT<CallBuiltin>;
-
+class CallBuiltin : public VarargsValueNodeT<0, CallBuiltin> {
  public:
   enum FeedbackSlotType { kTaggedIndex, kSmi };
 
@@ -11275,10 +10450,173 @@ class CallBuiltin : public ValueNodeT<CallBuiltin> {
         [&](int i) { return input(i); });
   }
 
-  void set_arg(int i, ValueNode* node) { set_input(i, node); }
-
   int ReturnCount() const {
     return Builtins::CallInterfaceDescriptorFor(builtin_).GetReturnCount();
+  }
+
+#define BUILTIN_RETURN_TYPE_MAP(V)                                       \
+  V(DatePrototypeGetMilliseconds, NodeType::kNumber)                     \
+  V(MathRandom, NodeType::kNumber)                                       \
+  V(MathFloor, NodeType::kNumber)                                        \
+  V(MathCeil, NodeType::kNumber)                                         \
+  V(MathRound, NodeType::kNumber)                                        \
+  V(MathTrunc, NodeType::kNumber)                                        \
+  V(MathAbs, NodeType::kNumber)                                          \
+  V(MathExp, NodeType::kNumber)                                          \
+  V(MathAcos, NodeType::kNumber)                                         \
+  V(MathAcosh, NodeType::kNumber)                                        \
+  V(MathAsin, NodeType::kNumber)                                         \
+  V(MathAsinh, NodeType::kNumber)                                        \
+  V(MathAtan, NodeType::kNumber)                                         \
+  V(MathAtanh, NodeType::kNumber)                                        \
+  V(MathCbrt, NodeType::kNumber)                                         \
+  V(MathCos, NodeType::kNumber)                                          \
+  V(MathExpm1, NodeType::kNumber)                                        \
+  V(MathFround, NodeType::kNumber)                                       \
+  V(MathLog, NodeType::kNumber)                                          \
+  V(MathLog1p, NodeType::kNumber)                                        \
+  V(MathLog10, NodeType::kNumber)                                        \
+  V(MathLog2, NodeType::kNumber)                                         \
+  V(MathSin, NodeType::kNumber)                                          \
+  V(MathSqrt, NodeType::kNumber)                                         \
+  V(MathTan, NodeType::kNumber)                                          \
+  V(MathSign, NodeType::kNumber)                                         \
+  V(MathAtan2, NodeType::kNumber)                                        \
+  V(MathPow, NodeType::kNumber)                                          \
+  V(MathMax, NodeType::kNumber)                                          \
+  V(MathMin, NodeType::kNumber)                                          \
+  V(MathHypot, NodeType::kNumber)                                        \
+  V(MathImul, NodeType::kNumber)                                         \
+  V(MathClz32, NodeType::kNumber)                                        \
+  V(NumberConstructor, NodeType::kNumber)                                \
+  V(NumberIsFinite, NodeType::kBoolean)                                  \
+  V(NumberIsInteger, NodeType::kBoolean)                                 \
+  V(NumberIsNaN, NodeType::kBoolean)                                     \
+  V(NumberIsSafeInteger, NodeType::kBoolean)                             \
+  V(NumberParseFloat, NodeType::kNumber)                                 \
+  V(NumberParseInt, NodeType::kNumber)                                   \
+  V(NumberToString, NodeType::kString)                                   \
+  V(SymbolConstructor, NodeType::kSymbol)                                \
+  V(SymbolPrototypeToString, NodeType::kString)                          \
+  V(SymbolPrototypeValueOf, NodeType::kSymbol)                           \
+  V(StringConstructor, NodeType::kString)                                \
+  V(StringPrototypeCharCodeAt, NodeType::kNumber)                        \
+  V(StringCharAt, NodeType::kString)                                     \
+  V(StringPrototypeCodePointAt,                                          \
+    UnionType(NodeType::kNumber, NodeType::kUndefined))                  \
+  V(StringPrototypeConcat, NodeType::kString)                            \
+  V(StringFromCharCode, NodeType::kString)                               \
+  V(StringFromCodePoint, NodeType::kString)                              \
+  V(StringPrototypeIndexOf, NodeType::kSmi)                              \
+  V(StringPrototypeLastIndexOf, NodeType::kSmi)                          \
+  V(StringPrototypeEndsWith, NodeType::kBoolean)                         \
+  V(StringPrototypeIncludes, NodeType::kBoolean)                         \
+  V(StringRaw, NodeType::kString)                                        \
+  V(StringRepeat, NodeType::kString)                                     \
+  V(StringPrototypeSlice, NodeType::kString)                             \
+  V(StringPrototypeStartsWith, NodeType::kBoolean)                       \
+  V(StringPrototypeSubstr, NodeType::kString)                            \
+  V(StringSubstring, NodeType::kString)                                  \
+  V(StringPrototypeToString, NodeType::kString)                          \
+  IF_INTL(V, StringPrototypeToLowerCaseIntl, NodeType::kString)          \
+  IF_INTL(V, StringPrototypeToUpperCaseIntl, NodeType::kString)          \
+  IF_NOT_INTL(V, StringPrototypeToLowerCase, NodeType::kString)          \
+  IF_NOT_INTL(V, StringPrototypeToUpperCase, NodeType::kString)          \
+  V(StringPrototypeTrim, NodeType::kString)                              \
+  V(StringPrototypeTrimEnd, NodeType::kString)                           \
+  V(StringPrototypeTrimStart, NodeType::kString)                         \
+  V(StringPrototypeValueOf, NodeType::kString)                           \
+  V(StringPrototypeIterator, NodeType::kAnyHeapObject)                   \
+  V(StringIteratorPrototypeNext, NodeType::kAnyHeapObject)               \
+  V(ArrayPrototypeEntries, NodeType::kAnyHeapObject)                     \
+  V(ArrayPrototypeKeys, NodeType::kAnyHeapObject)                        \
+  V(ArrayPrototypeValues, NodeType::kAnyHeapObject)                      \
+  V(TypedArrayPrototypeEntries, NodeType::kAnyHeapObject)                \
+  V(TypedArrayPrototypeKeys, NodeType::kAnyHeapObject)                   \
+  V(TypedArrayPrototypeValues, NodeType::kAnyHeapObject)                 \
+  V(ArrayIteratorPrototypeNext, NodeType::kAnyHeapObject)                \
+  V(MapIteratorPrototypeNext, NodeType::kAnyHeapObject)                  \
+  V(SetIteratorPrototypeNext, NodeType::kAnyHeapObject)                  \
+  V(TypedArrayPrototypeToStringTag,                                      \
+    UnionType(NodeType::kInternalizedString, NodeType::kUndefined))      \
+  V(ArrayIsArray, NodeType::kBoolean)                                    \
+  V(ArrayConcat, NodeType::kJSReceiver)                                  \
+  V(ArrayEvery, NodeType::kBoolean)                                      \
+  V(ArrayPrototypeFill, NodeType::kJSReceiver)                           \
+  V(ArrayFilter, NodeType::kJSReceiver)                                  \
+  V(ArrayPrototypeFindIndex, NodeType::kNumber)                          \
+  V(ArrayForEach, NodeType::kUndefined)                                  \
+  V(ArrayIncludes, NodeType::kBoolean)                                   \
+  V(ArrayIndexOf, NodeType::kNumber)                                     \
+  V(ArrayPrototypeJoin, NodeType::kString)                               \
+  V(ArrayPrototypeLastIndexOf, NodeType::kNumber)                        \
+  V(ArrayMap, NodeType::kJSReceiver)                                     \
+  V(ArrayPush, NodeType::kNumber)                                        \
+  V(ArrayPrototypeReverse, NodeType::kJSReceiver)                        \
+  V(ArrayPrototypeSlice, NodeType::kJSReceiver)                          \
+  V(ArraySome, NodeType::kBoolean)                                       \
+  V(ArrayPrototypeSplice, NodeType::kJSReceiver)                         \
+  V(ArrayUnshift, NodeType::kNumber)                                     \
+  V(ArrayBufferIsView, NodeType::kBoolean)                               \
+  V(CloneFastJSArray, NodeType::kJSArray)                                \
+  V(ObjectAssign, NodeType::kJSReceiver)                                 \
+  V(ObjectCreate, NodeType::kAnyHeapObject)                              \
+  V(ObjectIs, NodeType::kBoolean)                                        \
+  V(ObjectHasOwn, NodeType::kBoolean)                                    \
+  V(ObjectPrototypeHasOwnProperty, NodeType::kBoolean)                   \
+  V(ObjectPrototypeIsPrototypeOf, NodeType::kBoolean)                    \
+  V(ObjectToString, NodeType::kString)                                   \
+  V(PromiseAll, NodeType::kJSReceiver)                                   \
+  V(PromisePrototypeThen, NodeType::kJSReceiver)                         \
+  V(PromiseRace, NodeType::kJSReceiver)                                  \
+  V(PromiseReject, NodeType::kJSReceiver)                                \
+  V(PromiseResolveTrampoline, NodeType::kJSReceiver)                     \
+  V(RegExpPrototypeCompile, NodeType::kAnyHeapObject)                    \
+  V(RegExpPrototypeExec, UnionType(NodeType::kJSArray, NodeType::kNull)) \
+  V(RegExpPrototypeTest, NodeType::kBoolean)                             \
+  V(RegExpPrototypeToString, NodeType::kString)                          \
+  V(FunctionPrototypeBind, NodeType::kCallable)                          \
+  V(FunctionPrototypeHasInstance, NodeType::kBoolean)                    \
+  V(GlobalDecodeURI, NodeType::kString)                                  \
+  V(GlobalDecodeURIComponent, NodeType::kString)                         \
+  V(GlobalEncodeURI, NodeType::kString)                                  \
+  V(GlobalEncodeURIComponent, NodeType::kString)                         \
+  V(GlobalEscape, NodeType::kString)                                     \
+  V(GlobalUnescape, NodeType::kString)                                   \
+  V(GlobalIsFinite, NodeType::kBoolean)                                  \
+  V(GlobalIsNaN, NodeType::kBoolean)                                     \
+  V(MapPrototypeClear, NodeType::kUndefined)                             \
+  V(MapPrototypeForEach, NodeType::kUndefined)                           \
+  V(MapPrototypeDelete, NodeType::kBoolean)                              \
+  V(MapPrototypeHas, NodeType::kBoolean)                                 \
+  V(MapPrototypeEntries, NodeType::kAnyHeapObject)                       \
+  V(MapPrototypeKeys, NodeType::kAnyHeapObject)                          \
+  V(MapPrototypeSet, NodeType::kAnyHeapObject)                           \
+  V(MapPrototypeValues, NodeType::kAnyHeapObject)                        \
+  V(SetPrototypeAdd, NodeType::kAnyHeapObject)                           \
+  V(SetPrototypeEntries, NodeType::kAnyHeapObject)                       \
+  V(SetPrototypeValues, NodeType::kAnyHeapObject)                        \
+  V(SetPrototypeClear, NodeType::kUndefined)                             \
+  V(SetPrototypeForEach, NodeType::kUndefined)                           \
+  V(SetPrototypeDelete, NodeType::kBoolean)                              \
+  V(SetPrototypeHas, NodeType::kBoolean)                                 \
+  V(WeakMapPrototypeDelete, NodeType::kBoolean)                          \
+  V(WeakMapPrototypeHas, NodeType::kBoolean)                             \
+  V(WeakMapPrototypeSet, NodeType::kAnyHeapObject)                       \
+  V(WeakSetPrototypeAdd, NodeType::kAnyHeapObject)                       \
+  V(WeakSetPrototypeDelete, NodeType::kBoolean)                          \
+  V(WeakSetPrototypeHas, NodeType::kBoolean)
+
+  NodeType type() const {
+    switch (builtin_) {
+#define CASE(Name, Type) \
+  case Builtin::k##Name: \
+    return Type;
+      BUILTIN_RETURN_TYPE_MAP(CASE)
+#undef CASE
+      default:
+        return NodeType::kUnknown;
+    }
   }
 
   void VerifyInputs() const;
@@ -11301,106 +10639,20 @@ class CallBuiltin : public ValueNodeT<CallBuiltin> {
   FeedbackSlotType slot_type_ = kTaggedIndex;
 };
 
-class CallCPPBuiltin : public ValueNodeT<CallCPPBuiltin> {
-  using Base = ValueNodeT<CallCPPBuiltin>;
-  // Only 1 return value with arguments on the stack is supported.
-  static constexpr Builtin kCEntry_Builtin =
-      Builtin::kCEntry_Return1_ArgvOnStack_BuiltinExit;
-
+class CallForwardVarargs : public VarargsValueNodeT<2, CallForwardVarargs> {
  public:
-  static constexpr int kTargetIndex = 0;
-  static constexpr int kNewTargetIndex = 1;
-  static constexpr int kContextIndex = 2;
-  static constexpr int kFixedInputCount = 3;
-
-  CallCPPBuiltin(uint64_t bitfield, Builtin builtin, ValueNode* target,
-                 ValueNode* new_target, ValueNode* context)
-      : Base(bitfield), builtin_(builtin) {
-    DCHECK(Builtins::CallInterfaceDescriptorFor(builtin).HasContextParameter());
-    DCHECK_EQ(Builtins::CallInterfaceDescriptorFor(builtin).GetReturnCount(),
-              1);
-    set_input(kTargetIndex, target);
-    set_input(kNewTargetIndex, new_target);
-    set_input(kContextIndex, context);
-  }
-
-  // This is an overestimation, since some builtins might not call JS code.
-  static constexpr OpProperties kProperties = OpProperties::JSCall();
-
-  Builtin builtin() const { return builtin_; }
-
-  Input target() { return input(kTargetIndex); }
-  ConstInput target() const { return input(kTargetIndex); }
-  Input new_target() { return input(kNewTargetIndex); }
-  ConstInput new_target() const { return input(kNewTargetIndex); }
-  Input context() { return input(kContextIndex); }
-  ConstInput context() const { return input(kContextIndex); }
-
-  int num_args() const { return input_count() - kFixedInputCount; }
-  Input arg(int i) { return input(i + kFixedInputCount); }
-  void set_arg(int i, ValueNode* node) {
-    set_input(i + kFixedInputCount, node);
-  }
-
-  auto args() {
-    return std::views::transform(std::views::iota(0, num_args()),
-                                 [&](int i) { return arg(i); });
-  }
-
-  void VerifyInputs() const;
-#ifdef V8_COMPRESS_POINTERS
-  void MarkTaggedInputsAsDecompressing();
-#endif
-  int MaxCallStackArgs() const;
-  void SetValueLocationConstraints();
-  void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const;
-
- private:
-  Builtin builtin_;
-};
-
-class CallForwardVarargs : public ValueNodeT<CallForwardVarargs> {
-  using Base = ValueNodeT<CallForwardVarargs>;
-
- public:
-  static constexpr int kFunctionIndex = 0;
-  static constexpr int kContextIndex = 1;
-  static constexpr int kFixedInputCount = 2;
-
-  // We need enough inputs to have these fixed inputs plus the maximum arguments
-  // to a function call.
-  static_assert(kMaxInputs >= kFixedInputCount + Code::kMaxArguments);
-
   // This ctor is used when for variable input counts.
   // Inputs must be initialized manually.
   CallForwardVarargs(uint64_t bitfield, ValueNode* function, ValueNode* context,
                      int start_index, Call::TargetType target_type)
       : Base(bitfield), start_index_(start_index), target_type_(target_type) {
-    set_input(kFunctionIndex, function);
+    set_input(kTargetIndex, function);
     set_input(kContextIndex, context);
   }
 
   static constexpr OpProperties kProperties = OpProperties::JSCall();
+  DECLARE_INPUTS(Target, Context)
 
-  Input function() { return input(kFunctionIndex); }
-  ConstInput function() const { return input(kFunctionIndex); }
-  Input context() { return input(kContextIndex); }
-  ConstInput context() const { return input(kContextIndex); }
-  int num_args() const { return input_count() - kFixedInputCount; }
-  Input arg(int i) { return input(i + kFixedInputCount); }
-  void set_arg(int i, ValueNode* node) {
-    set_input(i + kFixedInputCount, node);
-  }
-  auto args() {
-    return std::views::transform(std::views::iota(0, num_args()),
-                                 [&](int i) { return arg(i); });
-  }
-
-  void VerifyInputs() const;
-#ifdef V8_COMPRESS_POINTERS
-  void MarkTaggedInputsAsDecompressing();
-#endif
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -11414,14 +10666,38 @@ class CallForwardVarargs : public ValueNodeT<CallForwardVarargs> {
   Call::TargetType target_type_;
 };
 
-class CallRuntime : public ValueNodeT<CallRuntime> {
-  using Base = ValueNodeT<CallRuntime>;
-
+class ConstructForwardVarargs
+    : public VarargsValueNodeT<3, ConstructForwardVarargs> {
  public:
-  // We assume the context as fixed input.
-  static constexpr int kContextIndex = 0;
-  static constexpr int kFixedInputCount = 1;
+  // This ctor is used when for variable input counts.
+  // Inputs must be initialized manually.
+  ConstructForwardVarargs(uint64_t bitfield, ValueNode* target,
+                          ValueNode* new_target, ValueNode* context,
+                          int start_index, Call::TargetType target_type)
+      : Base(bitfield), start_index_(start_index), target_type_(target_type) {
+    set_input(kTargetIndex, target);
+    set_input(kNewTargetIndex, new_target);
+    set_input(kContextIndex, context);
+  }
 
+  static constexpr OpProperties kProperties = OpProperties::JSCall();
+  DECLARE_INPUTS(Target, NewTarget, Context)
+
+  int MaxCallStackArgs() const;
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+  void PrintParams(std::ostream&) const;
+
+  int start_index() const { return start_index_; }
+  Call::TargetType target_type() const { return target_type_; }
+
+ private:
+  int start_index_;
+  Call::TargetType target_type_;
+};
+
+class CallRuntime : public VarargsValueNodeT<1, CallRuntime> {
+ public:
   // This ctor is used when for variable input counts.
   // Inputs must be initialized manually.
   CallRuntime(uint64_t bitfield, Runtime::FunctionId function_id,
@@ -11431,29 +10707,13 @@ class CallRuntime : public ValueNodeT<CallRuntime> {
   }
 
   static constexpr OpProperties kProperties = OpProperties::JSCall();
+  DECLARE_INPUTS(Context)
 
   Runtime::FunctionId function_id() const { return function_id_; }
-
-  Input context() { return input(kContextIndex); }
-  ConstInput context() const { return input(kContextIndex); }
-  int num_args() const { return input_count() - kFixedInputCount; }
-  Input arg(int i) { return input(i + kFixedInputCount); }
-  void set_arg(int i, ValueNode* node) {
-    set_input(i + kFixedInputCount, node);
-  }
-  auto args() {
-    return std::views::transform(std::views::iota(0, num_args()),
-                                 [&](int i) { return arg(i); });
-  }
-
   int ReturnCount() const {
     return Runtime::FunctionForId(function_id())->result_size;
   }
 
-  void VerifyInputs() const;
-#ifdef V8_COMPRESS_POINTERS
-  void MarkTaggedInputsAsDecompressing();
-#endif
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -11475,142 +10735,70 @@ class CallRuntime : public ValueNodeT<CallRuntime> {
   Runtime::FunctionId function_id_;
 };
 
-class CallWithSpread : public ValueNodeT<CallWithSpread> {
-  using Base = ValueNodeT<CallWithSpread>;
-
+class CallWithSpread : public VarargsValueNodeT<2, CallWithSpread> {
  public:
-  // We assume function and context as fixed inputs.
-  static constexpr int kFunctionIndex = 0;
-  static constexpr int kContextIndex = 1;
-  static constexpr int kFixedInputCount = 2;
-
   // This ctor is used when for variable input counts.
   // Inputs must be initialized manually.
-  CallWithSpread(uint64_t bitfield, ValueNode* function, ValueNode* context)
+  CallWithSpread(uint64_t bitfield, ValueNode* target, ValueNode* context)
       : Base(bitfield) {
-    set_input(kFunctionIndex, function);
+    set_input(kTargetIndex, target);
     set_input(kContextIndex, context);
   }
 
   static constexpr OpProperties kProperties = OpProperties::JSCall();
+  DECLARE_INPUTS(Target, Context)
 
-  Input function() { return input(kFunctionIndex); }
-  ConstInput function() const { return input(kFunctionIndex); }
-  Input context() { return input(kContextIndex); }
-  ConstInput context() const { return input(kContextIndex); }
-  int num_args() const { return input_count() - kFixedInputCount; }
   int num_args_no_spread() const {
     DCHECK_GT(num_args(), 0);
     return num_args() - 1;
-  }
-  Input arg(int i) { return input(i + kFixedInputCount); }
-  void set_arg(int i, ValueNode* node) {
-    set_input(i + kFixedInputCount, node);
   }
   auto args_no_spread() {
     return std::views::transform(std::views::iota(0, num_args_no_spread()),
                                  [&](int i) { return arg(i); });
   }
-
   Input spread() {
     // Spread is the last argument/input.
     return input(input_count() - 1);
   }
   Input receiver() { return arg(0); }
 
-  void VerifyInputs() const;
-#ifdef V8_COMPRESS_POINTERS
-  void MarkTaggedInputsAsDecompressing();
-#endif
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class CallWithArrayLike : public FixedInputValueNodeT<4, CallWithArrayLike> {
-  using Base = FixedInputValueNodeT<4, CallWithArrayLike>;
-
  public:
-  // We assume function and context as fixed inputs.
-  static constexpr int kFunctionIndex = 0;
-  static constexpr int kReceiverIndex = 1;
-  static constexpr int kArgumentsListIndex = 2;
-  static constexpr int kContextIndex = 3;
-
-  // This ctor is used when for variable input counts.
-  // Inputs must be initialized manually.
   explicit CallWithArrayLike(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged,
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Target, Receiver, ArgumentsList, Context)
+  DECLARE_INPUT_TYPES(Tagged, Tagged, Tagged, Tagged)
 
-  Input function() { return input(kFunctionIndex); }
-  Input receiver() { return input(kReceiverIndex); }
-  Input arguments_list() { return input(kArgumentsListIndex); }
-  Input context() { return input(kContextIndex); }
-
-  void VerifyInputs() const;
 #ifdef V8_COMPRESS_POINTERS
   void MarkTaggedInputsAsDecompressing();
 #endif
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
-class CallSelf : public ValueNodeT<CallSelf> {
-  using Base = ValueNodeT<CallSelf>;
-
+class CallSelf : public VarargsValueNodeT<4, CallSelf> {
  public:
-  static constexpr int kClosureIndex = 0;
-  static constexpr int kContextIndex = 1;
-  static constexpr int kReceiverIndex = 2;
-  static constexpr int kNewTargetIndex = 3;
-  static constexpr int kFixedInputCount = 4;
-
-  // We need enough inputs to have these fixed inputs plus the maximum arguments
-  // to a function call.
-  static_assert(kMaxInputs >= kFixedInputCount + Code::kMaxArguments);
-
   // This ctor is used when for variable input counts.
   // Inputs must be initialized manually.
   CallSelf(uint64_t bitfield, int expected_parameter_count, ValueNode* closure,
            ValueNode* context, ValueNode* receiver, ValueNode* new_target)
       : Base(bitfield), expected_parameter_count_(expected_parameter_count) {
-    set_input(kClosureIndex, closure);
+    set_input(kTargetIndex, closure);
     set_input(kContextIndex, context);
     set_input(kReceiverIndex, receiver);
     set_input(kNewTargetIndex, new_target);
   }
 
   static constexpr OpProperties kProperties = OpProperties::JSCall();
+  DECLARE_INPUTS(Target, Context, Receiver, NewTarget)
 
-  Input closure() { return input(kClosureIndex); }
-  ConstInput closure() const { return input(kClosureIndex); }
-  Input context() { return input(kContextIndex); }
-  ConstInput context() const { return input(kContextIndex); }
-  Input receiver() { return input(kReceiverIndex); }
-  ConstInput receiver() const { return input(kReceiverIndex); }
-  Input new_target() { return input(kNewTargetIndex); }
-  ConstInput new_target() const { return input(kNewTargetIndex); }
-  int num_args() const { return input_count() - kFixedInputCount; }
-  Input arg(int i) { return input(i + kFixedInputCount); }
-  void set_arg(int i, ValueNode* node) {
-    set_input(i + kFixedInputCount, node);
-  }
-  auto args() {
-    return std::views::transform(std::views::iota(0, num_args()),
-                                 [&](int i) { return arg(i); });
-  }
-
-  void VerifyInputs() const;
-#ifdef V8_COMPRESS_POINTERS
-  void MarkTaggedInputsAsDecompressing();
-#endif
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -11620,27 +10808,13 @@ class CallSelf : public ValueNodeT<CallSelf> {
   int expected_parameter_count_;
 };
 
-class CallKnownJSFunction : public ValueNodeT<CallKnownJSFunction> {
-  using Base = ValueNodeT<CallKnownJSFunction>;
-
+class CallKnownJSFunction : public VarargsValueNodeT<4, CallKnownJSFunction> {
  public:
-  static constexpr int kClosureIndex = 0;
-  static constexpr int kContextIndex = 1;
-  static constexpr int kReceiverIndex = 2;
-  static constexpr int kNewTargetIndex = 3;
-  static constexpr int kFixedInputCount = 4;
-
-  // We need enough inputs to have these fixed inputs plus the maximum arguments
-  // to a function call.
-  static_assert(kMaxInputs >= kFixedInputCount + Code::kMaxArguments);
-
   // This ctor is used when for variable input counts.
   // Inputs must be initialized manually.
   inline CallKnownJSFunction(
       uint64_t bitfield,
-#ifdef V8_ENABLE_LEAPTIERING
       JSDispatchHandle dispatch_handle,
-#endif
       compiler::SharedFunctionInfoRef shared_function_info, ValueNode* closure,
       ValueNode* context, ValueNode* receiver, ValueNode* new_target,
       const compiler::FeedbackSource& feedback_source);
@@ -11649,25 +10823,9 @@ class CallKnownJSFunction : public ValueNodeT<CallKnownJSFunction> {
   // to do a deferred call.
   static constexpr OpProperties kProperties =
       OpProperties::JSCall() | OpProperties::DeferredCall();
+  DECLARE_INPUTS(Target, Context, Receiver, NewTarget)
 
-  Input closure() { return input(kClosureIndex); }
-  ConstInput closure() const { return input(kClosureIndex); }
-  Input context() { return input(kContextIndex); }
-  ConstInput context() const { return input(kContextIndex); }
-  Input receiver() { return input(kReceiverIndex); }
-  ConstInput receiver() const { return input(kReceiverIndex); }
-  Input new_target() { return input(kNewTargetIndex); }
-  ConstInput new_target() const { return input(kNewTargetIndex); }
-  int num_args() const { return input_count() - kFixedInputCount; }
-  Input arg(int i) { return input(i + kFixedInputCount); }
-  void set_arg(int i, ValueNode* node) {
-    set_input(i + kFixedInputCount, node);
-  }
-  auto args() {
-    return std::views::transform(std::views::iota(0, num_args()),
-                                 [&](int i) { return arg(i); });
-  }
-
+  JSDispatchHandle dispatch_handle() const { return dispatch_handle_; }
   compiler::SharedFunctionInfoRef shared_function_info() const {
     return shared_function_info_;
   }
@@ -11676,10 +10834,6 @@ class CallKnownJSFunction : public ValueNodeT<CallKnownJSFunction> {
     return feedback_source_;
   }
 
-  void VerifyInputs() const;
-#ifdef V8_COMPRESS_POINTERS
-  void MarkTaggedInputsAsDecompressing();
-#endif
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -11693,9 +10847,7 @@ class CallKnownJSFunction : public ValueNodeT<CallKnownJSFunction> {
   UseRepresentationSet use_repr_hints() { return use_repr_hints_; }
 
  private:
-#ifdef V8_ENABLE_LEAPTIERING
   JSDispatchHandle dispatch_handle_;
-#endif
   const compiler::SharedFunctionInfoRef shared_function_info_;
   // Cache the expected parameter count so that we can access it in
   // MaxCallStackArgs without needing to unpark the local isolate.
@@ -11708,15 +10860,14 @@ class CallKnownJSFunction : public ValueNodeT<CallKnownJSFunction> {
 // This node overwrites CallKnownJSFunction in-place after inlining.
 // Although ReturnedValue has only a single input, it is not a
 // FixedInputValueNode, since it accepts any input type and it
-// cannot declare a kInputTypes.
+// cannot declare a kInputRepresentations.
 class ReturnedValue : public ValueNodeT<ReturnedValue> {
-  using Base = ValueNodeT<ReturnedValue>;
-
  public:
   static_assert(CallKnownJSFunction::kFixedInputCount > 1);
   explicit ReturnedValue(uint64_t bitfield) : Base(bitfield) {}
   static constexpr OpProperties kProperties =
       OpProperties::CanAllocate() | OpProperties::DeferredCall();
+  Range range() const { return input_node(0)->GetStaticRange(); }
   void VerifyInputs() const {
     // It doesn't make sense if the input is already tagged. Otherwise it can be
     // anything.
@@ -11729,16 +10880,55 @@ class ReturnedValue : public ValueNodeT<ReturnedValue> {
   int MaxCallStackArgs() const { return 0; }
   void SetValueLocationConstraints() { UNREACHABLE(); }
   void GenerateCode(MaglevAssembler*, const ProcessingState&) { UNREACHABLE(); }
-  void PrintParams(std::ostream&) const {}
   NodeType type(compiler::JSHeapBroker* broker) {
     return input_node(0)->GetStaticType(broker);
   }
 };
 static_assert(sizeof(ReturnedValue) <= sizeof(CallKnownJSFunction));
 
-class CallKnownApiFunction : public ValueNodeT<CallKnownApiFunction> {
-  using Base = ValueNodeT<CallKnownApiFunction>;
+// A call to a known JS builtin whose builtin id is in MAGLEV_REDUCED_BUILTIN.
+// Carries an EagerDeoptInfo* so the optimizer can speculate.
+class CallKnownBuiltin : public VarargsValueNodeT<4, CallKnownBuiltin> {
+ public:
+  // This ctor is used when for variable input counts.
+  // Inputs must be initialized manually.
+  inline CallKnownBuiltin(uint64_t bitfield, Builtin builtin_id,
+                          JSDispatchHandle dispatch_handle,
+                          compiler::SharedFunctionInfoRef shared_function_info,
+                          ValueNode* closure, ValueNode* context,
+                          ValueNode* receiver, ValueNode* new_target,
+                          const compiler::FeedbackSource& feedback_source);
 
+  static constexpr OpProperties kProperties = OpProperties::EagerDeopt() |
+                                              OpProperties::JSCall() |
+                                              OpProperties::DeferredCall();
+  DECLARE_INPUTS(Target, Context, Receiver, NewTarget)
+
+  Builtin builtin_id() const { return builtin_id_; }
+
+  compiler::SharedFunctionInfoRef shared_function_info() const {
+    return shared_function_info_;
+  }
+
+  const compiler::FeedbackSource& feedback_source() const {
+    return feedback_source_;
+  }
+
+  int expected_parameter_count() const { return expected_parameter_count_; }
+
+  int MaxCallStackArgs() const;
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+  void PrintParams(std::ostream&) const;
+
+ private:
+  Builtin builtin_id_;
+  const compiler::SharedFunctionInfoRef shared_function_info_;
+  int expected_parameter_count_;
+  compiler::FeedbackSource feedback_source_;
+};
+
+class CallKnownApiFunction : public VarargsValueNodeT<1, CallKnownApiFunction> {
  public:
   enum Mode {
     // Use Builtin::kCallApiCallbackOptimizedNoProfiling.
@@ -11748,13 +10938,6 @@ class CallKnownApiFunction : public ValueNodeT<CallKnownApiFunction> {
     // Use Builtin::kCallApiCallbackOptimized.
     kGeneric,
   };
-
-  static constexpr int kReceiverIndex = 0;
-  static constexpr int kFixedInputCount = 1;
-
-  // We need enough inputs to have these fixed inputs plus the maximum arguments
-  // to a function call.
-  static_assert(kMaxInputs >= kFixedInputCount + Code::kMaxArguments);
 
   // This ctor is used when for variable input counts.
   // Inputs must be initialized manually.
@@ -11769,18 +10952,7 @@ class CallKnownApiFunction : public ValueNodeT<CallKnownApiFunction> {
   // TODO(ishell): introduce JSApiCall() which will take C++ ABI into account
   // when deciding which registers to splill.
   static constexpr OpProperties kProperties = OpProperties::JSCall();
-
-  Input receiver() { return input(kReceiverIndex); }
-  ConstInput receiver() const { return input(kReceiverIndex); }
-  int num_args() const { return input_count() - kFixedInputCount; }
-  Input arg(int i) { return input(i + kFixedInputCount); }
-  void set_arg(int i, ValueNode* node) {
-    set_input(i + kFixedInputCount, node);
-  }
-  auto args() {
-    return std::views::transform(std::views::iota(0, num_args()),
-                                 [&](int i) { return arg(i); });
-  }
+  DECLARE_INPUTS(Receiver)
 
   Mode mode() const { return ModeField::decode(bitfield()); }
 
@@ -11790,10 +10962,6 @@ class CallKnownApiFunction : public ValueNodeT<CallKnownApiFunction> {
 
   bool inline_builtin() const { return mode() == kNoProfilingInlined; }
 
-  void VerifyInputs() const;
-#ifdef V8_COMPRESS_POINTERS
-  void MarkTaggedInputsAsDecompressing();
-#endif
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -11823,43 +10991,25 @@ void ValueNode::MaybeRecordUseReprHint(UseRepresentationSet repr_mask) {
   }
 }
 
-class ConstructWithSpread : public ValueNodeT<ConstructWithSpread> {
-  using Base = ValueNodeT<ConstructWithSpread>;
-
+class ConstructWithSpread : public VarargsValueNodeT<3, ConstructWithSpread> {
  public:
-  // We assume function and context as fixed inputs.
-  static constexpr int kFunctionIndex = 0;
-  static constexpr int kNewTargetIndex = 1;
-  static constexpr int kContextIndex = 2;
-  static constexpr int kFixedInputCount = 3;
-
   // This ctor is used when for variable input counts.
   // Inputs must be initialized manually.
   ConstructWithSpread(uint64_t bitfield, compiler::FeedbackSource feedback,
                       ValueNode* function, ValueNode* new_target,
                       ValueNode* context)
       : Base(bitfield), feedback_(feedback) {
-    set_input(kFunctionIndex, function);
+    set_input(kTargetIndex, function);
     set_input(kNewTargetIndex, new_target);
     set_input(kContextIndex, context);
   }
 
   static constexpr OpProperties kProperties = OpProperties::JSCall();
+  DECLARE_INPUTS(Target, NewTarget, Context)
 
-  Input function() { return input(kFunctionIndex); }
-  ConstInput function() const { return input(kFunctionIndex); }
-  Input new_target() { return input(kNewTargetIndex); }
-  ConstInput new_target() const { return input(kNewTargetIndex); }
-  Input context() { return input(kContextIndex); }
-  ConstInput context() const { return input(kContextIndex); }
-  int num_args() const { return input_count() - kFixedInputCount; }
   int num_args_no_spread() const {
     DCHECK_GT(num_args(), 0);
     return num_args() - 1;
-  }
-  Input arg(int i) { return input(i + kFixedInputCount); }
-  void set_arg(int i, ValueNode* node) {
-    set_input(i + kFixedInputCount, node);
   }
   Input spread() {
     // Spread is the last argument/input.
@@ -11871,41 +11021,31 @@ class ConstructWithSpread : public ValueNodeT<ConstructWithSpread> {
   }
   compiler::FeedbackSource feedback() const { return feedback_; }
 
-  void VerifyInputs() const;
-#ifdef V8_COMPRESS_POINTERS
-  void MarkTaggedInputsAsDecompressing();
-#endif
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
  private:
   const compiler::FeedbackSource feedback_;
 };
 
 class ConvertReceiver : public FixedInputValueNodeT<1, ConvertReceiver> {
-  using Base = FixedInputValueNodeT<1, ConvertReceiver>;
-
  public:
   explicit ConvertReceiver(uint64_t bitfield,
                            compiler::NativeContextRef native_context,
                            ConvertReceiverMode mode)
       : Base(bitfield), native_context_(native_context), mode_(mode) {}
 
-  Input receiver_input() { return input(0); }
-
   // The implementation currently calls runtime.
   static constexpr OpProperties kProperties = OpProperties::Call() |
                                               OpProperties::CanAllocate() |
                                               OpProperties::NotIdempotent();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Receiver)
+  DECLARE_INPUT_TYPES(Tagged)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   auto options() const { return std::tuple{native_context_, mode_}; }
 
@@ -11919,65 +11059,53 @@ class ConvertReceiver : public FixedInputValueNodeT<1, ConvertReceiver> {
 
 class CheckConstructResult
     : public FixedInputValueNodeT<2, CheckConstructResult> {
-  using Base = FixedInputValueNodeT<2, CheckConstructResult>;
-
  public:
   explicit CheckConstructResult(uint64_t bitfield) : Base(bitfield) {}
 
-  Input construct_result_input() { return input(0); }
-  Input implicit_receiver_input() { return input(1); }
+  DECLARE_INPUTS(ConstructResult, ImplicitReceiver)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
+  NodeType type() const { return NodeType::kJSReceiver; }
 
-  int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class CheckDerivedConstructResult
     : public FixedInputValueNodeT<1, CheckDerivedConstructResult> {
-  using Base = FixedInputValueNodeT<1, CheckDerivedConstructResult>;
-
  public:
   explicit CheckDerivedConstructResult(uint64_t bitfield) : Base(bitfield) {}
-
-  Input construct_result_input() { return input(0); }
 
   static constexpr OpProperties kProperties = OpProperties::CanThrow() |
                                               OpProperties::CanAllocate() |
                                               OpProperties::DeferredCall();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(ConstructResult)
+  DECLARE_INPUT_TYPES(Tagged)
+
+  NodeType type() const { return NodeType::kJSReceiver; }
 
   bool for_derived_constructor();
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class CheckJSReceiverOrNullOrUndefined
     : public FixedInputNodeT<1, CheckJSReceiverOrNullOrUndefined> {
-  using Base = FixedInputNodeT<1, CheckJSReceiverOrNullOrUndefined>;
-
  public:
   explicit CheckJSReceiverOrNullOrUndefined(uint64_t bitfield,
                                             CheckType check_type)
       : Base(CheckTypeBitField::update(bitfield, check_type)) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Object)
+  DECLARE_INPUT_TYPES(Tagged)
 
-  Input object_input() { return input(0); }
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   auto options() const { return std::tuple{check_type()}; }
 
@@ -11986,62 +11114,57 @@ class CheckJSReceiverOrNullOrUndefined
 };
 
 class CheckNotHole : public FixedInputNodeT<1, CheckNotHole> {
-  using Base = FixedInputNodeT<1, CheckNotHole>;
-
  public:
   explicit CheckNotHole(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input object_input() { return input(0); }
+  DECLARE_INPUTS(Object)
+  DECLARE_INPUT_TYPES(Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
+};
+
+class CheckNotUndefined : public FixedInputNodeT<1, CheckNotUndefined> {
+ public:
+  explicit CheckNotUndefined(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
+  DECLARE_INPUTS(Object)
+  DECLARE_INPUT_TYPES(Tagged)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
 };
 
 class CheckHoleyFloat64NotHoleOrUndefined
     : public FixedInputNodeT<1, CheckHoleyFloat64NotHoleOrUndefined> {
-  using Base = FixedInputNodeT<1, CheckHoleyFloat64NotHoleOrUndefined>;
-
  public:
   explicit CheckHoleyFloat64NotHoleOrUndefined(uint64_t bitfield)
       : Base(bitfield) {}
 
   static constexpr OpProperties kProperties = OpProperties::EagerDeopt();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input float64_input() { return input(0); }
+  DECLARE_INPUTS(Float64)
+  DECLARE_INPUT_TYPES(HoleyFloat64)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class ConvertHoleToUndefined
     : public FixedInputValueNodeT<1, ConvertHoleToUndefined> {
-  using Base = FixedInputValueNodeT<1, ConvertHoleToUndefined>;
-
  public:
   explicit ConvertHoleToUndefined(uint64_t bitfield) : Base(bitfield) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input object_input() { return input(0); }
+  DECLARE_INPUTS(Object)
+  DECLARE_INPUT_TYPES(Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class HandleNoHeapWritesInterrupt
     : public FixedInputNodeT<0, HandleNoHeapWritesInterrupt> {
-  using Base = FixedInputNodeT<0, HandleNoHeapWritesInterrupt>;
-
  public:
   explicit HandleNoHeapWritesInterrupt(uint64_t bitfield) : Base(bitfield) {}
 
@@ -12051,30 +11174,38 @@ class HandleNoHeapWritesInterrupt
 
   void SetValueLocationConstraints() {}
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
   int MaxCallStackArgs() const { return 0; }
 };
 
 class ReduceInterruptBudgetForLoop
     : public FixedInputNodeT<1, ReduceInterruptBudgetForLoop> {
-  using Base = FixedInputNodeT<1, ReduceInterruptBudgetForLoop>;
-
  public:
-  explicit ReduceInterruptBudgetForLoop(uint64_t bitfield, int amount)
-      : Base(bitfield), amount_(amount) {
+  explicit ReduceInterruptBudgetForLoop(uint64_t bitfield, int amount,
+                                        BytecodeOffset osr_offset,
+                                        int loop_depth,
+                                        FeedbackSlot feedback_slot)
+      : Base(bitfield),
+        amount_(amount),
+        osr_offset_(osr_offset),
+        loop_depth_(loop_depth),
+        feedback_slot_(feedback_slot) {
     DCHECK_GT(amount, 0);
+    DCHECK_EQ(osr_offset == BytecodeOffset::None(), !try_osr());
   }
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(FeedbackCell)
+  DECLARE_INPUT_TYPES(Tagged)
 
   static constexpr OpProperties kProperties =
       OpProperties::DeferredCall() | OpProperties::CanAllocate() |
-      OpProperties::LazyDeopt() | OpProperties::NotIdempotent();
+      OpProperties::LazyDeopt() | OpProperties::EagerDeopt() |
+      OpProperties::NotIdempotent();
 
   int amount() const { return amount_; }
-
-  Input feedback_cell() { return input(0); }
+  BytecodeOffset osr_offset() const { return osr_offset_; }
+  int loop_depth() const { return loop_depth_; }
+  FeedbackSlot feedback_slot() const { return feedback_slot_; }
+  bool try_osr() const { return !feedback_slot_.IsInvalid(); }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -12083,27 +11214,26 @@ class ReduceInterruptBudgetForLoop
 
  private:
   const int amount_;
+  const BytecodeOffset osr_offset_;
+  const int loop_depth_;
+  const FeedbackSlot feedback_slot_;
 };
 
 class ReduceInterruptBudgetForReturn
     : public FixedInputNodeT<1, ReduceInterruptBudgetForReturn> {
-  using Base = FixedInputNodeT<1, ReduceInterruptBudgetForReturn>;
-
  public:
   explicit ReduceInterruptBudgetForReturn(uint64_t bitfield, int amount)
       : Base(bitfield), amount_(amount) {
     DCHECK_GT(amount, 0);
   }
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(FeedbackCell)
+  DECLARE_INPUT_TYPES(Tagged)
 
   static constexpr OpProperties kProperties =
       OpProperties::DeferredCall() | OpProperties::NotIdempotent();
 
   int amount() const { return amount_; }
-
-  Input feedback_cell() { return input(0); }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -12114,28 +11244,22 @@ class ReduceInterruptBudgetForReturn
   const int amount_;
 };
 
-class ThrowReferenceErrorIfHole
-    : public FixedInputNodeT<1, ThrowReferenceErrorIfHole> {
-  using Base = FixedInputNodeT<1, ThrowReferenceErrorIfHole>;
-
+class ThrowReferenceErrorIfTdzHole
+    : public FixedInputNodeT<1, ThrowReferenceErrorIfTdzHole> {
  public:
-  explicit ThrowReferenceErrorIfHole(uint64_t bitfield,
-                                     const compiler::NameRef name)
+  explicit ThrowReferenceErrorIfTdzHole(uint64_t bitfield,
+                                        const compiler::NameRef name)
       : Base(bitfield), name_(name) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanThrow() | OpProperties::DeferredCall();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_UNOP(Tagged)
 
   compiler::NameRef name() const { return name_; }
-
-  Input value() { return Node::input(0); }
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   auto options() const { return std::tuple{name_}; }
 
@@ -12143,91 +11267,65 @@ class ThrowReferenceErrorIfHole
   const compiler::NameRef name_;
 };
 
-class ThrowSuperNotCalledIfHole
-    : public FixedInputNodeT<1, ThrowSuperNotCalledIfHole> {
-  using Base = FixedInputNodeT<1, ThrowSuperNotCalledIfHole>;
-
+class ThrowSuperNotCalledIfTdzHole
+    : public FixedInputNodeT<1, ThrowSuperNotCalledIfTdzHole> {
  public:
-  explicit ThrowSuperNotCalledIfHole(uint64_t bitfield) : Base(bitfield) {}
+  explicit ThrowSuperNotCalledIfTdzHole(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanThrow() | OpProperties::DeferredCall();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input value() { return Node::input(0); }
+  DECLARE_UNOP(Tagged)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
-class ThrowSuperAlreadyCalledIfNotHole
-    : public FixedInputNodeT<1, ThrowSuperAlreadyCalledIfNotHole> {
-  using Base = FixedInputNodeT<1, ThrowSuperAlreadyCalledIfNotHole>;
-
+class ThrowSuperAlreadyCalledIfNotTdzHole
+    : public FixedInputNodeT<1, ThrowSuperAlreadyCalledIfNotTdzHole> {
  public:
-  explicit ThrowSuperAlreadyCalledIfNotHole(uint64_t bitfield)
+  explicit ThrowSuperAlreadyCalledIfNotTdzHole(uint64_t bitfield)
       : Base(bitfield) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanThrow() | OpProperties::DeferredCall();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input value() { return Node::input(0); }
+  DECLARE_UNOP(Tagged)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class ThrowIfNotCallable : public FixedInputNodeT<1, ThrowIfNotCallable> {
-  using Base = FixedInputNodeT<1, ThrowIfNotCallable>;
-
  public:
   explicit ThrowIfNotCallable(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanThrow() | OpProperties::DeferredCall();
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input value() { return Node::input(0); }
+  DECLARE_UNOP(Tagged)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class ThrowIfNotSuperConstructor
     : public FixedInputNodeT<2, ThrowIfNotSuperConstructor> {
-  using Base = FixedInputNodeT<2, ThrowIfNotSuperConstructor>;
-
  public:
   explicit ThrowIfNotSuperConstructor(uint64_t bitfield) : Base(bitfield) {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanThrow() | OpProperties::DeferredCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
-
-  Input constructor() { return Node::input(0); }
-  Input function() { return Node::input(1); }
+  DECLARE_INPUTS(Constructor, Function)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class TransitionElementsKind
     : public FixedInputValueNodeT<2, TransitionElementsKind> {
-  using Base = FixedInputValueNodeT<2, TransitionElementsKind>;
-
  public:
   explicit TransitionElementsKind(
       uint64_t bitfield, const ZoneVector<compiler::MapRef>& transition_sources,
@@ -12239,16 +11337,12 @@ class TransitionElementsKind
   // TODO(leszeks): Special case the case where all transitions are fast.
   static constexpr OpProperties kProperties =
       OpProperties::AnySideEffects() | OpProperties::DeferredCall();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
-
-  Input object_input() { return input(0); }
-  Input map_input() { return input(1); }
+  DECLARE_INPUTS(Object, Map)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   const ZoneVector<compiler::MapRef>& transition_sources() const {
     return transition_sources_;
@@ -12264,8 +11358,6 @@ class TransitionElementsKind
 
 class TransitionElementsKindOrCheckMap
     : public FixedInputNodeT<2, TransitionElementsKindOrCheckMap> {
-  using Base = FixedInputNodeT<2, TransitionElementsKindOrCheckMap>;
-
  public:
   explicit TransitionElementsKindOrCheckMap(
       uint64_t bitfield, const ZoneVector<compiler::MapRef>& transition_sources,
@@ -12278,11 +11370,8 @@ class TransitionElementsKindOrCheckMap
   static constexpr OpProperties kProperties = OpProperties::AnySideEffects() |
                                               OpProperties::DeferredCall() |
                                               OpProperties::EagerDeopt();
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
-
-  Input object_input() { return Node::input(0); }
-  Input map_input() { return Node::input(1); }
+  DECLARE_INPUTS(Object, Map)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
 
   int MaxCallStackArgs() const;
   void SetValueLocationConstraints();
@@ -12303,15 +11392,12 @@ class TransitionElementsKindOrCheckMap
 
 class GetContinuationPreservedEmbedderData
     : public FixedInputValueNodeT<0, GetContinuationPreservedEmbedderData> {
-  using Base = FixedInputValueNodeT<0, GetContinuationPreservedEmbedderData>;
-
  public:
   explicit GetContinuationPreservedEmbedderData(uint64_t bitfield)
       : Base(bitfield) {}
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   static constexpr OpProperties kProperties =
       OpProperties::CanRead() | OpProperties::TaggedValue();
@@ -12319,22 +11405,38 @@ class GetContinuationPreservedEmbedderData
 
 class SetContinuationPreservedEmbedderData
     : public FixedInputNodeT<1, SetContinuationPreservedEmbedderData> {
-  using Base = FixedInputNodeT<1, SetContinuationPreservedEmbedderData>;
-
  public:
   explicit SetContinuationPreservedEmbedderData(uint64_t bitfield)
       : Base(bitfield) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input data_input() { return input(0); }
+  DECLARE_INPUTS(Data)
+  DECLARE_INPUT_TYPES(Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   static constexpr OpProperties kProperties = OpProperties::CanWrite();
+};
+
+// FulfillPromise is eventually lowered to a builtin call to the
+// Builtin::kFulfillPromise builtin. However, this builtin cannot trigger lazy
+// deopt, which is the reason why FulfillPromise is a separate node and doesn't
+// use the BuiltinCall node: the latter assumes that all builtins can lazy deopt
+// and always records a FrameState, which would be wasteful for FulfillPromise.
+class FulfillPromise : public FixedInputNodeT<2, FulfillPromise> {
+ public:
+  explicit FulfillPromise(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties =
+      OpProperties::Call() | OpProperties::CanRead() |
+      OpProperties::CanWrite() | OpProperties::CanAllocate();
+
+  DECLARE_INPUTS(Promise, Value)
+  DECLARE_INPUT_TYPES(Tagged, Tagged)
+
+  int MaxCallStackArgs() const;
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
 };
 
 class ControlNode : public NodeBase {
@@ -12386,8 +11488,9 @@ template <class Derived>
 class UnconditionalControlNodeT
     : public FixedInputNodeTMixin<0, UnconditionalControlNode, Derived> {
   static_assert(IsUnconditionalControlNode(NodeBase::opcode_of<Derived>));
-
  protected:
+  using Base = UnconditionalControlNodeT;
+
   explicit UnconditionalControlNodeT(uint64_t bitfield,
                                      BasicBlockRef* target_refs)
       : FixedInputNodeTMixin<0, UnconditionalControlNode, Derived>(
@@ -12432,6 +11535,8 @@ class TerminalControlNodeT
   static_assert(IsTerminalControlNode(NodeBase::opcode_of<Derived>));
 
  protected:
+  using Base = TerminalControlNodeT;
+
   explicit TerminalControlNodeT(uint64_t bitfield)
       : FixedInputNodeTMixin<InputCount, TerminalControlNode, Derived>(
             bitfield) {}
@@ -12443,6 +11548,8 @@ class BranchControlNodeT
   static_assert(IsBranchControlNode(NodeBase::opcode_of<Derived>));
 
  protected:
+  using Base = BranchControlNodeT;
+
   explicit BranchControlNodeT(uint64_t bitfield, BasicBlockRef* if_true_refs,
                               BasicBlockRef* if_false_refs)
       : FixedInputNodeTMixin<InputCount, BranchControlNode, Derived>(
@@ -12450,21 +11557,16 @@ class BranchControlNodeT
 };
 
 class Jump : public UnconditionalControlNodeT<Jump> {
-  using Base = UnconditionalControlNodeT<Jump>;
-
  public:
   Jump(uint64_t bitfield, BasicBlockRef* target_refs)
       : Base(bitfield, target_refs) {}
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 // TODO(olivf): Unify implementation with Jump.
 class CheckpointedJump : public UnconditionalControlNodeT<CheckpointedJump> {
-  using Base = UnconditionalControlNodeT<CheckpointedJump>;
-
  public:
   CheckpointedJump(uint64_t bitfield, BasicBlockRef* target_refs)
       : Base(bitfield, target_refs) {}
@@ -12474,12 +11576,9 @@ class CheckpointedJump : public UnconditionalControlNodeT<CheckpointedJump> {
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class JumpLoop : public UnconditionalControlNodeT<JumpLoop> {
-  using Base = UnconditionalControlNodeT<JumpLoop>;
-
  public:
   explicit JumpLoop(uint64_t bitfield, BasicBlock* target)
       : Base(bitfield, target) {}
@@ -12487,9 +11586,14 @@ class JumpLoop : public UnconditionalControlNodeT<JumpLoop> {
   explicit JumpLoop(uint64_t bitfield, BasicBlockRef* ref)
       : Base(bitfield, ref) {}
 
+  // We attach a deopt checkpoint to JumpLoop so that Phi untagging can insert
+  // deopting ToSmi conversions for loop phi backedges, which it sometimes needs
+  // to preserve Sminess of loop phis.
+  static constexpr OpProperties kProperties =
+      OpProperties::DeoptCheckpoint() | Base::kProperties;
+
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
   base::Vector<std::pair<ValueNode*, InputLocation>> used_nodes() {
     return used_node_locations_;
@@ -12504,8 +11608,6 @@ class JumpLoop : public UnconditionalControlNodeT<JumpLoop> {
 };
 
 class Abort : public TerminalControlNodeT<0, Abort> {
-  using Base = TerminalControlNodeT<0, Abort>;
-
  public:
   explicit Abort(uint64_t bitfield, AbortReason reason)
       : Base(bitfield | AbortReasonField::encode(reason)) {
@@ -12532,27 +11634,29 @@ class Abort : public TerminalControlNodeT<0, Abort> {
   using AbortReasonField = Base::NextBitField<AbortReason, kAbortReasonBitSize>;
 };
 
-class Return : public TerminalControlNodeT<1, Return> {
-  using Base = TerminalControlNodeT<1, Return>;
+class Trap : public FixedInputNodeT<0, Trap> {
+ public:
+  explicit Trap(uint64_t bitfield) : Base(bitfield) {
+    DCHECK_EQ(NodeBase::opcode(), opcode_of<Trap>);
+  }
 
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
+
+class Return : public TerminalControlNodeT<1, Return> {
  public:
   explicit Return(uint64_t bitfield) : Base(bitfield) {
     DCHECK_EQ(NodeBase::opcode(), opcode_of<Return>);
   }
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input value_input() { return input(0); }
+  DECLARE_UNOP(Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class Deopt : public TerminalControlNodeT<0, Deopt> {
-  using Base = TerminalControlNodeT<0, Deopt>;
-
  public:
   explicit Deopt(uint64_t bitfield, DeoptimizeReason reason)
       : Base(bitfield | ReasonField::encode(reason)) {
@@ -12568,9 +11672,78 @@ class Deopt : public TerminalControlNodeT<0, Deopt> {
   DEOPTIMIZE_REASON_FIELD
 };
 
-class Switch : public FixedInputNodeTMixin<1, ConditionalControlNode, Switch> {
-  using Base = FixedInputNodeTMixin<1, ConditionalControlNode, Switch>;
+class Throw : public TerminalControlNodeT<1, Throw> {
+ public:
+  static constexpr OpProperties kProperties = OpProperties::CanThrow() |
+                                              OpProperties::Call() |
+                                              OpProperties::NotIdempotent();
 
+#define THROW_FUNCTIONS_LIST(V)          \
+  V(kThrow)                              \
+  V(kReThrow)                            \
+  V(kThrowAccessedUninitializedVariable) \
+  V(kThrowSuperNotCalled)                \
+  V(kThrowSuperAlreadyCalledError)       \
+  V(kThrowIteratorError)                 \
+  V(kThrowSymbolIteratorInvalid)         \
+  V(kThrowConstructorNonCallableError)   \
+  V(kThrowRangeError)                    \
+  V(kThrowConstructorReturnedNonObject)
+
+  enum Function : uint8_t {
+#define DECLARE_FUNCTION(Name) Name,
+    THROW_FUNCTIONS_LIST(DECLARE_FUNCTION)
+#undef DECLARE_FUNCTION
+  };
+
+  static constexpr typename Base::InputRepresentations kInputRepresentations{
+      ValueRepresentation::kTagged};
+
+  explicit Throw(uint64_t bitfield, Function function, bool has_input)
+      : Base(HasInputBitField::update(
+            FunctionBitField::update(bitfield, function), has_input)) {}
+
+  int MaxCallStackArgs() const;
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+  void PrintParams(std::ostream&) const;
+  void MarkTaggedInputsAsDecompressing();
+
+  Function function() const { return FunctionBitField::decode(bitfield()); }
+
+  Runtime::FunctionId runtime_function() const {
+    switch (function()) {
+#define CASE(Name)            \
+  case Throw::Function::Name: \
+    return Runtime::Name;
+      THROW_FUNCTIONS_LIST(CASE)
+#undef CASE
+    }
+    UNREACHABLE();
+  }
+
+  bool has_input() const { return HasInputBitField::decode(bitfield()); }
+  Input ValueInput() {
+    DCHECK(has_input());
+    return input(0);
+  }
+
+  void VerifyInputs() const {}
+
+  auto options() const { return std::tuple{function(), has_input()}; }
+
+ private:
+  static constexpr int kNumberOfBitsForFunction = 4;
+#define COUNT(Name) +1
+  static constexpr int kNumberOfFunctions = 0 THROW_FUNCTIONS_LIST(COUNT);
+#undef COUNT
+  static_assert(kNumberOfFunctions < 1 << kNumberOfBitsForFunction);
+  using FunctionBitField = NextBitField<Function, kNumberOfBitsForFunction>;
+
+  using HasInputBitField = FunctionBitField::Next<bool, 1>;
+};
+
+class Switch : public FixedInputNodeTMixin<1, ConditionalControlNode, Switch> {
  public:
   explicit Switch(uint64_t bitfield, int value_base, BasicBlockRef* targets,
                   int size)
@@ -12588,8 +11761,7 @@ class Switch : public FixedInputNodeTMixin<1, ConditionalControlNode, Switch> {
         size_(size),
         fallthrough_(fallthrough) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
+  DECLARE_UNOP(Int32)
 
   int value_base() const { return value_base_; }
   BasicBlockRef* targets() const { return targets_; }
@@ -12606,11 +11778,8 @@ class Switch : public FixedInputNodeTMixin<1, ConditionalControlNode, Switch> {
     fallthrough_.value().set_block_ptr(fallthrough);
   }
 
-  Input value() { return input(0); }
-
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
  private:
   const int value_base_;
@@ -12620,17 +11789,13 @@ class Switch : public FixedInputNodeTMixin<1, ConditionalControlNode, Switch> {
 };
 
 class BranchIfSmi : public BranchControlNodeT<1, BranchIfSmi> {
-  using Base = BranchControlNodeT<1, BranchIfSmi>;
-
  public:
   explicit BranchIfSmi(uint64_t bitfield, BasicBlockRef* if_true_refs,
                        BasicBlockRef* if_false_refs)
       : Base(bitfield, if_true_refs, if_false_refs) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input condition_input() { return input(0); }
+  DECLARE_INPUTS(Condition)
+  DECLARE_INPUT_TYPES(Tagged)
 
 #ifdef V8_COMPRESS_POINTERS
   void MarkTaggedInputsAsDecompressing() {
@@ -12640,24 +11805,20 @@ class BranchIfSmi : public BranchControlNodeT<1, BranchIfSmi> {
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class BranchIfRootConstant
     : public BranchControlNodeT<1, BranchIfRootConstant> {
-  using Base = BranchControlNodeT<1, BranchIfRootConstant>;
-
  public:
   explicit BranchIfRootConstant(uint64_t bitfield, RootIndex root_index,
                                 BasicBlockRef* if_true_refs,
                                 BasicBlockRef* if_false_refs)
       : Base(bitfield, if_true_refs, if_false_refs), root_index_(root_index) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Condition)
+  DECLARE_INPUT_TYPES(Tagged)
 
   RootIndex root_index() { return root_index_; }
-  Input condition_input() { return input(0); }
 
 #ifdef V8_COMPRESS_POINTERS
   void MarkTaggedInputsAsDecompressing() {
@@ -12675,18 +11836,14 @@ class BranchIfRootConstant
 
 class BranchIfUndefinedOrNull
     : public BranchControlNodeT<1, BranchIfUndefinedOrNull> {
-  using Base = BranchControlNodeT<1, BranchIfUndefinedOrNull>;
-
  public:
   explicit BranchIfUndefinedOrNull(uint64_t bitfield,
                                    BasicBlockRef* if_true_refs,
                                    BasicBlockRef* if_false_refs)
       : Base(bitfield, if_true_refs, if_false_refs) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input condition_input() { return input(0); }
+  DECLARE_INPUTS(Condition)
+  DECLARE_INPUT_TYPES(Tagged)
 
 #ifdef V8_COMPRESS_POINTERS
   void MarkTaggedInputsAsDecompressing() {
@@ -12696,13 +11853,10 @@ class BranchIfUndefinedOrNull
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class BranchIfUndetectable
     : public BranchControlNodeT<1, BranchIfUndetectable> {
-  using Base = BranchControlNodeT<1, BranchIfUndetectable>;
-
  public:
   explicit BranchIfUndetectable(uint64_t bitfield, CheckType check_type,
                                 BasicBlockRef* if_true_refs,
@@ -12710,42 +11864,33 @@ class BranchIfUndetectable
       : Base(CheckTypeBitField::update(bitfield, check_type), if_true_refs,
              if_false_refs) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Condition)
+  DECLARE_INPUT_TYPES(Tagged)
 
-  Input condition_input() { return input(0); }
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
  private:
   using CheckTypeBitField = NextBitField<CheckType, 1>;
 };
 
 class BranchIfJSReceiver : public BranchControlNodeT<1, BranchIfJSReceiver> {
-  using Base = BranchControlNodeT<1, BranchIfJSReceiver>;
-
  public:
   explicit BranchIfJSReceiver(uint64_t bitfield, BasicBlockRef* if_true_refs,
                               BasicBlockRef* if_false_refs)
       : Base(bitfield, if_true_refs, if_false_refs) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input condition_input() { return input(0); }
+  DECLARE_INPUTS(Condition)
+  DECLARE_INPUT_TYPES(Tagged)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class BranchIfToBooleanTrue
     : public BranchControlNodeT<1, BranchIfToBooleanTrue> {
-  using Base = BranchControlNodeT<1, BranchIfToBooleanTrue>;
-
  public:
   explicit BranchIfToBooleanTrue(uint64_t bitfield, CheckType check_type,
                                  BasicBlockRef* if_true_refs,
@@ -12753,15 +11898,12 @@ class BranchIfToBooleanTrue
       : Base(CheckTypeBitField::update(bitfield, check_type), if_true_refs,
              if_false_refs) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
-
-  Input condition_input() { return input(0); }
+  DECLARE_INPUTS(Condition)
+  DECLARE_INPUT_TYPES(Tagged)
   CheckType check_type() const { return CheckTypeBitField::decode(bitfield()); }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 
  private:
   using CheckTypeBitField = NextBitField<CheckType, 1>;
@@ -12769,123 +11911,131 @@ class BranchIfToBooleanTrue
 
 class BranchIfInt32ToBooleanTrue
     : public BranchControlNodeT<1, BranchIfInt32ToBooleanTrue> {
-  using Base = BranchControlNodeT<1, BranchIfInt32ToBooleanTrue>;
-
  public:
   explicit BranchIfInt32ToBooleanTrue(uint64_t bitfield,
                                       BasicBlockRef* if_true_refs,
                                       BasicBlockRef* if_false_refs)
       : Base(bitfield, if_true_refs, if_false_refs) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kInt32};
-
-  Input condition_input() { return input(0); }
+  DECLARE_INPUTS(Condition)
+  DECLARE_INPUT_TYPES(Int32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
+};
+
+// Fused form of BranchIfInt32ToBooleanTrue(Int32BitwiseAnd(value, mask)):
+// branches to if_true when (value & mask) != 0. This lets the branch emit a
+// single test-and-branch (tbnz/tst on arm64, test on x64) instead of a
+// separate `and` and compare against zero.
+class BranchIfInt32BitwiseAndNonZero
+    : public BranchControlNodeT<1, BranchIfInt32BitwiseAndNonZero> {
+ public:
+  explicit BranchIfInt32BitwiseAndNonZero(uint64_t bitfield, int32_t mask,
+                                          BasicBlockRef* if_true_refs,
+                                          BasicBlockRef* if_false_refs)
+      : Base(bitfield, if_true_refs, if_false_refs), mask_(mask) {}
+
+  DECLARE_INPUTS(Value)
+  DECLARE_INPUT_TYPES(Int32)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+  void PrintParams(std::ostream&) const;
+
+  int32_t mask() const { return mask_; }
+
+ private:
+  int32_t mask_;
 };
 
 class BranchIfIntPtrToBooleanTrue
     : public BranchControlNodeT<1, BranchIfIntPtrToBooleanTrue> {
-  using Base = BranchControlNodeT<1, BranchIfIntPtrToBooleanTrue>;
-
  public:
   explicit BranchIfIntPtrToBooleanTrue(uint64_t bitfield,
                                        BasicBlockRef* if_true_refs,
                                        BasicBlockRef* if_false_refs)
       : Base(bitfield, if_true_refs, if_false_refs) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kIntPtr};
+  DECLARE_INPUTS(Condition)
+  DECLARE_INPUT_TYPES(IntPtr)
 
-  Input condition_input() { return input(0); }
   NodeType type() const { return NodeType::kBoolean; }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class BranchIfFloat64ToBooleanTrue
     : public BranchControlNodeT<1, BranchIfFloat64ToBooleanTrue> {
-  using Base = BranchControlNodeT<1, BranchIfFloat64ToBooleanTrue>;
-
  public:
   explicit BranchIfFloat64ToBooleanTrue(uint64_t bitfield,
                                         BasicBlockRef* if_true_refs,
                                         BasicBlockRef* if_false_refs)
       : Base(bitfield, if_true_refs, if_false_refs) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input condition_input() { return input(0); }
+  DECLARE_INPUTS(Condition)
+  DECLARE_INPUT_TYPES(Float64)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
+};
+
+class BranchIfHoleyFloat64ToBooleanTrue
+    : public BranchControlNodeT<1, BranchIfHoleyFloat64ToBooleanTrue> {
+ public:
+  explicit BranchIfHoleyFloat64ToBooleanTrue(uint64_t bitfield,
+                                             BasicBlockRef* if_true_refs,
+                                             BasicBlockRef* if_false_refs)
+      : Base(bitfield, if_true_refs, if_false_refs) {}
+
+  DECLARE_INPUTS(Condition)
+  DECLARE_INPUT_TYPES(HoleyFloat64)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
 };
 
 #ifdef V8_ENABLE_UNDEFINED_DOUBLE
 class BranchIfFloat64IsUndefinedOrHole
     : public BranchControlNodeT<1, BranchIfFloat64IsUndefinedOrHole> {
-  using Base = BranchControlNodeT<1, BranchIfFloat64IsUndefinedOrHole>;
-
  public:
   explicit BranchIfFloat64IsUndefinedOrHole(uint64_t bitfield,
                                             BasicBlockRef* if_true_refs,
                                             BasicBlockRef* if_false_refs)
       : Base(bitfield, if_true_refs, if_false_refs) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input condition_input() { return input(0); }
+  DECLARE_INPUTS(Condition)
+  DECLARE_INPUT_TYPES(HoleyFloat64)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 #endif  // V8_ENABLE_UNDEFINED_DOUBLE
 
 class BranchIfFloat64IsHole
     : public BranchControlNodeT<1, BranchIfFloat64IsHole> {
-  using Base = BranchControlNodeT<1, BranchIfFloat64IsHole>;
-
  public:
   explicit BranchIfFloat64IsHole(uint64_t bitfield, BasicBlockRef* if_true_refs,
                                  BasicBlockRef* if_false_refs)
       : Base(bitfield, if_true_refs, if_false_refs) {}
 
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kHoleyFloat64};
-
-  Input condition_input() { return input(0); }
+  DECLARE_INPUTS(Condition)
+  DECLARE_INPUT_TYPES(HoleyFloat64)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
 class BranchIfInt32Compare
     : public BranchControlNodeT<2, BranchIfInt32Compare> {
-  using Base = BranchControlNodeT<2, BranchIfInt32Compare>;
-
  public:
-  static constexpr int kLeftIndex = 0;
-  static constexpr int kRightIndex = 1;
-  Input left_input() { return NodeBase::input(kLeftIndex); }
-  Input right_input() { return NodeBase::input(kRightIndex); }
-
-  explicit BranchIfInt32Compare(uint64_t bitfield, Operation operation,
-                                BasicBlockRef* if_true_refs,
-                                BasicBlockRef* if_false_refs)
+  BranchIfInt32Compare(uint64_t bitfield, Operation operation,
+                       BasicBlockRef* if_true_refs,
+                       BasicBlockRef* if_false_refs)
       : Base(bitfield, if_true_refs, if_false_refs), operation_(operation) {}
 
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kInt32, ValueRepresentation::kInt32};
+  DECLARE_BINOP(Int32, Int32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -12899,21 +12049,13 @@ class BranchIfInt32Compare
 
 class BranchIfUint32Compare
     : public BranchControlNodeT<2, BranchIfUint32Compare> {
-  using Base = BranchControlNodeT<2, BranchIfUint32Compare>;
-
  public:
-  static constexpr int kLeftIndex = 0;
-  static constexpr int kRightIndex = 1;
-  Input left_input() { return NodeBase::input(kLeftIndex); }
-  Input right_input() { return NodeBase::input(kRightIndex); }
-
-  explicit BranchIfUint32Compare(uint64_t bitfield, Operation operation,
-                                 BasicBlockRef* if_true_refs,
-                                 BasicBlockRef* if_false_refs)
+  BranchIfUint32Compare(uint64_t bitfield, Operation operation,
+                        BasicBlockRef* if_true_refs,
+                        BasicBlockRef* if_false_refs)
       : Base(bitfield, if_true_refs, if_false_refs), operation_(operation) {}
 
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kUint32, ValueRepresentation::kUint32};
+  DECLARE_BINOP(Uint32, Uint32)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -12927,21 +12069,13 @@ class BranchIfUint32Compare
 
 class BranchIfFloat64Compare
     : public BranchControlNodeT<2, BranchIfFloat64Compare> {
-  using Base = BranchControlNodeT<2, BranchIfFloat64Compare>;
-
  public:
-  static constexpr int kLeftIndex = 0;
-  static constexpr int kRightIndex = 1;
-  Input left_input() { return NodeBase::input(kLeftIndex); }
-  Input right_input() { return NodeBase::input(kRightIndex); }
-
-  explicit BranchIfFloat64Compare(uint64_t bitfield, Operation operation,
-                                  BasicBlockRef* if_true_refs,
-                                  BasicBlockRef* if_false_refs)
+  BranchIfFloat64Compare(uint64_t bitfield, Operation operation,
+                         BasicBlockRef* if_true_refs,
+                         BasicBlockRef* if_false_refs)
       : Base(bitfield, if_true_refs, if_false_refs), operation_(operation) {}
 
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kFloat64, ValueRepresentation::kFloat64};
+  DECLARE_BINOP(Float64, Float64)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -12955,21 +12089,13 @@ class BranchIfFloat64Compare
 
 class BranchIfReferenceEqual
     : public BranchControlNodeT<2, BranchIfReferenceEqual> {
-  using Base = BranchControlNodeT<2, BranchIfReferenceEqual>;
-
  public:
-  static constexpr int kLeftIndex = 0;
-  static constexpr int kRightIndex = 1;
-  Input left_input() { return NodeBase::input(kLeftIndex); }
-  Input right_input() { return NodeBase::input(kRightIndex); }
-
   explicit BranchIfReferenceEqual(uint64_t bitfield,
                                   BasicBlockRef* if_true_refs,
                                   BasicBlockRef* if_false_refs)
       : Base(bitfield, if_true_refs, if_false_refs) {}
 
-  static constexpr typename Base::InputTypes kInputTypes{
-      ValueRepresentation::kTagged, ValueRepresentation::kTagged};
+  DECLARE_BINOP(Tagged, Tagged)
 
 #ifdef V8_COMPRESS_POINTERS
   void MarkTaggedInputsAsDecompressing() {
@@ -12979,31 +12105,21 @@ class BranchIfReferenceEqual
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const {}
 };
 
-class BranchIfTypeOf : public BranchControlNodeT<1, BranchIfTypeOf> {
-  using Base = BranchControlNodeT<1, BranchIfTypeOf>;
-
+class BranchIfTypedArrayBounds
+    : public BranchControlNodeT<2, BranchIfTypedArrayBounds> {
  public:
-  static constexpr int kValueIndex = 0;
-  Input value_input() { return NodeBase::input(kValueIndex); }
+  explicit BranchIfTypedArrayBounds(uint64_t bitfield,
+                                    BasicBlockRef* if_true_refs,
+                                    BasicBlockRef* if_false_refs)
+      : Base(bitfield, if_true_refs, if_false_refs) {}
 
-  explicit BranchIfTypeOf(uint64_t bitfield,
-                          interpreter::TestTypeOfFlags::LiteralFlag literal,
-                          BasicBlockRef* if_true_refs,
-                          BasicBlockRef* if_false_refs)
-      : Base(bitfield, if_true_refs, if_false_refs), literal_(literal) {}
-
-  static constexpr
-      typename Base::InputTypes kInputTypes{ValueRepresentation::kTagged};
+  DECLARE_INPUTS(Index, Length)
+  DECLARE_INPUT_TYPES(Int32, IntPtr)
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
-  void PrintParams(std::ostream&) const;
-
- private:
-  interpreter::TestTypeOfFlags::LiteralFlag literal_;
 };
 
 template <typename NodeT>
@@ -13022,6 +12138,7 @@ constexpr inline int StaticInputCountForOpcode(Opcode op) {
     NODE_BASE_LIST(CASE)
 #undef CASE
   }
+  UNREACHABLE();
 }
 
 constexpr inline OpProperties StaticPropertiesForOpcode(Opcode opcode) {
@@ -13032,6 +12149,7 @@ constexpr inline OpProperties StaticPropertiesForOpcode(Opcode opcode) {
     NODE_BASE_LIST(CASE)
 #undef CASE
   }
+  UNREACHABLE();
 }
 
 constexpr inline int SizeOfNodeForOpcode(Opcode op) {
@@ -13043,6 +12161,17 @@ constexpr inline int SizeOfNodeForOpcode(Opcode op) {
     NODE_BASE_LIST(CASE);
 #undef CASE
   }
+  UNREACHABLE();
+}
+
+template <typename NodeT>
+inline bool IsDead(NodeT* node) {
+  if constexpr (IsValueNode(Node::opcode_of<NodeT>) &&
+                (!NodeT::kProperties.is_required_when_unused() ||
+                 std::is_same_v<ArgumentsElements, NodeT>)) {
+    return !node->is_used();
+  }
+  return false;
 }
 
 template <typename Function>
@@ -13052,8 +12181,9 @@ inline void NodeBase::ForAllInputsInRegallocAssignmentOrder(Function&& f) {
       switch (compiler::UnallocatedOperand::cast(input.operand())
                   .extended_policy()) {
         case compiler::UnallocatedOperand::MUST_HAVE_REGISTER:
-          if (category == InputAllocationPolicy::kArbitraryRegister)
+          if (category == InputAllocationPolicy::kArbitraryRegister) {
             f(category, input);
+          }
           break;
 
         case compiler::UnallocatedOperand::REGISTER_OR_SLOT_OR_CONSTANT:
@@ -13062,8 +12192,9 @@ inline void NodeBase::ForAllInputsInRegallocAssignmentOrder(Function&& f) {
 
         case compiler::UnallocatedOperand::FIXED_REGISTER:
         case compiler::UnallocatedOperand::FIXED_FP_REGISTER:
-          if (category == InputAllocationPolicy::kFixedRegister)
+          if (category == InputAllocationPolicy::kFixedRegister) {
             f(category, input);
+          }
           break;
 
         case compiler::UnallocatedOperand::REGISTER_OR_SLOT:
@@ -13091,6 +12222,9 @@ ROOT_LIST(DEFINE_IS_ROOT_OBJECT)
 
 #undef DEF_SHAPE_FIELD_ENUM
 #undef DEF_SHAPE_FIELD_DESC
+#undef DEF_SHAPE_FIELD_DESC_3
+#undef DEF_SHAPE_FIELD_DESC_4
+#undef GET_DEF_SHAPE_FIELD_DESC_MACRO
 #undef DEF_SHAPE_FIELD_LIST
 #undef DEF_SHAPE_STATIC_ASSERTS
 #undef DEF_SHAPE

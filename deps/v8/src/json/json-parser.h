@@ -8,6 +8,8 @@
 #include <optional>
 
 #include "include/v8-callbacks.h"
+#include "src/base/bit-field.h"
+#include "src/base/macros.h"
 #include "src/base/small-vector.h"
 #include "src/base/strings.h"
 #include "src/codegen/script-details.h"
@@ -164,7 +166,45 @@ enum class JsonToken : uint8_t {
   EOS
 };
 
-// A simple json parser.
+template <JsonToken token, JsonToken... tokens>
+concept JsonTokenIsOneOf = ((token == tokens) || ...);
+
+template <JsonToken token>
+concept JsonTokenIsCharacter =
+    JsonTokenIsOneOf<token, JsonToken::STRING, JsonToken::LBRACE,
+                     JsonToken::RBRACE, JsonToken::LBRACK, JsonToken::RBRACK,
+                     JsonToken::TRUE_LITERAL, JsonToken::FALSE_LITERAL,
+                     JsonToken::NULL_LITERAL, JsonToken::COLON,
+                     JsonToken::COMMA>;
+
+constexpr uint8_t JsonTokenToCharacter(JsonToken token) {
+  switch (token) {
+    case JsonToken::STRING:
+      return '"';
+    case JsonToken::LBRACE:
+      return '{';
+    case JsonToken::RBRACE:
+      return '}';
+    case JsonToken::LBRACK:
+      return '[';
+    case JsonToken::RBRACK:
+      return ']';
+    case JsonToken::TRUE_LITERAL:
+      return 't';
+    case JsonToken::FALSE_LITERAL:
+      return 'f';
+    case JsonToken::NULL_LITERAL:
+      return 'n';
+    case JsonToken::COLON:
+      return ':';
+    case JsonToken::COMMA:
+      return ',';
+    default:
+      CONSTEXPR_UNREACHABLE();
+  }
+}
+
+// A json parser.
 template <typename Char>
 class JsonParser final {
  public:
@@ -193,20 +233,112 @@ class JsonParser final {
     enum Type : uint8_t { kReturn, kObjectProperty, kArrayElement };
     JsonContinuation(Isolate* isolate, Type type, size_t index)
         : scope(isolate),
-          type_(type),
-          index(static_cast<uint32_t>(index)),
           max_index(0),
-          elements(0) {}
+          elements(0),
+          fast_keys_matched(false),
+          type_and_index_(TypeField::encode(type) | IndexField::encode(index)) {
+    }
 
-    Type type() const { return static_cast<Type>(type_); }
-    void set_type(Type type) { type_ = static_cast<uint8_t>(type); }
+    Type type() const { return TypeField::decode(type_and_index_); }
+    void set_type(Type type) {
+      type_and_index_ = TypeField::update(type_and_index_, type);
+    }
+
+    size_t index() const { return IndexField::decode(type_and_index_); }
 
     HandleScope scope;
-    // Unfortunately GCC doesn't like packing Type in two bits.
-    uint32_t type_ : 2;
-    uint32_t index : 30;
     uint32_t max_index;
     uint32_t elements;
+    // True if ParseJsonObjectProperties<FastIterableState::kJsonFast> matched
+    // all property keys against the feedback map in exact sequence with no
+    // trailing properties. Used by BuildJsonObject for direct layout
+    // allocation.
+    bool fast_keys_matched;
+
+   private:
+    using TypeField = base::BitField<Type, 0, 2>;
+    using IndexField = TypeField::template Next<size_t, 30>;
+    uint32_t type_and_index_;
+  };
+
+  class JsonContinuations {
+   public:
+    explicit JsonContinuations(Isolate* isolate)
+        : isolate_(isolate), cont_(isolate, JsonContinuation::kReturn, 0) {
+      stack_.reserve(16);
+    }
+    ~JsonContinuations() {
+      while (!stack_.empty()) {
+        Pop();
+      }
+    }
+
+    JsonContinuations(const JsonContinuations&) = delete;
+    JsonContinuations& operator=(const JsonContinuations&) = delete;
+
+    void New(JsonContinuation::Type type, size_t index) {
+      stack_.emplace_back(std::move(cont_));
+      cont_ = JsonContinuation(isolate_, type, index);
+    }
+
+    template <typename T>
+    Handle<T> CloseAndEscape(Handle<T> value) {
+      return cont_.scope.CloseAndEscape(value);
+    }
+
+    template <typename T, typename U>
+    std::pair<Handle<T>, Handle<U>> CloseAndEscape(Handle<T> value,
+                                                   Handle<U> val_node) {
+      DisallowGarbageCollection no_gc;
+      Tagged<U> raw_val_node = *val_node;
+      Handle<T> escaped_value = cont_.scope.CloseAndEscape(value);
+      Handle<U> escaped_val_node =
+          cont_.scope.CloseAndEscape(handle(raw_val_node, isolate_));
+      return {escaped_value, escaped_val_node};
+    }
+
+    // Pops the current continuation (closing its HandleScope) and recreates the
+    // handle(s) in the restored parent HandleScope. Using CloseAndEscape
+    // followed by Pop would redundantly close the current HandleScope twice (or
+    // three times when escaping two handles).
+    template <typename T>
+    Handle<T> PopAndEscape(Handle<T> value) {
+      DisallowGarbageCollection no_gc;
+      Tagged<T> raw_value = *value;
+      Pop();
+      return handle(raw_value, isolate_);
+    }
+
+    template <typename T, typename U, template <typename> typename HandleType>
+      requires(std::is_convertible_v<HandleType<U>, DirectHandle<U>>)
+    std::pair<Handle<T>, Handle<U>> PopAndEscape(Handle<T> value,
+                                                 HandleType<U> val_node) {
+      DisallowGarbageCollection no_gc;
+      Tagged<T> raw_value = *value;
+      Tagged<U> raw_val_node = *val_node;
+      Pop();
+      return {handle(raw_value, isolate_), handle(raw_val_node, isolate_)};
+    }
+
+    JsonContinuation& current() { return cont_; }
+    const JsonContinuation& current() const { return cont_; }
+
+    bool HasArrayFeedback(size_t element_stack_size) const {
+      return !stack_.empty() &&
+             stack_.back().type() == JsonContinuation::kArrayElement &&
+             stack_.back().index() < element_stack_size;
+    }
+
+   private:
+    void Pop() {
+      DCHECK(!stack_.empty());
+      cont_ = std::move(stack_.back());
+      stack_.pop_back();
+    }
+
+    Isolate* isolate_;
+    std::vector<JsonContinuation> stack_;
+    JsonContinuation cont_;
   };
 
   JsonParser(Isolate* isolate, Handle<String> source,
@@ -225,7 +357,7 @@ class JsonParser final {
 
   void advance() { ++cursor_; }
 
-  base::uc32 CurrentCharacter() {
+  base::uc32 CurrentCharacter() const {
     if (V8_UNLIKELY(is_at_end())) return kEndOfString;
     return *cursor_;
   }
@@ -237,37 +369,58 @@ class JsonParser final {
 
   void AdvanceToNonDecimal();
 
-  V8_INLINE JsonToken peek() const { return next_; }
+  V8_INLINE JsonToken peek() const;
 
   void Consume(JsonToken token) {
     DCHECK_EQ(peek(), token);
     advance();
   }
 
+  template <JsonToken token>
+  V8_INLINE bool IsNextToken() {
+    if constexpr (token == JsonToken::EOS) {
+      return is_at_end();
+    } else if constexpr (JsonTokenIsCharacter<token>) {
+      constexpr Char expected_char = JsonTokenToCharacter(token);
+      return V8_LIKELY(expected_char == CurrentCharacter());
+    } else {
+      return false;
+    }
+  }
+
+  template <JsonToken token>
+  V8_WARN_UNUSED_RESULT bool Check() {
+    if (V8_LIKELY(IsNextToken<token>())) {
+      advance();
+      return true;
+    }
+    GetNextNonWhitespaceToken();
+    if (peek() == token) {
+      advance();
+      return true;
+    }
+    return false;
+  }
+
+  template <JsonToken token>
   V8_WARN_UNUSED_RESULT bool Expect(
-      JsonToken token,
       std::optional<MessageTemplate> errorMessage = std::nullopt) {
     if (V8_LIKELY(peek() == token)) {
       advance();
       return true;
     }
-    errorMessage ? ReportUnexpectedToken(peek(), errorMessage.value())
-                 : ReportUnexpectedToken(peek());
+    ReportUnexpectedToken(peek(), errorMessage);
     return false;
   }
 
+  template <JsonToken token>
   V8_WARN_UNUSED_RESULT bool ExpectNext(
-      JsonToken token,
-      std::optional<MessageTemplate> errorMessage = std::nullopt) {
-    SkipWhitespace();
-    return errorMessage ? Expect(token, errorMessage.value()) : Expect(token);
-  }
-
-  V8_WARN_UNUSED_RESULT bool Check(JsonToken token) {
-    SkipWhitespace();
-    if (next_ != token) return false;
-    advance();
-    return true;
+      std::optional<MessageTemplate> errorMessage) {
+    if (Check<token>()) {
+      return true;
+    }
+    ReportUnexpectedToken(peek(), errorMessage);
+    return false;
   }
 
   template <size_t N>
@@ -300,7 +453,7 @@ class JsonParser final {
   // The JSON lexical grammar is specified in the ECMAScript 5 standard,
   // section 15.12.1.1. The only allowed whitespace characters between tokens
   // are tab, carriage-return, newline and space.
-  void SkipWhitespace();
+  void GetNextNonWhitespaceToken();
 
   // A JSON string (production JSONString) is subset of valid JavaScript string
   // literals. The string must only be double-quoted (not single-quoted), and
@@ -310,6 +463,12 @@ class JsonParser final {
   JsonString ScanJsonPropertyKey(JsonContinuation* cont);
   base::uc32 ScanUnicodeCharacter();
   base::Vector<const Char> GetKeyChars(JsonString key) {
+    // For escaped keys the source range starting at `key.start()` holds the raw
+    // (undecoded) characters while `key.length()` is the decoded length, so the
+    // bytes here do not represent the actual decoded key. Return an empty
+    // vector to signal that the byte-compare transition fast path must be
+    // skipped (see JSDataObjectBuilder::TryFastTransitionToPropertyKey).
+    if (key.has_escape()) return base::Vector<const Char>();
     return base::Vector<const Char>(chars_ + key.start(), key.length());
   }
   Handle<String> MakeString(const JsonString& string,
@@ -348,7 +507,8 @@ class JsonParser final {
   template <DescriptorArray::FastIterableState fast_iterable_state>
   V8_INLINE bool ParseJsonObjectProperties(JsonContinuation* cont,
                                            MessageTemplate first_token_msg,
-                                           Handle<DescriptorArray> descriptors);
+                                           Handle<DescriptorArray> descriptors,
+                                           uint16_t nof_descriptors);
   V8_INLINE bool ParseJsonPropertyValue(const JsonString& key);
   V8_INLINE bool FastKeyMatch(const uint8_t* key_chars, uint32_t key_length);
   V8_INLINE bool FastKeyMatch(const uint8_t* key_chars, uint32_t key_length,
@@ -398,7 +558,11 @@ class JsonParser final {
 
   void UpdatePointers() {
     DisallowGarbageCollection no_gc;
+    // Keeping the `GetChars()` result is safe because we update the pointer in
+    // the GCEpilogueCallback.
+    START_IGNORE_LIFETIME_SAFETY_WARNINGS();
     const Char* chars = Cast<SeqString>(source_)->GetChars(no_gc);
+    END_IGNORE_LIFETIME_SAFETY_WARNINGS();
     if (chars_ != chars) {
       size_t position = cursor_ - chars_;
       size_t length = end_ - chars_;
@@ -435,10 +599,14 @@ class JsonParser final {
   // callable.
   MaybeHandle<Object> parsed_val_node_;
 
-  SmallVector<Handle<Object>> element_stack_;
-  SmallVector<JsonProperty> property_stack_;
-  SmallVector<double> double_elements_;
-  SmallVector<int> smi_elements_;
+  // Inline capacities sized to avoid heap reallocations on medium-sized JSON
+  // arrays and objects (~100 elements) while keeping the stack-allocated
+  // JsonParser modest (~2.5 KiB of inline buffers; JsonParser is not
+  // instantiated recursively).
+  base::SmallVector<Handle<Object>, 128> element_stack_;
+  base::SmallVector<JsonProperty, 32> property_stack_;
+  base::SmallVector<double, 64> double_elements_;
+  base::SmallVector<int, 64> smi_elements_;
 
   // Cached pointer to the raw chars in source. In case source is on-heap, we
   // register an UpdatePointers callback. For this reason, chars_, cursor_ and
@@ -448,6 +616,10 @@ class JsonParser final {
   const Char* cursor_;
   const Char* end_;
   const Char* chars_;
+
+  // Remaining budget for heuristic internalization of non-key, short one-byte
+  // strings.
+  uint32_t remaining_heuristic_internalizations_;
 };
 
 // Explicit instantiation declarations.

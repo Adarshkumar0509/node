@@ -1,7 +1,9 @@
 #include "node_dotenv.h"
+#include <algorithm>
 #include <unordered_set>
 #include "env-inl.h"
 #include "node_file.h"
+#include "node_options.h"
 #include "uv.h"
 
 namespace node {
@@ -22,17 +24,31 @@ std::vector<Dotenv::env_file_data> Dotenv::GetDataFromArgs(
     const std::vector<std::string>& args) {
   const std::string_view optional_env_file_flag = "--env-file-if-exists";
 
-  const auto find_match = [](const std::string& arg) {
-    return arg == "--" || arg == "--env-file" ||
-           arg.starts_with("--env-file=") || arg == "--env-file-if-exists" ||
+  const auto is_env_file_flag = [](const std::string& arg) {
+    return arg == "--env-file" || arg.starts_with("--env-file=") ||
+           arg == "--env-file-if-exists" ||
            arg.starts_with("--env-file-if-exists=");
+  };
+  const auto find_match = [&](const std::string& arg) {
+    return arg == "--" || is_env_file_flag(arg);
   };
 
   std::vector<Dotenv::env_file_data> env_files;
-  // This will be an iterator, pointing to args.end() if no matches are found
-  auto matched_arg = std::ranges::find_if(args, find_match);
+  // Only pay for the extra parse when an env file flag might be present.
+  if (args.empty() ||
+      std::none_of(args.begin(), args.end(), is_env_file_flag)) {
+    return env_files;
+  }
 
-  while (matched_arg != args.end()) {
+  // Only the options of Node.js itself are considered. The script and its
+  // arguments are left alone.
+  const auto options_begin = args.begin() + 1;
+  const auto options_end =
+      args.begin() + options_parser::GetNodeOptionsEnd(args);
+  // This will be an iterator, pointing to options_end if no matches are found
+  auto matched_arg = std::find_if(options_begin, options_end, find_match);
+
+  while (matched_arg != options_end) {
     if (*matched_arg == "--") {
       return env_files;
     }
@@ -51,7 +67,7 @@ std::vector<Dotenv::env_file_data> Dotenv::GetDataFromArgs(
       // `--env-file path`
       auto file_path = std::next(matched_arg);
 
-      if (file_path == args.end()) {
+      if (file_path == options_end) {
         return env_files;
       }
 
@@ -60,7 +76,7 @@ std::vector<Dotenv::env_file_data> Dotenv::GetDataFromArgs(
       env_files.push_back(env_file_data);
     }
 
-    matched_arg = std::find_if(++matched_arg, args.end(), find_match);
+    matched_arg = std::find_if(++matched_arg, options_end, find_match);
   }
 
   return env_files;
@@ -84,6 +100,15 @@ Maybe<void> Dotenv::SetEnvironment(node::Environment* env) {
   }
 
   return JustVoid();
+}
+
+std::vector<std::string> Dotenv::GetKeys() const {
+  std::vector<std::string> keys;
+  keys.reserve(store_.size());
+  for (const auto& entry : store_) {
+    keys.push_back(entry.first);
+  }
+  return keys;
 }
 
 MaybeLocal<Object> Dotenv::ToObject(Environment* env) const {
@@ -148,6 +173,9 @@ void Dotenv::ParseContent(const std::string_view input) {
   std::string_view value;
 
   while (!content.empty()) {
+    // Every line starts trimmed, whichever branch consumed the previous one.
+    content = trim_spaces(content);
+
     // Skip empty lines and comments
     if (content.front() == '\n' || content.front() == '#') {
       // Check if the first character of the content is a newline or a hash
@@ -174,7 +202,6 @@ void Dotenv::ParseContent(const std::string_view input) {
         content.at(equal_or_newline) == '\n') {
       if (equal_or_newline != std::string_view::npos) {
         content.remove_prefix(equal_or_newline + 1);
-        content = trim_spaces(content);
         continue;
       }
       break;
@@ -184,14 +211,6 @@ void Dotenv::ParseContent(const std::string_view input) {
     key = content.substr(0, equal_or_newline);
     content.remove_prefix(equal_or_newline + 1);
     key = trim_spaces(key);
-
-    // If the value is not present (e.g. KEY=) set it to an empty string
-    if (content.empty() || content.front() == '\n') {
-      store_.insert_or_assign(std::string(key), "");
-      continue;
-    }
-
-    content = trim_spaces(content);
 
     // Skip lines with empty keys after trimming spaces.
     // Examples of invalid keys that would be skipped:
@@ -208,12 +227,15 @@ void Dotenv::ParseContent(const std::string_view input) {
       key = trim_spaces(key);
     }
 
-    // SAFETY: Content is guaranteed to have at least one character
-    if (content.empty()) {
-      // In case the last line is a single key without value
-      // Example: KEY= (without a newline at the EOF)
+    // Skip spaces and tabs before the value, but not a newline: in
+    // `KEY=   \nNEXT=value` the value of KEY is empty.
+    content.remove_prefix(
+        std::min(content.find_first_not_of(" \t"), content.size()));
+
+    // If the value is not present (e.g. KEY=) set it to an empty string
+    if (content.empty() || content.front() == '\n') {
       store_.insert_or_assign(std::string(key), "");
-      break;
+      continue;
     }
 
     // Expand new line if \n it's inside double quotes
@@ -309,8 +331,6 @@ void Dotenv::ParseContent(const std::string_view input) {
         content = {};
       }
     }
-
-    content = trim_spaces(content);
   }
 }
 
@@ -356,7 +376,7 @@ void Dotenv::AssignNodeOptionsIfAvailable(std::string* node_options) const {
   auto match = store_.find("NODE_OPTIONS");
 
   if (match != store_.end()) {
-    *node_options = match->second;
+    *node_options = " " + match->second;
   }
 }
 

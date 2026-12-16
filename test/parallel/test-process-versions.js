@@ -4,7 +4,6 @@ const assert = require('assert');
 
 // Import of pure js (non-shared) deps for comparison
 const acorn = require('../../deps/acorn/acorn/package.json');
-const cjs_module_lexer = require('../../deps/cjs-module-lexer/src/package.json');
 
 const expected_keys = [
   'ares',
@@ -24,13 +23,13 @@ const expected_keys = [
   'simdjson',
   'simdutf',
   'ada',
-  'cjs_module_lexer',
   'nbytes',
+  'merve',
 ];
 
 
 const hasUndici = process.config.variables.node_builtin_shareable_builtins.includes('deps/undici/undici.js');
-const hasAmaro = process.config.variables.node_builtin_shareable_builtins.includes('deps/amaro/dist/index.js');
+const hasAmaro = process.config.variables.node_builtin_shareable_builtins.includes('deps/amaro/dist/internal.js');
 const hasLief = process.config.variables.node_use_lief;
 
 if (process.config.variables.node_use_amaro) {
@@ -62,6 +61,14 @@ if (common.hasSQLite) {
   expected_keys.push('sqlite');
 }
 
+if (common.hasFFI) {
+  expected_keys.push('libffi');
+}
+
+if (common.hasYAML) {
+  expected_keys.push('igname');
+}
+
 expected_keys.sort();
 expected_keys.unshift('node');
 
@@ -75,6 +82,7 @@ assert.match(process.versions.acorn, commonTemplate);
 assert.match(process.versions.ares, commonTemplate);
 assert.match(process.versions.brotli, commonTemplate);
 assert.match(process.versions.llhttp, commonTemplate);
+assert.match(process.versions.merve, commonTemplate);
 assert.match(process.versions.node, commonTemplate);
 assert.match(process.versions.uv, commonTemplate);
 assert.match(process.versions.nbytes, commonTemplate);
@@ -83,6 +91,14 @@ assert.match(process.versions.zstd, commonTemplate);
 
 if (process.config.variables.node_use_lief) {
   assert.match(process.versions.lief, commonTemplate);
+}
+
+if (common.hasFFI) {
+  assert.match(process.versions.libffi, commonTemplate);
+}
+
+if (common.hasYAML) {
+  assert.match(process.versions.igname, commonTemplate);
 }
 
 if (hasUndici) {
@@ -94,21 +110,16 @@ assert.match(
   /^\d+\.\d+\.\d+(?:\.\d+)?-node\.\d+(?: \(candidate\))?$/
 );
 assert.match(process.versions.modules, /^\d+$/);
-assert.match(process.versions.cjs_module_lexer, commonTemplate);
 
 if (common.hasCrypto) {
-  const { hasOpenSSL3 } = require('../common/crypto');
   assert.match(process.versions.ncrypto, commonTemplate);
   if (process.config.variables.node_shared_openssl) {
     assert.ok(process.versions.openssl);
   } else {
-    const versionRegex = hasOpenSSL3 ?
-      // The following also matches a development version of OpenSSL 3.x which
-      // can be in the format '3.0.0-alpha4-dev'. This can be handy when
-      // building and linking against the main development branch of OpenSSL.
-      /^\d+\.\d+\.\d+(?:[-+][a-z0-9]+)*$/ :
-      /^\d+\.\d+\.\d+[a-z]?(\+quic)?(-fips)?$/;
-    assert.match(process.versions.openssl, versionRegex);
+    // The following also matches a development version of OpenSSL, such as
+    // '3.0.0-alpha4-dev'. This can be handy when
+    // building and linking against the main development branch of OpenSSL.
+    assert.match(process.versions.openssl, /^\d+\.\d+\.\d+(?:[-+][a-z0-9]+)*$/);
   }
 }
 
@@ -129,5 +140,3 @@ if (hasUndici) {
 
 const expectedAcornVersion = acorn.version;
 assert.strictEqual(process.versions.acorn, expectedAcornVersion);
-const expectedCjsModuleLexerVersion = cjs_module_lexer.version;
-assert.strictEqual(process.versions.cjs_module_lexer, expectedCjsModuleLexerVersion);

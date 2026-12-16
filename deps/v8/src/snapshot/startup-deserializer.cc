@@ -8,10 +8,12 @@
 #include "src/codegen/flush-instruction-cache.h"
 #include "src/execution/v8threads.h"
 #include "src/handles/handles-inl.h"
+#include "src/heap/heap-inl.h"  // Because spaces-inl.h is disallowed by DEPS.
 #include "src/heap/paged-spaces-inl.h"
 #include "src/logging/counters-scopes.h"
 #include "src/logging/log.h"
-#include "src/objects/oddball.h"
+#include "src/logging/runtime-call-stats-scope.h"
+#include "src/objects/api-callbacks-inl.h"
 #include "src/roots/roots-inl.h"
 
 namespace v8 {
@@ -32,29 +34,36 @@ void StartupDeserializer::DeserializeIntoIsolate() {
   DCHECK(isolate()->handle_scope_implementer()->blocks()->empty());
   // Startup object cache is not yet populated.
   DCHECK(isolate()->startup_object_cache()->empty());
-  // Builtins are not yet created.
-  DCHECK(!isolate()->builtins()->is_initialized());
+  // Builtins are already initialized if Code objects are in RO space.
+  DCHECK_EQ(isolate()->builtins()->is_initialized(),
+            Builtins::kCodeObjectsAreInROSpace);
 
   {
     DeserializeAndCheckExternalReferenceTable();
 
     isolate()->heap()->IterateSmiRoots(this);
     isolate()->heap()->IterateRoots(
-        this,
-        base::EnumSet<SkipRoot>{SkipRoot::kUnserializable, SkipRoot::kWeak,
-                                SkipRoot::kTracedHandles});
+        this, base::EnumSet<SkipRoot>{SkipRoot::kUnserializable,
+                                      SkipRoot::kWeak, SkipRoot::kTracedHandles,
+                                      SkipRoot::kReadOnlyBuiltins});
     IterateStartupObjectCache(isolate(), this);
 
     isolate()->heap()->IterateWeakRoots(
         this, base::EnumSet<SkipRoot>{SkipRoot::kUnserializable});
     DeserializeDeferredObjects();
-    for (DirectHandle<AccessorInfo> info : accessor_infos()) {
-      RestoreExternalReferenceRedirector(isolate(), *info);
+    PostProcessExposedTrustedObjects();
+    if (USE_SIMULATOR_BOOL) {
+      for (DirectHandle<AccessorInfo> info : accessor_infos()) {
+        info->RestoreCallbackRedirectionAfterDeserialization(isolate());
+      }
+      for (DirectHandle<InterceptorInfo> info : interceptor_infos()) {
+        info->RestoreCallbackRedirectionAfterDeserialization(isolate());
+      }
+      for (DirectHandle<FunctionTemplateInfo> info :
+           function_template_infos()) {
+        info->RestoreCallbackRedirectionAfterDeserialization(isolate());
+      }
     }
-    for (DirectHandle<FunctionTemplateInfo> info : function_template_infos()) {
-      RestoreExternalReferenceRedirector(isolate(), *info);
-    }
-
     // Flush the instruction cache for the entire code-space. Must happen after
     // builtins deserialization.
     FlushICache();
@@ -73,10 +82,11 @@ void StartupDeserializer::DeserializeIntoIsolate() {
   isolate()->heap()->set_dirty_js_finalization_registries_list_tail(
       ReadOnlyRoots(isolate()).undefined_value());
 
-  isolate()->builtins()->MarkInitialized();
+  if (!Builtins::kCodeObjectsAreInROSpace) {
+    isolate()->builtins()->MarkInitialized();
+  }
 
   LogNewMapEvents();
-  WeakenDescriptorArrays();
 
   if (should_rehash()) {
     // Hash seed was initialized in ReadOnlyDeserializer.
@@ -86,9 +96,9 @@ void StartupDeserializer::DeserializeIntoIsolate() {
   if (V8_UNLIKELY(v8_flags.profile_deserialization)) {
     // ATTENTION: The Memory.json benchmark greps for this exact output. Do not
     // change it without also updating Memory.json.
-    const int bytes = source()->length();
+    const size_t bytes = source()->length();
     const double ms = timer.Elapsed().InMillisecondsF();
-    PrintF("[Deserializing isolate (%d bytes) took %0.3f ms]\n", bytes, ms);
+    PrintF("[Deserializing isolate (%zu bytes) took %0.3f ms]\n", bytes, ms);
   }
 }
 
@@ -111,7 +121,10 @@ void StartupDeserializer::LogNewMapEvents() {
 void StartupDeserializer::FlushICache() {
   DCHECK(!deserializing_user_code());
   // The entire isolate is newly deserialized. Simply flush all code pages.
-  for (PageMetadata* p : *isolate()->heap()->code_space()) {
+  // Note: This loop needs PageIterator::operator++, which requires including
+  // heap-inl.h. We could consider moving this implementation elsewhere to
+  // avoid that.
+  for (NormalPage* p : *isolate()->heap()->code_space()) {
     FlushInstructionCache(p->area_start(), p->area_end() - p->area_start());
   }
 }

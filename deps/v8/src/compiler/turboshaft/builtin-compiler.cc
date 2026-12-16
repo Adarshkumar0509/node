@@ -30,15 +30,14 @@ DirectHandle<Code> BuildWithTurboshaftAssemblerImpl(
   compiler::ZoneStats zone_stats(isolate->allocator());
   ZoneWithName<kBuiltinCompilationZoneName> zone(&zone_stats,
                                                  kBuiltinCompilationZoneName);
-  OptimizedCompilationInfo info(base::CStrVector(name), zone, code_kind,
-                                builtin);
+  OptimizedCompilationInfo info(name, zone, code_kind, builtin);
   compiler::CallDescriptor* call_descriptor = call_descriptor_builder(zone);
 
   PipelineData data(&zone_stats, TurboshaftPipelineKind::kTSABuiltin, isolate,
                     &info, options);
   data.InitializeBuiltinComponent(call_descriptor,
                                   std::move(bytecode_handler_data));
-  data.InitializeGraphComponent(nullptr);
+  data.InitializeGraphComponent(nullptr, Graph::Origin::kPureTurboshaft);
   ZoneWithName<kTempZoneName> temp_zone(&zone_stats, kTempZoneName);
   generator(&data, isolate, data.graph(), temp_zone);
 

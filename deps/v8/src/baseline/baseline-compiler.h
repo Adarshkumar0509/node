@@ -5,11 +5,15 @@
 #ifndef V8_BASELINE_BASELINE_COMPILER_H_
 #define V8_BASELINE_BASELINE_COMPILER_H_
 
+#include <optional>
+
 #include "src/base/logging.h"
+#include "src/base/numerics/checked_math.h"
 #include "src/base/pointer-with-payload.h"
 #include "src/base/threaded-list.h"
 #include "src/base/vlq.h"
 #include "src/baseline/baseline-assembler.h"
+#include "src/common/operation.h"
 #include "src/execution/local-isolate.h"
 #include "src/handles/handles.h"
 #include "src/interpreter/bytecode-array-iterator.h"
@@ -55,7 +59,8 @@ class BaselineCompiler {
 
   void GenerateCode();
   MaybeHandle<Code> Build();
-  static int EstimateInstructionSize(Tagged<BytecodeArray> bytecode);
+  static base::CheckedNumeric<int> EstimateInstructionSize(
+      Tagged<BytecodeArray> bytecode);
 
  private:
   void Prologue();
@@ -84,13 +89,24 @@ class BaselineCompiler {
   // Immediate value operands.
   uint32_t Uint(int operand_index);
   int32_t Int(int operand_index);
-  uint32_t Index(int operand_index);
+  uint32_t ConstantPoolIndex(int operand_index);
+  uint32_t FeedbackSlot(int operand_index);
+  uint32_t ContextSlot(int operand_index);
+  uint32_t CoverageSlot(int operand_index);
   uint32_t Flag8(int operand_index);
   uint32_t Flag16(int operand_index);
+  uint8_t EmbeddedFeedback(int operand_index);
   uint32_t RegisterCount(int operand_index);
-  Tagged<TaggedIndex> IndexAsTagged(int operand_index);
+  Tagged<TaggedIndex> ConstantPoolIndexAsTagged(int operand_index);
+  Tagged<TaggedIndex> FeedbackSlotAsTagged(int operand_index);
+  Tagged<TaggedIndex> ContextSlotAsTagged(int operand_index);
+  Tagged<TaggedIndex> CoverageSlotAsTagged(int operand_index);
   Tagged<TaggedIndex> UintAsTagged(int operand_index);
-  Tagged<Smi> IndexAsSmi(int operand_index);
+  Tagged<Smi> ConstantPoolIndexAsSmi(int operand_index);
+  Tagged<Smi> FeedbackSlotAsSmi(int operand_index);
+  Tagged<Smi> ContextSlotAsSmi(int operand_index);
+  Tagged<Smi> CoverageSlotAsSmi(int operand_index);
+  Tagged<Smi> AbortReasonAsSmi(int operand_index);
   Tagged<Smi> IntAsSmi(int operand_index);
   Tagged<Smi> UintAsSmi(int operand_index);
   Tagged<Smi> Flag8AsSmi(int operand_index);
@@ -125,6 +141,38 @@ class BaselineCompiler {
   void SelectBooleanConstant(
       Register output, std::function<void(Label*, Label::Distance)> jump_func);
 
+#ifdef V8_ENABLE_SPARKPLUG_PLUS
+  // Emits an inlined Smi compare for |kOperation|, followed by a slow-path
+  // call to |kSmiBuiltin|. Returns false without emitting anything when
+  // inlining is disabled or when the compile-time embedded feedback hint is not
+  // exactly kSignedSmall.
+  template <Operation kOperation, Builtin kSmiBuiltin, Builtin kGenericBuiltin>
+  bool TryEmitInlineSmiCompare(CompareOperationFeedback::Type feedback_type,
+                               int feedback_index_offset);
+
+  // Emits an inlined Smi Inc/Dec for |kOperation|, followed by a slow-path
+  // call to |kSmiBuiltin|. Returns false without emitting anything when
+  // inlining is disabled or when the compile-time embedded feedback hint is not
+  // exactly kSignedSmall.
+  template <Operation kOperation, Builtin kSmiBuiltin, Builtin kGenericBuiltin>
+  bool TryEmitInlineSmiUnary(BinaryOperationFeedback::Type feedback_type,
+                             int feedback_index_offset);
+
+  struct CompareBranchCandidate {
+    int true_offset;
+    int false_offset;
+  };
+
+  std::optional<CompareBranchCandidate> GetCompareBranchCandidate();
+
+  // Emits an inlined Smi Add/Sub/And/Or/Xor/ShiftRight followed by a slow-path
+  // call to |kSmiBuiltin|.
+  template <Operation kOperation, Builtin kSmiBuiltin, Builtin kGenericBuiltin>
+  bool TryEmitInlineSmiBinaryOperation(
+      BinaryOperationFeedback::Type feedback_type, int feedback_index_offset,
+      Register lhs, Tagged<Smi> rhs);
+#endif  // V8_ENABLE_SPARKPLUG_PLUS
+
   // Jumps based on calling ToBoolean on kInterpreterAccumulatorRegister.
   void JumpIfToBoolean(bool do_jump_if_true, Label* label,
                        Label::Distance distance = Label::kFar);
@@ -141,8 +189,15 @@ class BaselineCompiler {
   template <ConvertReceiverMode kMode, typename... Args>
   void BuildCall(uint32_t slot, uint32_t arg_count, Args... args);
 
+  template <Builtin kGenericBuiltin, typename LhsArg, typename RhsArg>
+  void BuildExponentiate(LhsArg lhs, RhsArg rhs);
+
 #ifdef V8_TRACE_UNOPTIMIZED
   void TraceBytecode(Runtime::FunctionId function_id);
+#endif
+
+#if defined(V8_TRACE_UNOPTIMIZED) || defined(V8_DUMPLING)
+  void EmitTraceBytecodeRuntimeCall(Runtime::FunctionId function_id);
 #endif
 
   // Single bytecode visitors.
@@ -168,19 +223,22 @@ class BaselineCompiler {
   BaselineAssembler basm_;
   interpreter::BytecodeArrayIterator iterator_;
   BytecodeOffsetTableBuilder bytecode_offset_table_builder_;
+  bool allow_sparkplug_plus_;
 
   // Mark location as a jump target reachable via indirect branches, required
   // for CFI.
-  enum class MarkAsIndirectJumpTarget { kNo, kYes };
+  using MarkAsIndirectJumpTarget =
+      base::StrongAlias<struct MarkAsIndirectJumpTargetTag, bool>;
 
-  Label* EnsureLabel(int offset, MarkAsIndirectJumpTarget mark =
-                                     MarkAsIndirectJumpTarget::kNo) {
+  Label* EnsureLabel(int offset,
+                     MarkAsIndirectJumpTarget mark = MarkAsIndirectJumpTarget{
+                         false}) {
     Label* label = &labels_[offset];
     if (!label_tags_.Contains(offset * 2)) {
       label_tags_.Add(offset * 2);
       new (label) Label();
     }
-    if (mark == MarkAsIndirectJumpTarget::kYes) {
+    if (mark) {
       MarkIndirectJumpTarget(offset);
     }
     return label;

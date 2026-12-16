@@ -19,6 +19,7 @@
 #include "src/maglev/maglev-compilation-unit.h"
 #include "src/maglev/maglev-graph-labeller.h"
 #include "src/objects/js-function-inl.h"
+#include "src/objects/shared-function-info.h"
 #include "src/utils/identity-map.h"
 
 namespace v8 {
@@ -67,8 +68,8 @@ static bool SpecializeToFunctionContext(
 MaglevCompilationInfo::MaglevCompilationInfo(
     Isolate* isolate, IndirectHandle<JSFunction> function,
     BytecodeOffset osr_offset, std::optional<compiler::JSHeapBroker*> js_broker,
-    std::optional<bool> specialize_to_function_context,
-    bool for_turboshaft_frontend)
+    std::optional<bool> specialize_to_function_context, bool is_turbolev,
+    std::string function_name)
     : zone_(isolate->allocator(), kMaglevZoneName),
       broker_(js_broker.has_value()
                   ? js_broker.value()
@@ -76,13 +77,17 @@ MaglevCompilationInfo::MaglevCompilationInfo(
                                                v8_flags.trace_heap_broker,
                                                CodeKind::MAGLEV)),
       toplevel_function_(function),
+      function_name_(function_name.empty()
+                         ? function->shared()->DebugNameCStr().get()
+                         : std::move(function_name)),
       osr_offset_(osr_offset),
+      trace_id_(static_cast<uint16_t>(
+          reinterpret_cast<uint64_t>(this) ^ function.address() ^
+          function->shared()->function_literal_id(kRelaxedLoad))),
       owns_broker_(!js_broker.has_value()),
-      is_turbolev_(for_turboshaft_frontend)
-#define V(Name) , Name##_(v8_flags.Name)
-          MAGLEV_COMPILATION_FLAG_LIST(V)
-#undef V
-      ,
+      is_turbolev_(is_turbolev),
+      flags_(is_turbolev ? CompilationFlags::ForTurbolev()
+                         : CompilationFlags::ForMaglev()),
       specialize_to_function_context_(SpecializeToFunctionContext(
           isolate, osr_offset, function, specialize_to_function_context)) {
   if (owns_broker_) {
@@ -115,9 +120,19 @@ MaglevCompilationInfo::MaglevCompilationInfo(
   }
 
   if (FlagsMightEnableMaglevTracing()) {
-    is_tracing_enabled_ = toplevel_compilation_unit_->shared_function_info()
-                              .object()
-                              ->PassesFilter(v8_flags.maglev_print_filter);
+    is_tracing_enabled_ =
+        toplevel_compilation_unit_->shared_function_info()
+            .object()
+            ->PassesFilter(is_turbolev ? v8_flags.trace_turbo_filter
+                                       : v8_flags.maglev_print_filter);
+  }
+
+  if (is_turbolev ? v8_flags.trace_turbo : v8_flags.trace_maglev) {
+    trace_json_enabled_ =
+        toplevel_compilation_unit_->shared_function_info()
+            .object()
+            ->PassesFilter(is_turbolev ? v8_flags.trace_turbo_filter
+                                       : v8_flags.maglev_print_filter);
   }
 
   collect_source_positions_ = isolate->NeedsDetailedOptimizedCodeLineInfo();
@@ -182,12 +197,11 @@ void MaglevCompilationInfo::set_canonical_handles(
 }
 
 bool MaglevCompilationInfo::is_detached() {
-  return toplevel_function_->context()->IsDetached(Isolate::Current());
+  return toplevel_function_->native_context()->IsDetached();
 }
 
 std::unique_ptr<CanonicalHandlesMap>
 MaglevCompilationInfo::DetachCanonicalHandles() {
-  DCHECK_NOT_NULL(canonical_handles_);
   return std::move(canonical_handles_);
 }
 

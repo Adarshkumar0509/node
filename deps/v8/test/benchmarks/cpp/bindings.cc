@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include "benchmark/benchmark.h"
 #include "include/cppgc/allocation.h"
 #include "include/v8-context.h"
 #include "include/v8-internal.h"
@@ -13,7 +14,6 @@
 #include "src/base/macros.h"
 #include "src/objects/js-objects-inl.h"
 #include "test/benchmarks/cpp/benchmark-utils.h"
-#include "third_party/google_benchmark_chrome/src/include/benchmark/benchmark.h"
 
 namespace {
 
@@ -216,8 +216,8 @@ class BindingsBenchmarkBase : public v8::benchmarking::BenchmarkWithIsolate {
 
     auto* per_context_data = new PerContextData{allocation_handle(), {}};
 
-    context->SetAlignedPointerInEmbedderData(0, per_context_data,
-                                             kPerContextDataTag);
+    context->SetAlignedPointerInEmbedderDataV2(0, per_context_data,
+                                               kPerContextDataTag);
 
     auto* global_wrappable =
         ConcreteBindings::CreateGlobalWrappable(per_context_data);
@@ -292,12 +292,11 @@ class UnmanagedBindings : public BindingsBenchmarkBase<UnmanagedBindings> {
                                              WrapperTypeInfo* info,
                                              WrappableBase* wrappable) {
     // Set V8 to C++ reference.
-    int indices[] = {v8::benchmarking::kTypeOffset,
-                     v8::benchmarking::kInstanceOffset};
-    void* values[] = {info, wrappable};
-    START_ALLOW_USE_DEPRECATED()
-    v8_wrapper->SetAlignedPointerInInternalFields(2, indices, values);
-    END_ALLOW_USE_DEPRECATED()
+    v8_wrapper->SetAlignedPointerInInternalField(
+        v8::benchmarking::kTypeOffset, info, v8::kEmbedderDataTypeTagDefault);
+    v8_wrapper->SetAlignedPointerInInternalField(
+        v8::benchmarking::kInstanceOffset, wrappable,
+        v8::kEmbedderDataTypeTagDefault);
     // Set C++ to V8 reference.
     wrappable->SetWrapper(isolate, v8_wrapper);
   }
@@ -351,16 +350,15 @@ class ManagedBindings : public BindingsBenchmarkBase<ManagedBindings> {
                                              WrapperTypeInfo* info,
                                              WrappableBase* wrappable) {
     // Set V8 to C++ reference.
-    v8::Object::Wrap<v8::CppHeapPointerTag::kDefaultTag>(isolate, v8_wrapper,
-                                                         wrappable);
+    v8::Object::Wrap<v8::internal::kTagForTesting>(isolate, v8_wrapper,
+                                                   wrappable);
     // Set C++ to V8 reference.
     wrappable->SetWrapper(isolate, v8_wrapper);
   }
 
   template <typename T>
   static V8_INLINE T* Unwrap(v8::Isolate* isolate, v8::Local<v8::Object> thiz) {
-    return v8::Object::Unwrap<v8::CppHeapPointerTag::kDefaultTag, T>(isolate,
-                                                                     thiz);
+    return v8::Object::Unwrap<v8::internal::kTagForTesting, T>(isolate, thiz);
   }
 
   static void SetupContextTemplate(

@@ -9,11 +9,11 @@ if (!hasQuic) {
 
 const { QuicEndpoint } = await import('node:quic');
 const {
-  QuicSessionState,
+  QuicConnectionState,
   QuicStreamState,
 } = (await import('internal/quic/state')).default;
 const {
-  QuicSessionStats,
+  QuicConnectionStats,
   QuicStreamStats,
 } = (await import('internal/quic/stats')).default;
 const {
@@ -41,7 +41,9 @@ const {
     isListening: false,
     isClosing: false,
     isBusy: false,
-    pendingCallbacks: '0',
+    maxConnectionsPerHost: 100,
+    maxConnectionsTotal: 10_000,
+    pendingCallbacks: 0,
   });
 
   endpoint.busy = true;
@@ -84,9 +86,15 @@ const {
   assert.strictEqual(typeof endpoint.stats.clientSessions, 'bigint');
   assert.strictEqual(typeof endpoint.stats.serverBusyCount, 'bigint');
   assert.strictEqual(typeof endpoint.stats.retryCount, 'bigint');
+  assert.strictEqual(typeof endpoint.stats.retryRateLimited, 'bigint');
   assert.strictEqual(typeof endpoint.stats.versionNegotiationCount, 'bigint');
+  assert.strictEqual(typeof endpoint.stats.versionNegotiationRateLimited, 'bigint');
   assert.strictEqual(typeof endpoint.stats.statelessResetCount, 'bigint');
+  assert.strictEqual(typeof endpoint.stats.statelessResetRateLimited, 'bigint');
   assert.strictEqual(typeof endpoint.stats.immediateCloseCount, 'bigint');
+  assert.strictEqual(typeof endpoint.stats.immediateCloseRateLimited, 'bigint');
+  assert.strictEqual(typeof endpoint.stats.sessionCreationRateLimited, 'bigint');
+  assert.strictEqual(typeof endpoint.stats.packetsBlocked, 'bigint');
 
   assert.deepStrictEqual(Object.keys(endpoint.stats.toJSON()), [
     'connected',
@@ -100,9 +108,15 @@ const {
     'clientSessions',
     'serverBusyCount',
     'retryCount',
+    'retryRateLimited',
     'versionNegotiationCount',
+    'versionNegotiationRateLimited',
     'statelessResetCount',
+    'statelessResetRateLimited',
     'immediateCloseCount',
+    'immediateCloseRateLimited',
+    'sessionCreationRateLimited',
+    'packetsBlocked',
   ]);
   assert.strictEqual(typeof inspect(endpoint.stats), 'string');
 }
@@ -131,23 +145,26 @@ const {
 // temporarily while the rest of the functionality is being
 // implemented.
 const streamState = new QuicStreamState(kPrivateConstructor, new ArrayBuffer(1024));
-const sessionState = new QuicSessionState(kPrivateConstructor, new ArrayBuffer(1024));
+const sessionState = new QuicConnectionState(kPrivateConstructor, new ArrayBuffer(1024));
 
 assert.strictEqual(streamState.pending, false);
 assert.strictEqual(streamState.finSent, false);
 assert.strictEqual(streamState.finReceived, false);
 assert.strictEqual(streamState.readEnded, false);
 assert.strictEqual(streamState.writeEnded, false);
-assert.strictEqual(streamState.paused, false);
 assert.strictEqual(streamState.reset, false);
+assert.strictEqual(streamState.resetCodeIsError, false);
 assert.strictEqual(streamState.hasReader, false);
 assert.strictEqual(streamState.wantsBlock, false);
 assert.strictEqual(streamState.wantsReset, false);
+assert.strictEqual(streamState.wantsStopSending, false);
 
 assert.strictEqual(sessionState.hasPathValidationListener, false);
-assert.strictEqual(sessionState.hasVersionNegotiationListener, false);
 assert.strictEqual(sessionState.hasDatagramListener, false);
+assert.strictEqual(sessionState.hasDatagramStatusListener, false);
 assert.strictEqual(sessionState.hasSessionTicketListener, false);
+assert.strictEqual(sessionState.hasNewTokenListener, false);
+assert.strictEqual(sessionState.hasOriginListener, false);
 assert.strictEqual(sessionState.isClosing, false);
 assert.strictEqual(sessionState.isGracefulClose, false);
 assert.strictEqual(sessionState.isSilentClose, false);
@@ -156,16 +173,19 @@ assert.strictEqual(sessionState.isHandshakeCompleted, false);
 assert.strictEqual(sessionState.isHandshakeConfirmed, false);
 assert.strictEqual(sessionState.isStreamOpenAllowed, false);
 assert.strictEqual(sessionState.isPrioritySupported, false);
+assert.strictEqual(sessionState.headersSupported, 0);
 assert.strictEqual(sessionState.isWrapped, false);
+assert.strictEqual(sessionState.maxDatagramSize, 0);
 assert.strictEqual(sessionState.lastDatagramId, 0n);
 
 assert.strictEqual(typeof streamState.toJSON(), 'object');
+assert.strictEqual(JSON.parse(streamState.toString()).resetCode, '0');
 assert.strictEqual(typeof sessionState.toJSON(), 'object');
 assert.strictEqual(typeof inspect(streamState), 'string');
 assert.strictEqual(typeof inspect(sessionState), 'string');
 
 const streamStats = new QuicStreamStats(kPrivateConstructor, new ArrayBuffer(1024));
-const sessionStats = new QuicSessionStats(kPrivateConstructor, new ArrayBuffer(1024));
+const sessionStats = new QuicConnectionStats(kPrivateConstructor, new ArrayBuffer(1024));
 assert.strictEqual(streamStats.createdAt, 0n);
 assert.strictEqual(streamStats.openedAt, 0n);
 assert.strictEqual(streamStats.receivedAt, 0n);
@@ -191,7 +211,7 @@ assert.strictEqual(typeof sessionStats.bidiInStreamCount, 'bigint');
 assert.strictEqual(typeof sessionStats.bidiOutStreamCount, 'bigint');
 assert.strictEqual(typeof sessionStats.uniInStreamCount, 'bigint');
 assert.strictEqual(typeof sessionStats.uniOutStreamCount, 'bigint');
-assert.strictEqual(typeof sessionStats.maxBytesInFlights, 'bigint');
+assert.strictEqual(typeof sessionStats.maxBytesInFlight, 'bigint');
 assert.strictEqual(typeof sessionStats.bytesInFlight, 'bigint');
 assert.strictEqual(typeof sessionStats.blockCount, 'bigint');
 assert.strictEqual(typeof sessionStats.cwnd, 'bigint');
@@ -200,10 +220,19 @@ assert.strictEqual(typeof sessionStats.minRtt, 'bigint');
 assert.strictEqual(typeof sessionStats.rttVar, 'bigint');
 assert.strictEqual(typeof sessionStats.smoothedRtt, 'bigint');
 assert.strictEqual(typeof sessionStats.ssthresh, 'bigint');
+assert.strictEqual(typeof sessionStats.pktSent, 'bigint');
+assert.strictEqual(typeof sessionStats.bytesSent, 'bigint');
+assert.strictEqual(typeof sessionStats.pktRecv, 'bigint');
+assert.strictEqual(typeof sessionStats.bytesRecv, 'bigint');
+assert.strictEqual(typeof sessionStats.pktLost, 'bigint');
+assert.strictEqual(typeof sessionStats.bytesLost, 'bigint');
+assert.strictEqual(typeof sessionStats.pingRecv, 'bigint');
+assert.strictEqual(typeof sessionStats.pktDiscarded, 'bigint');
 assert.strictEqual(typeof sessionStats.datagramsReceived, 'bigint');
 assert.strictEqual(typeof sessionStats.datagramsSent, 'bigint');
 assert.strictEqual(typeof sessionStats.datagramsAcknowledged, 'bigint');
 assert.strictEqual(typeof sessionStats.datagramsLost, 'bigint');
+assert.strictEqual(typeof sessionStats.streamsIdleTimedOut, 'bigint');
 assert.strictEqual(typeof sessionStats.toJSON(), 'object');
 assert.strictEqual(typeof inspect(sessionStats), 'string');
 streamStats[kFinishClose]();

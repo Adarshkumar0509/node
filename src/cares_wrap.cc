@@ -35,10 +35,14 @@
 #include "v8.h"
 
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
-#include <vector>
+#include <string>
+#include <string_view>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 #ifndef T_TLSA
 #define T_TLSA 52 /* TLSA certificate association */
@@ -98,20 +102,18 @@ void ares_poll_cb(uv_poll_t* watcher, int status, int events) {
   NodeAresTask* task = ContainerOf(&NodeAresTask::poll_watcher, watcher);
   ChannelWrap* channel = task->channel;
 
-  /* Reset the idle timer */
-  uv_timer_again(channel->timer_handle());
-
   if (status < 0) {
     /* An error happened. Just pretend that the socket is both readable and */
     /* writable. */
     ares_process_fd(channel->cares_channel(), task->sock, task->sock);
-    return;
+  } else {
+    /* Process DNS responses */
+    ares_process_fd(channel->cares_channel(),
+                    events & UV_READABLE ? task->sock : ARES_SOCKET_BAD,
+                    events & UV_WRITABLE ? task->sock : ARES_SOCKET_BAD);
   }
 
-  /* Process DNS responses */
-  ares_process_fd(channel->cares_channel(),
-                  events & UV_READABLE ? task->sock : ARES_SOCKET_BAD,
-                  events & UV_WRITABLE ? task->sock : ARES_SOCKET_BAD);
+  channel->RearmTimer();
 }
 
 
@@ -178,35 +180,88 @@ MaybeLocal<Array> HostentToNames(Environment* env, struct hostent* host) {
   return scope.Escape(Array::New(env->isolate(), names.data(), names.size()));
 }
 
-MaybeLocal<Array> HostentToNames(Environment* env,
-                                 struct hostent* host,
-                                 Local<Array> names) {
-  size_t offset = names->Length();
-
-  for (uint32_t i = 0; host->h_aliases[i] != nullptr; ++i) {
-    if (names
-            ->Set(env->context(),
-                  i + offset,
-                  OneByteString(env->isolate(), host->h_aliases[i]))
-            .IsNothing()) {
-      return {};
-    }
-  }
-
-  return names;
-}
-
 template <typename T>
 Local<Array> AddrTTLToArray(
     Environment* env,
     const T* addrttls,
     size_t naddrttls) {
-  MaybeStackBuffer<Local<Value>, 8> ttls(naddrttls);
+  MaybeStackBuffer<Value, 8> ttls(env->isolate(), naddrttls);
   for (size_t i = 0; i < naddrttls; i++) {
     ttls[i] = Integer::NewFromUnsigned(env->isolate(), addrttls[i].ttl);
   }
 
-  return Array::New(env->isolate(), ttls.out(), naddrttls);
+  return ttls.ToArray();
+}
+
+// Parse the CSV produced by ares_get_servers_csv() back into (ip, port)
+// pairs. Each entry is "ipv4:port" or "[ipv6]:port"; entries whose UDP and
+// TCP ports differ are emitted in the "dns://host:port?tcpport=..." URI form.
+// A trailing "%interface" is ignored.
+std::vector<std::pair<std::string, int>> ParseServersCsv(const char* csv) {
+  std::vector<std::pair<std::string, int>> servers;
+  if (csv == nullptr) return servers;
+
+  std::string_view all(csv);
+  size_t pos = 0;
+  while (pos <= all.size()) {
+    size_t comma = all.find(',', pos);
+    std::string_view entry = all.substr(
+        pos,
+        comma == std::string_view::npos ? std::string_view::npos : comma - pos);
+    pos = comma == std::string_view::npos ? all.size() + 1 : comma + 1;
+
+    // Drop a URI scheme prefix (only present when udp/tcp ports differ),
+    // a URI query string, and/or a trailing interface name.
+    size_t scheme = entry.find("://");
+    if (scheme != std::string_view::npos) entry = entry.substr(scheme + 3);
+    size_t query = entry.find('?');
+    if (query != std::string_view::npos) entry = entry.substr(0, query);
+    size_t iface = entry.find('%');
+    if (iface != std::string_view::npos) entry = entry.substr(0, iface);
+    if (entry.empty()) continue;
+
+    std::string host;
+    int port = 53;
+    std::string_view port_str;
+    if (entry.front() == '[') {
+      size_t close = entry.find(']');
+      if (close == std::string_view::npos) continue;
+      host = std::string(entry.substr(1, close - 1));
+      size_t colon = entry.find(':', close);
+      if (colon != std::string_view::npos) port_str = entry.substr(colon + 1);
+    } else {
+      size_t colon = entry.rfind(':');
+      if (colon != std::string_view::npos) {
+        host = std::string(entry.substr(0, colon));
+        port_str = entry.substr(colon + 1);
+      } else {
+        host = std::string(entry);
+      }
+    }
+    if (!port_str.empty()) {
+      std::string s(port_str);
+      port = static_cast<int>(strtol(s.c_str(), nullptr, 10));
+    }
+    servers.emplace_back(std::move(host), port);
+  }
+  return servers;
+}
+
+int GetAnswerCountForTTLBuffer(const unsigned char* buf, int len) {
+  static constexpr int kDNSAnswerCountOffset = 6;
+  static constexpr int kAresDefaultTTLBufferLength = 256;
+  if (len <= kDNSAnswerCountOffset + 1) {
+    return kAresDefaultTTLBufferLength;
+  }
+
+  const int answer_count = (static_cast<int>(buf[kDNSAnswerCountOffset]) << 8) |
+                           static_cast<int>(buf[kDNSAnswerCountOffset + 1]);
+  return answer_count == 0 ? 1 : answer_count;
+}
+
+template <typename T>
+std::vector<T> MakeAddrTTLBuffer(const unsigned char* buf, int len) {
+  return std::vector<T>(GetAnswerCountForTTLBuffer(buf, len));
 }
 
 Maybe<int> ParseGeneralReply(Environment* env,
@@ -217,132 +272,226 @@ Maybe<int> ParseGeneralReply(Environment* env,
                              void* addrttls = nullptr,
                              int* naddrttls = nullptr) {
   HandleScope handle_scope(env->isolate());
-  hostent* host;
 
-  int status;
+  ares_dns_record_t* dnsrec = nullptr;
+  int status = ares_dns_parse(buf, len, 0, &dnsrec);
+  if (status != ARES_SUCCESS) {
+    ares_dns_record_destroy(dnsrec);
+    return Just<int>(status);
+  }
+  DeleteFnPtr<ares_dns_record_t, ares_dns_record_destroy> free_me(dnsrec);
+
+  const size_t rr_count = ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER);
+
+  /* If it's `CNAME_OR_A`, a response that carries a CNAME record is reported
+   * as a CNAME; otherwise it is reported as an A record. */
+  if (*type == ns_t_cname_or_a) {
+    bool has_cname = false;
+    for (size_t i = 0; i < rr_count; i++) {
+      const ares_dns_rr_t* rr =
+          ares_dns_record_rr_get(dnsrec, ARES_SECTION_ANSWER, i);
+      if (ares_dns_rr_get_type(rr) == ARES_REC_TYPE_CNAME) {
+        has_cname = true;
+        break;
+      }
+    }
+    *type = has_cname ? ns_t_cname : ns_t_a;
+  }
+
+  const uint32_t offset = ret->Length();
+  uint32_t count = 0;
+
+  auto append_name = [&](ares_dns_rec_type_t rec_type,
+                         ares_dns_rr_key_t key) -> Maybe<bool> {
+    for (size_t i = 0; i < rr_count; i++) {
+      const ares_dns_rr_t* rr =
+          ares_dns_record_rr_get(dnsrec, ARES_SECTION_ANSWER, i);
+      if (ares_dns_rr_get_type(rr) != rec_type) continue;
+      const char* name = ares_dns_rr_get_str(rr, key);
+      if (name == nullptr) continue;
+      if (ret->Set(env->context(),
+                   offset + count++,
+                   OneByteString(env->isolate(), name))
+              .IsNothing()) {
+        return Nothing<bool>();
+      }
+    }
+    return Just(true);
+  };
+
   switch (*type) {
-    case ns_t_a:
     case ns_t_cname:
-    case ns_t_cname_or_a:
-      status = ares_parse_a_reply(buf,
-                                  len,
-                                  &host,
-                                  static_cast<ares_addrttl*>(addrttls),
-                                  naddrttls);
-      break;
-    case ns_t_aaaa:
-      status = ares_parse_aaaa_reply(buf,
-                                     len,
-                                     &host,
-                                     static_cast<ares_addr6ttl*>(addrttls),
-                                     naddrttls);
+      // A cname lookup always returns a single record in practice but we
+      // follow the common API here and return every CNAME target.
+      if (append_name(ARES_REC_TYPE_CNAME, ARES_RR_CNAME_CNAME).IsNothing()) {
+        return Nothing<int>();
+      }
       break;
     case ns_t_ns:
-      status = ares_parse_ns_reply(buf, len, &host);
+      if (append_name(ARES_REC_TYPE_NS, ARES_RR_NS_NSDNAME).IsNothing()) {
+        return Nothing<int>();
+      }
       break;
     case ns_t_ptr:
-      status = ares_parse_ptr_reply(buf, len, nullptr, 0, AF_INET, &host);
+      if (append_name(ARES_REC_TYPE_PTR, ARES_RR_PTR_DNAME).IsNothing()) {
+        return Nothing<int>();
+      }
       break;
+    case ns_t_a: {
+      auto* ttls = static_cast<ares_addrttl*>(addrttls);
+      const int max = naddrttls != nullptr ? *naddrttls : 0;
+      char ip[INET6_ADDRSTRLEN];
+      for (size_t i = 0; i < rr_count; i++) {
+        const ares_dns_rr_t* rr =
+            ares_dns_record_rr_get(dnsrec, ARES_SECTION_ANSWER, i);
+        if (ares_dns_rr_get_type(rr) != ARES_REC_TYPE_A) continue;
+        if (ttls != nullptr && static_cast<int>(count) >= max) break;
+        const struct in_addr* addr = ares_dns_rr_get_addr(rr, ARES_RR_A_ADDR);
+        if (addr == nullptr) continue;
+        uv_inet_ntop(AF_INET, addr, ip, sizeof(ip));
+        if (ttls != nullptr) {
+          ttls[count].ipaddr = *addr;
+          ttls[count].ttl = ares_dns_rr_get_ttl(rr);
+        }
+        if (ret->Set(env->context(),
+                     offset + count++,
+                     OneByteString(env->isolate(), ip))
+                .IsNothing()) {
+          return Nothing<int>();
+        }
+      }
+      if (naddrttls != nullptr) *naddrttls = count;
+      break;
+    }
+    case ns_t_aaaa: {
+      auto* ttls = static_cast<ares_addr6ttl*>(addrttls);
+      const int max = naddrttls != nullptr ? *naddrttls : 0;
+      char ip[INET6_ADDRSTRLEN];
+      for (size_t i = 0; i < rr_count; i++) {
+        const ares_dns_rr_t* rr =
+            ares_dns_record_rr_get(dnsrec, ARES_SECTION_ANSWER, i);
+        if (ares_dns_rr_get_type(rr) != ARES_REC_TYPE_AAAA) continue;
+        if (ttls != nullptr && static_cast<int>(count) >= max) break;
+        const struct ares_in6_addr* addr =
+            ares_dns_rr_get_addr6(rr, ARES_RR_AAAA_ADDR);
+        if (addr == nullptr) continue;
+        uv_inet_ntop(AF_INET6, addr, ip, sizeof(ip));
+        if (ttls != nullptr) {
+          ttls[count].ip6addr = *addr;
+          ttls[count].ttl = ares_dns_rr_get_ttl(rr);
+        }
+        if (ret->Set(env->context(),
+                     offset + count++,
+                     OneByteString(env->isolate(), ip))
+                .IsNothing()) {
+          return Nothing<int>();
+        }
+      }
+      if (naddrttls != nullptr) *naddrttls = count;
+      break;
+    }
     default:
       UNREACHABLE("Bad NS type");
   }
 
-  if (status != ARES_SUCCESS) return Just<int>(status);
-
-  CHECK_NOT_NULL(host);
-  HostEntPointer ptr(host);
-
-  /* If it's `CNAME`, return the CNAME value;
-   * And if it's `CNAME_OR_A` and it has value in `h_name` and `h_aliases[0]`,
-   * we consider it's a CNAME record, otherwise we consider it's an A record. */
-  if ((*type == ns_t_cname_or_a && ptr->h_name && ptr->h_aliases[0]) ||
-      *type == ns_t_cname) {
-    // A cname lookup always returns a single record but we follow the
-    // common API here.
-    *type = ns_t_cname;
-    if (ret->Set(env->context(),
-                 ret->Length(),
-                 OneByteString(env->isolate(), ptr->h_name))
-            .IsNothing()) {
-      return Nothing<int>();
-    }
-    return Just<int>(ARES_SUCCESS);
-  }
-
-  if (*type == ns_t_cname_or_a)
-    *type = ns_t_a;
-
-  if (*type == ns_t_ns) {
-    if (HostentToNames(env, ptr.get(), ret).IsEmpty()) {
-      return Nothing<int>();
-    }
-  } else if (*type == ns_t_ptr) {
-    uint32_t offset = ret->Length();
-    for (uint32_t i = 0; ptr->h_aliases[i] != nullptr; i++) {
-      auto alias = OneByteString(env->isolate(), ptr->h_aliases[i]);
-      if (ret->Set(env->context(), i + offset, alias).IsNothing()) {
-        return Nothing<int>();
-      }
-    }
-  } else {
-    uint32_t offset = ret->Length();
-    char ip[INET6_ADDRSTRLEN];
-    for (uint32_t i = 0; ptr->h_addr_list[i] != nullptr; ++i) {
-      uv_inet_ntop(ptr->h_addrtype, ptr->h_addr_list[i], ip, sizeof(ip));
-      auto address = OneByteString(env->isolate(), ip);
-      if (ret->Set(env->context(), i + offset, address).IsNothing()) {
-        return Nothing<int>();
-      }
-    }
-  }
-
+  // Preserve the behavior of the previous ares_parse_*_reply() helpers, which
+  // reported an empty answer section as ARES_ENODATA.
+  if (count == 0) return Just<int>(ARES_ENODATA);
   return Just<int>(ARES_SUCCESS);
 }
+
+// Returns the per-isolate dictionary template for a record type, creating and
+// caching it on first use.
+template <size_t N>
+Local<DictionaryTemplate> GetRecordTemplate(
+    Environment* env,
+    Local<DictionaryTemplate> (Environment::*getter)() const,
+    void (Environment::*setter)(Local<DictionaryTemplate>),
+    const std::string_view (&names)[N]) {
+  Local<DictionaryTemplate> tmpl = (env->*getter)();
+  if (tmpl.IsEmpty()) {
+    tmpl = DictionaryTemplate::New(env->isolate(), names);
+    (env->*setter)(tmpl);
+  }
+  return tmpl;
+}
+
+// Parses a DNS reply and calls `fn(rr, index)` for each answer record of the
+// given type, where `index` is the record's position in the answer section.
+// `fn` returns false if a JS exception is pending. Returns the parse status,
+// ARES_ENODATA if no answer has the requested type and `allow_empty` is false,
+// or Nothing if `fn` failed.
+template <typename Fn>
+Maybe<int> ForEachAnswer(const unsigned char* buf,
+                         int len,
+                         ares_dns_rec_type_t type,
+                         Fn&& fn,
+                         bool allow_empty = false) {
+  ares_dns_record_t* dnsrec = nullptr;
+  int status = ares_dns_parse(buf, len, 0, &dnsrec);
+  if (status != ARES_SUCCESS) {
+    ares_dns_record_destroy(dnsrec);
+    return Just<int>(status);
+  }
+  DeleteFnPtr<ares_dns_record_t, ares_dns_record_destroy> free_me(dnsrec);
+
+  const size_t rr_count = ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER);
+  bool found = false;
+  for (size_t i = 0; i < rr_count; i++) {
+    const ares_dns_rr_t* rr =
+        ares_dns_record_rr_get(dnsrec, ARES_SECTION_ANSWER, i);
+    if (ares_dns_rr_get_type(rr) != type) continue;
+    found = true;
+    if (!fn(rr, i)) return Nothing<int>();
+  }
+
+  if (!found && !allow_empty) return Just<int>(ARES_ENODATA);
+  return Just<int>(ARES_SUCCESS);
+}
+
+// Creates a record object from `tmpl` and `values` and appends it to `ret` at
+// `index`. Returns false if a JS exception is pending.
+template <size_t N>
+bool AppendRecord(Environment* env,
+                  Local<DictionaryTemplate> tmpl,
+                  MaybeLocal<Value> (&values)[N],
+                  Local<Array> ret,
+                  uint32_t index) {
+  Local<Object> record;
+  return NewDictionaryInstance(env->context(), tmpl, values).ToLocal(&record) &&
+         ret->Set(env->context(), index, record).IsJust();
+}
+
 Maybe<int> ParseMxReply(Environment* env,
                         const unsigned char* buf,
                         int len,
                         Local<Array> ret,
                         bool need_type = false) {
   HandleScope handle_scope(env->isolate());
-
-  auto tmpl = env->mx_record_template();
-  if (tmpl.IsEmpty()) {
-    static constexpr std::string_view names[] = {
-        "exchange",
-        "priority",
-        "type",
-    };
-    tmpl = DictionaryTemplate::New(env->isolate(), names);
-    env->set_mx_record_template(tmpl);
-  }
-
-  struct ares_mx_reply* mx_start;
-  int status = ares_parse_mx_reply(buf, len, &mx_start);
-  if (status != ARES_SUCCESS) return Just<int>(status);
-
-  DeleteFnPtr<void, ares_free_data> free_me(mx_start);
-
-  uint32_t offset = ret->Length();
-  ares_mx_reply* current = mx_start;
-
-  MaybeLocal<Value> values[] = {
-      Undefined(env->isolate()),  // exchange
-      Undefined(env->isolate()),  // priority
-      Undefined(env->isolate()),  // type
+  static constexpr std::string_view names[] = {
+      "exchange",
+      "priority",
+      "type",
   };
+  auto tmpl = GetRecordTemplate(env,
+                                &Environment::mx_record_template,
+                                &Environment::set_mx_record_template,
+                                names);
 
-  for (uint32_t i = 0; current != nullptr; ++i, current = current->next) {
-    values[0] = OneByteString(env->isolate(), current->host);
-    values[1] = Integer::New(env->isolate(), current->priority);
-    values[2] = env->dns_mx_string();
-    Local<Value> record;
-    if (!NewDictionaryInstance(env->context(), tmpl, values).ToLocal(&record) ||
-        ret->Set(env->context(), i + offset, record).IsNothing()) {
-      return Nothing<int>();
-    }
-  }
-
-  return Just<int>(ARES_SUCCESS);
+  const uint32_t offset = ret->Length();
+  uint32_t count = 0;
+  return ForEachAnswer(
+      buf, len, ARES_REC_TYPE_MX, [&](const ares_dns_rr_t* rr, size_t) {
+        const char* exchange = ares_dns_rr_get_str(rr, ARES_RR_MX_EXCHANGE);
+        unsigned short priority =  // NOLINT(runtime/int)
+            ares_dns_rr_get_u16(rr, ARES_RR_MX_PREFERENCE);
+        MaybeLocal<Value> values[] = {
+            OneByteString(env->isolate(), exchange),
+            Integer::New(env->isolate(), priority),
+            env->dns_mx_string(),
+        };
+        return AppendRecord(env, tmpl, values, ret, offset + count++);
+      });
 }
 
 Maybe<int> ParseCaaReply(Environment* env,
@@ -351,125 +500,89 @@ Maybe<int> ParseCaaReply(Environment* env,
                          Local<Array> ret,
                          bool need_type = false) {
   HandleScope handle_scope(env->isolate());
-
-  auto tmpl = env->caa_record_template();
-  if (tmpl.IsEmpty()) {
-    static constexpr std::string_view names[] = {
-        "critical",
-        "type",
-    };
-    tmpl = DictionaryTemplate::New(env->isolate(), names);
-    env->set_caa_record_template(tmpl);
-  }
-
-  struct ares_caa_reply* caa_start;
-  int status = ares_parse_caa_reply(buf, len, &caa_start);
-  if (status != ARES_SUCCESS) return Just<int>(status);
-  DeleteFnPtr<void, ares_free_data> free_me(caa_start);
-
-  MaybeLocal<Value> values[] = {
-      Undefined(env->isolate()),  // critical
-      Undefined(env->isolate()),  // type
+  static constexpr std::string_view names[] = {
+      "critical",
+      "type",
   };
+  auto tmpl = GetRecordTemplate(env,
+                                &Environment::caa_record_template,
+                                &Environment::set_caa_record_template,
+                                names);
 
-  uint32_t offset = ret->Length();
-  ares_caa_reply* current = caa_start;
-  for (uint32_t i = 0; current != nullptr; ++i, current = current->next) {
-    values[0] = Integer::New(env->isolate(), current->critical);
-    values[1] = env->dns_caa_string();
-    Local<Object> caa_record;
-    if (!NewDictionaryInstance(env->context(), tmpl, values)
-             .ToLocal(&caa_record)) {
-      return Nothing<int>();
-    }
+  const uint32_t offset = ret->Length();
+  uint32_t count = 0;
+  return ForEachAnswer(
+      buf, len, ARES_REC_TYPE_CAA, [&](const ares_dns_rr_t* rr, size_t) {
+        unsigned char critical = ares_dns_rr_get_u8(rr, ARES_RR_CAA_CRITICAL);
+        MaybeLocal<Value> values[] = {
+            Integer::New(env->isolate(), critical),
+            env->dns_caa_string(),
+        };
+        Local<Object> caa_record;
+        if (!NewDictionaryInstance(env->context(), tmpl, values)
+                 .ToLocal(&caa_record)) {
+          return false;
+        }
 
-    // This additional property is not part of the template as it is
-    // variable based on the record.
-    if (caa_record
-            ->Set(env->context(),
-                  OneByteString(env->isolate(), current->property),
-                  OneByteString(env->isolate(), current->value))
-            .IsNothing()) {
-      return Nothing<int>();
-    }
+        const char* tag = ares_dns_rr_get_str(rr, ARES_RR_CAA_TAG);
+        size_t value_len = 0;
+        const unsigned char* value =
+            ares_dns_rr_get_bin(rr, ARES_RR_CAA_VALUE, &value_len);
 
-    if (ret->Set(env->context(), i + offset, caa_record).IsNothing()) {
-      return Nothing<int>();
-    }
-  }
-
-  return Just<int>(ARES_SUCCESS);
+        // This additional property is not part of the template as it is
+        // variable based on the record.
+        return caa_record
+                   ->Set(env->context(),
+                         OneByteString(env->isolate(), tag),
+                         OneByteString(env->isolate(), value, value_len))
+                   .IsJust() &&
+               ret->Set(env->context(), offset + count++, caa_record).IsJust();
+      });
 }
 
 Maybe<int> ParseTlsaReply(Environment* env,
                           unsigned char* buf,
                           int len,
                           Local<Array> ret) {
-  EscapableHandleScope handle_scope(env->isolate());
-
-  auto tmpl = env->tlsa_record_template();
-  if (tmpl.IsEmpty()) {
-    static constexpr std::string_view names[] = {
-        "certUsage",
-        "selector",
-        "match",
-        "data",
-    };
-    tmpl = DictionaryTemplate::New(env->isolate(), names);
-    env->set_tlsa_record_template(tmpl);
-  }
-
-  ares_dns_record_t* dnsrec = nullptr;
-
-  int status = ares_dns_parse(buf, len, 0, &dnsrec);
-  if (status != ARES_SUCCESS) {
-    ares_dns_record_destroy(dnsrec);
-    return Just<int>(status);
-  }
-
-  DeleteFnPtr<ares_dns_record_t, ares_dns_record_destroy> free_me(dnsrec);
-
-  uint32_t offset = ret->Length();
-  size_t rr_count = ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER);
-
-  MaybeLocal<Value> values[] = {
-      Undefined(env->isolate()),  // certUsage
-      Undefined(env->isolate()),  // selector
-      Undefined(env->isolate()),  // match
-      Undefined(env->isolate()),  // data
+  HandleScope handle_scope(env->isolate());
+  static constexpr std::string_view names[] = {
+      "certUsage",
+      "selector",
+      "match",
+      "data",
   };
+  auto tmpl = GetRecordTemplate(env,
+                                &Environment::tlsa_record_template,
+                                &Environment::set_tlsa_record_template,
+                                names);
 
-  for (size_t i = 0; i < rr_count; i++) {
-    const ares_dns_rr_t* rr =
-        ares_dns_record_rr_get(dnsrec, ARES_SECTION_ANSWER, i);
+  const uint32_t offset = ret->Length();
+  return ForEachAnswer(
+      buf,
+      len,
+      ARES_REC_TYPE_TLSA,
+      [&](const ares_dns_rr_t* rr, size_t i) {
+        unsigned char certusage =
+            ares_dns_rr_get_u8(rr, ARES_RR_TLSA_CERT_USAGE);
+        unsigned char selector = ares_dns_rr_get_u8(rr, ARES_RR_TLSA_SELECTOR);
+        unsigned char match = ares_dns_rr_get_u8(rr, ARES_RR_TLSA_MATCH);
+        size_t data_len;
+        const unsigned char* data =
+            ares_dns_rr_get_bin(rr, ARES_RR_TLSA_DATA, &data_len);
+        if (!data || data_len == 0) return true;
 
-    if (ares_dns_rr_get_type(rr) != ARES_REC_TYPE_TLSA) continue;
+        Local<ArrayBuffer> data_ab = ArrayBuffer::New(env->isolate(), data_len);
+        memcpy(data_ab->Data(), data, data_len);
 
-    unsigned char certusage = ares_dns_rr_get_u8(rr, ARES_RR_TLSA_CERT_USAGE);
-    unsigned char selector = ares_dns_rr_get_u8(rr, ARES_RR_TLSA_SELECTOR);
-    unsigned char match = ares_dns_rr_get_u8(rr, ARES_RR_TLSA_MATCH);
-    size_t data_len;
-    const unsigned char* data =
-        ares_dns_rr_get_bin(rr, ARES_RR_TLSA_DATA, &data_len);
-    if (!data || data_len == 0) continue;
-
-    Local<ArrayBuffer> data_ab = ArrayBuffer::New(env->isolate(), data_len);
-    memcpy(data_ab->Data(), data, data_len);
-
-    values[0] = Integer::NewFromUnsigned(env->isolate(), certusage);
-    values[1] = Integer::NewFromUnsigned(env->isolate(), selector);
-    values[2] = Integer::NewFromUnsigned(env->isolate(), match);
-    values[3] = data_ab;
-
-    Local<Object> tlsa_rec;
-    if (!NewDictionaryInstance(env->context(), tmpl, values)
-             .ToLocal(&tlsa_rec) ||
-        ret->Set(env->context(), offset + i, tlsa_rec).IsNothing()) {
-      return Nothing<int>();
-    }
-  }
-
-  return Just<int>(ARES_SUCCESS);
+        MaybeLocal<Value> values[] = {
+            Integer::NewFromUnsigned(env->isolate(), certusage),
+            Integer::NewFromUnsigned(env->isolate(), selector),
+            Integer::NewFromUnsigned(env->isolate(), match),
+            data_ab,
+        };
+        return AppendRecord(env, tmpl, values, ret, offset + i);
+      },
+      /* allow_empty */ true);
 }
 
 Maybe<int> ParseTxtReply(Environment* env,
@@ -478,83 +591,39 @@ Maybe<int> ParseTxtReply(Environment* env,
                          Local<Array> ret,
                          bool need_type = false) {
   HandleScope handle_scope(env->isolate());
-
-  auto tmpl = env->txt_record_template();
-  if (tmpl.IsEmpty()) {
-    static constexpr std::string_view names[] = {
-        "entries",
-        "type",
-    };
-    tmpl = DictionaryTemplate::New(env->isolate(), names);
-    env->set_txt_record_template(tmpl);
-  }
-
-  struct ares_txt_ext* txt_out;
-
-  int status = ares_parse_txt_reply_ext(buf, len, &txt_out);
-  if (status != ARES_SUCCESS) return Just<int>(status);
-  DeleteFnPtr<void, ares_free_data> free_me(txt_out);
-
-  Local<Array> txt_chunk;
-  LocalVector<Value> chunks(env->isolate());
-
-  struct ares_txt_ext* current = txt_out;
-  uint32_t i = 0;
-  uint32_t offset = ret->Length();
-
-  MaybeLocal<Value> values[] = {
-      Undefined(env->isolate()),  // entries
-      Undefined(env->isolate()),  // type
+  static constexpr std::string_view names[] = {
+      "entries",
+      "type",
   };
+  auto tmpl = GetRecordTemplate(env,
+                                &Environment::txt_record_template,
+                                &Environment::set_txt_record_template,
+                                names);
 
-  for (; current != nullptr; current = current->next) {
-    Local<String> txt =
-        OneByteString(env->isolate(), current->txt, current->length);
-
-    // New record found - write out the current chunk
-    if (current->record_start) {
-      if (!chunks.empty()) {
-        auto txt_chunk =
-            Array::New(env->isolate(), chunks.data(), chunks.size());
-        chunks.clear();
-        if (need_type) {
-          values[0] = txt_chunk;
-          values[1] = env->dns_txt_string();
-          Local<Object> elem;
-          if (!NewDictionaryInstance(env->context(), tmpl, values)
-                   .ToLocal(&elem) ||
-              ret->Set(env->context(), offset + i++, elem).IsNothing()) {
-            return Nothing<int>();
-          }
-        } else if (ret->Set(env->context(), offset + i++, txt_chunk)
-                       .IsNothing()) {
-          return Nothing<int>();
+  const uint32_t offset = ret->Length();
+  uint32_t count = 0;
+  return ForEachAnswer(
+      buf, len, ARES_REC_TYPE_TXT, [&](const ares_dns_rr_t* rr, size_t) {
+        // Each TXT record is a chunk consisting of one or more
+        // character-strings.
+        LocalVector<Value> chunks(env->isolate());
+        size_t str_count = ares_dns_rr_get_abin_cnt(rr, ARES_RR_TXT_DATA);
+        chunks.reserve(str_count);
+        for (size_t j = 0; j < str_count; j++) {
+          size_t str_len = 0;
+          const unsigned char* str =
+              ares_dns_rr_get_abin(rr, ARES_RR_TXT_DATA, j, &str_len);
+          chunks.push_back(OneByteString(env->isolate(), str, str_len));
         }
-      }
 
-      txt_chunk = Array::New(env->isolate());
-    }
-
-    chunks.push_back(txt);
-  }
-
-  // Push last chunk if it isn't empty
-  if (!chunks.empty()) {
-    txt_chunk = Array::New(env->isolate(), chunks.data(), chunks.size());
-    if (need_type) {
-      values[0] = txt_chunk;
-      values[1] = env->dns_txt_string();
-      Local<Object> elem;
-      if (!NewDictionaryInstance(env->context(), tmpl, values).ToLocal(&elem) ||
-          ret->Set(env->context(), offset + i, elem).IsNothing()) {
-        return Nothing<int>();
-      }
-    } else if (ret->Set(env->context(), offset + i, txt_chunk).IsNothing()) {
-      return Nothing<int>();
-    }
-  }
-
-  return Just<int>(ARES_SUCCESS);
+        Local<Array> txt_chunk =
+            Array::New(env->isolate(), chunks.data(), chunks.size());
+        if (need_type) {
+          MaybeLocal<Value> values[] = {txt_chunk, env->dns_txt_string()};
+          return AppendRecord(env, tmpl, values, ret, offset + count++);
+        }
+        return ret->Set(env->context(), offset + count++, txt_chunk).IsJust();
+      });
 }
 
 Maybe<int> ParseSrvReply(Environment* env,
@@ -563,51 +632,35 @@ Maybe<int> ParseSrvReply(Environment* env,
                          Local<Array> ret,
                          bool need_type = false) {
   HandleScope handle_scope(env->isolate());
-
-  auto tmpl = env->srv_record_template();
-  if (tmpl.IsEmpty()) {
-    static constexpr std::string_view names[] = {
-        "name",
-        "port",
-        "priority",
-        "weight",
-        "type",
-    };
-    tmpl = DictionaryTemplate::New(env->isolate(), names);
-    env->set_srv_record_template(tmpl);
-  }
-
-  struct ares_srv_reply* srv_start;
-  int status = ares_parse_srv_reply(buf, len, &srv_start);
-  if (status != ARES_SUCCESS) return Just<int>(status);
-  DeleteFnPtr<void, ares_free_data> free_me(srv_start);
-
-  MaybeLocal<Value> values[] = {
-      Undefined(env->isolate()),  // name
-      Undefined(env->isolate()),  // port
-      Undefined(env->isolate()),  // priority
-      Undefined(env->isolate()),  // weight
-      Undefined(env->isolate()),  // type
+  static constexpr std::string_view names[] = {
+      "name",
+      "port",
+      "priority",
+      "weight",
+      "type",
   };
+  auto tmpl = GetRecordTemplate(env,
+                                &Environment::srv_record_template,
+                                &Environment::set_srv_record_template,
+                                names);
 
-  ares_srv_reply* current = srv_start;
-  int offset = ret->Length();
-  for (uint32_t i = 0; current != nullptr; ++i, current = current->next) {
-    values[0] = OneByteString(env->isolate(), current->host);
-    values[1] = Integer::New(env->isolate(), current->port);
-    values[2] = Integer::New(env->isolate(), current->priority);
-    values[3] = Integer::New(env->isolate(), current->weight);
-    values[4] = env->dns_srv_string();
-
-    Local<Object> srv_record;
-    if (!NewDictionaryInstance(env->context(), tmpl, values)
-             .ToLocal(&srv_record) ||
-        ret->Set(env->context(), i + offset, srv_record).IsNothing()) {
-      return Nothing<int>();
-    }
-  }
-
-  return Just<int>(ARES_SUCCESS);
+  const uint32_t offset = ret->Length();
+  uint32_t count = 0;
+  return ForEachAnswer(
+      buf, len, ARES_REC_TYPE_SRV, [&](const ares_dns_rr_t* rr, size_t) {
+        const char* target = ares_dns_rr_get_str(rr, ARES_RR_SRV_TARGET);
+        MaybeLocal<Value> values[] = {
+            OneByteString(env->isolate(), target),
+            Integer::New(env->isolate(),
+                         ares_dns_rr_get_u16(rr, ARES_RR_SRV_PORT)),
+            Integer::New(env->isolate(),
+                         ares_dns_rr_get_u16(rr, ARES_RR_SRV_PRIORITY)),
+            Integer::New(env->isolate(),
+                         ares_dns_rr_get_u16(rr, ARES_RR_SRV_WEIGHT)),
+            env->dns_srv_string(),
+        };
+        return AppendRecord(env, tmpl, values, ret, offset + count++);
+      });
 }
 
 Maybe<int> ParseNaptrReply(Environment* env,
@@ -616,78 +669,59 @@ Maybe<int> ParseNaptrReply(Environment* env,
                            Local<Array> ret,
                            bool need_type = false) {
   HandleScope handle_scope(env->isolate());
-
-  auto tmpl = env->naptr_record_template();
-  if (tmpl.IsEmpty()) {
-    static constexpr std::string_view names[] = {
-        "flags",
-        "service",
-        "regexp",
-        "replacement",
-        "order",
-        "preference",
-        "type",
-    };
-    tmpl = DictionaryTemplate::New(env->isolate(), names);
-    env->set_naptr_record_template(tmpl);
-  }
-
-  ares_naptr_reply* naptr_start;
-  int status = ares_parse_naptr_reply(buf, len, &naptr_start);
-  if (status != ARES_SUCCESS) return Just<int>(status);
-  DeleteFnPtr<void, ares_free_data> free_me(naptr_start);
-
-  MaybeLocal<Value> values[] = {
-      Undefined(env->isolate()),  // flags
-      Undefined(env->isolate()),  // service
-      Undefined(env->isolate()),  // regexp
-      Undefined(env->isolate()),  // replacement
-      Undefined(env->isolate()),  // order
-      Undefined(env->isolate()),  // preference
-      Undefined(env->isolate()),  // type
+  static constexpr std::string_view names[] = {
+      "flags",
+      "service",
+      "regexp",
+      "replacement",
+      "order",
+      "preference",
+      "type",
   };
+  auto tmpl = GetRecordTemplate(env,
+                                &Environment::naptr_record_template,
+                                &Environment::set_naptr_record_template,
+                                names);
 
-  ares_naptr_reply* current = naptr_start;
-  int offset = ret->Length();
-  for (uint32_t i = 0; current != nullptr; ++i, current = current->next) {
-    values[0] = OneByteString(env->isolate(), current->flags);
-    values[1] = OneByteString(env->isolate(), current->service);
-    values[2] = OneByteString(env->isolate(), current->regexp);
-    values[3] = OneByteString(env->isolate(), current->replacement);
-    values[4] = Integer::New(env->isolate(), current->order);
-    values[5] = Integer::New(env->isolate(), current->preference);
-    if (need_type) {
-      values[6] = env->dns_naptr_string();
-    }
-
-    Local<Object> naptr_record;
-    if (!NewDictionaryInstance(env->context(), tmpl, values)
-             .ToLocal(&naptr_record) ||
-        ret->Set(env->context(), i + offset, naptr_record).IsNothing()) {
-      return Nothing<int>();
-    }
-  }
-
-  return Just<int>(ARES_SUCCESS);
+  const uint32_t offset = ret->Length();
+  uint32_t count = 0;
+  return ForEachAnswer(
+      buf, len, ARES_REC_TYPE_NAPTR, [&](const ares_dns_rr_t* rr, size_t) {
+        MaybeLocal<Value> values[] = {
+            OneByteString(env->isolate(),
+                          ares_dns_rr_get_str(rr, ARES_RR_NAPTR_FLAGS)),
+            OneByteString(env->isolate(),
+                          ares_dns_rr_get_str(rr, ARES_RR_NAPTR_SERVICES)),
+            OneByteString(env->isolate(),
+                          ares_dns_rr_get_str(rr, ARES_RR_NAPTR_REGEXP)),
+            OneByteString(env->isolate(),
+                          ares_dns_rr_get_str(rr, ARES_RR_NAPTR_REPLACEMENT)),
+            Integer::New(env->isolate(),
+                         ares_dns_rr_get_u16(rr, ARES_RR_NAPTR_ORDER)),
+            Integer::New(env->isolate(),
+                         ares_dns_rr_get_u16(rr, ARES_RR_NAPTR_PREFERENCE)),
+            need_type ? MaybeLocal<Value>(env->dns_naptr_string())
+                      : MaybeLocal<Value>(Undefined(env->isolate())),
+        };
+        return AppendRecord(env, tmpl, values, ret, offset + count++);
+      });
 }
 
 Local<DictionaryTemplate> getSoaRecordTemplate(Environment* env) {
-  auto tmpl = env->soa_record_template();
-  if (tmpl.IsEmpty()) {
-    static constexpr std::string_view names[] = {
-        "nsname",
-        "hostmaster",
-        "serial",
-        "refresh",
-        "retry",
-        "expire",
-        "minttl",
-        "type",
-    };
-    tmpl = DictionaryTemplate::New(env->isolate(), names);
-    env->set_soa_record_template(tmpl);
-  }
-  return tmpl;
+  static constexpr std::string_view names[] = {
+      "nsname",
+      "hostmaster",
+      "serial",
+      "refresh",
+      "retry",
+      "expire",
+      "minttl",
+      "type",
+  };
+  return GetRecordTemplate(env,
+                           &Environment::soa_record_template,
+                           &Environment::set_soa_record_template,
+                           names);
 }
 
 Maybe<int> ParseSoaReply(Environment* env,
@@ -856,12 +890,13 @@ GetNameInfoReqWrap::GetNameInfoReqWrap(
     Local<Object> req_wrap_obj)
     : ReqWrap(env, req_wrap_obj, AsyncWrap::PROVIDER_GETNAMEINFOREQWRAP) {}
 
-/* This is called once per second by loop->timer. It is used to constantly */
-/* call back into c-ares for possibly processing timeouts. */
+// Lets c-ares expire the queries whose deadline has passed, then schedules
+// the next call.
 void ChannelWrap::AresTimeout(uv_timer_t* handle) {
   ChannelWrap* channel = static_cast<ChannelWrap*>(handle->data);
   CHECK_EQ(channel->timer_handle(), handle);
   ares_process_fd(channel->cares_channel(), ARES_SOCKET_BAD, ARES_SOCKET_BAD);
+  channel->RearmTimer();
 }
 
 
@@ -871,7 +906,7 @@ void NodeAresTask::MemoryInfo(MemoryTracker* tracker) const {
 
 /* Allocates and returns a new NodeAresTask */
 NodeAresTask* NodeAresTask::Create(ChannelWrap* channel, ares_socket_t sock) {
-  auto task = new NodeAresTask();
+  auto task = std::make_unique<NodeAresTask>();
 
   task->channel = channel;
   task->sock = sock;
@@ -879,11 +914,10 @@ NodeAresTask* NodeAresTask::Create(ChannelWrap* channel, ares_socket_t sock) {
   if (uv_poll_init_socket(channel->env()->event_loop(),
                           &task->poll_watcher, sock) < 0) {
     /* This should never happen. */
-    delete task;
     return nullptr;
   }
 
-  return task;
+  return task.release();
 }
 
 void ChannelWrap::Setup() {
@@ -895,6 +929,8 @@ void ChannelWrap::Setup() {
   options.timeout = timeout_;
   options.tries = tries_;
   options.qcache_max_ttl = 0;
+  // Resolver APIs always perform DNS queries and must not consult hosts files.
+  options.lookups = const_cast<char*>("b");
 
   int r;
   if (!library_inited_) {
@@ -908,7 +944,7 @@ void ChannelWrap::Setup() {
 
   /* We do the call to ares_init_option for caller. */
   int optmask = ARES_OPT_FLAGS | ARES_OPT_TIMEOUTMS | ARES_OPT_SOCK_STATE_CB |
-                ARES_OPT_TRIES | ARES_OPT_QUERY_CACHE;
+                ARES_OPT_TRIES | ARES_OPT_QUERY_CACHE | ARES_OPT_LOOKUPS;
 
   if (max_timeout_ > 0) {
     options.maxtimeout = max_timeout_;
@@ -936,7 +972,28 @@ void ChannelWrap::StartTimer() {
   }
   int timeout = timeout_;
   if (timeout <= 0 || timeout > 1000) timeout = 1000;
-  uv_timer_start(timer_handle_, AresTimeout, timeout, timeout);
+  uv_update_time(env()->event_loop());
+  // This is called earlier than ares_calc_query_timeout, usually by a few tens
+  // of microseconds but could be longer. An additional allowance of 1 ms helps
+  // reduce the chance of missing a timeout.
+  uv_timer_start(timer_handle_, AresTimeout, timeout + 1, timeout);
+}
+
+// Schedules the next AresTimeout for the earliest query deadline, capped at the
+// regular interval. c-ares keeps that deadline on its own clock, not libuv's.
+void ChannelWrap::RearmTimer() {
+  // There is no timer while c-ares has no open socket.
+  if (timer_handle_ == nullptr) return;
+  uint64_t interval = uv_timer_get_repeat(timer_handle_);
+  timeval max_tv;
+  max_tv.tv_sec = static_cast<decltype(max_tv.tv_sec)>(interval / 1000);
+  max_tv.tv_usec =
+      static_cast<decltype(max_tv.tv_usec)>(interval % 1000 * 1000);
+  timeval tv;
+  timeval* next = ares_timeout(channel_, &max_tv, &tv);
+  uint64_t ms = static_cast<uint64_t>(next->tv_sec) * 1000 +
+                (static_cast<uint64_t>(next->tv_usec) + 999) / 1000;
+  uv_timer_start(timer_handle_, AresTimeout, ms, interval);
 }
 
 void ChannelWrap::CloseTimer() {
@@ -979,30 +1036,27 @@ void ChannelWrap::EnsureServers() {
     return;
   }
 
-  ares_addr_port_node* servers = nullptr;
+  char* csv = ares_get_servers_csv(channel_);
+  auto cleanup = OnScopeLeave([&]() { ares_free_string(csv); });
+  std::vector<std::pair<std::string, int>> servers = ParseServersCsv(csv);
 
-  ares_get_servers_ports(channel_, &servers);
+  /* if no server, ignore */
+  if (servers.empty()) return;
 
-  /* if no server or multi-servers, ignore */
-  if (servers == nullptr) return;
-  if (servers->next != nullptr) {
-    ares_free_data(servers);
+  /* if multi-servers, mark as non-default and ignore */
+  if (servers.size() > 1) {
     is_servers_default_ = false;
     return;
   }
 
-  /* if the only server is not 127.0.0.1, ignore */
-  if (servers[0].family != AF_INET ||
-      servers[0].addr.addr4.s_addr != htonl(INADDR_LOOPBACK) ||
-      servers[0].tcp_port != 0 ||
-      servers[0].udp_port != 0) {
-    ares_free_data(servers);
+  /* Check if the only server is a loopback address (IPv4 127.0.0.1 or IPv6
+   * ::1). Newer c-ares versions may set tcp_port/udp_port to 53 instead of 0,
+   * so we no longer check port values. */
+  const std::string& host = servers[0].first;
+  if (host != "127.0.0.1" && host != "::1") {
     is_servers_default_ = false;
     return;
   }
-
-  ares_free_data(servers);
-  servers = nullptr;
 
   /* destroy channel and reset channel */
   ares_destroy(channel_);
@@ -1093,11 +1147,12 @@ Maybe<int> AnyTraits::Parse(QueryAnyWrap* wrap,
   int type, status, old_count;
 
   /* Parse A records or CNAME records */
-  ares_addrttl addrttls[256];
-  int naddrttls = arraysize(addrttls);
+  std::vector<ares_addrttl> addrttls =
+      MakeAddrTTLBuffer<ares_addrttl>(buf, len);
+  int naddrttls = static_cast<int>(addrttls.size());
 
   type = ns_t_cname_or_a;
-  if (!ParseGeneralReply(env, buf, len, &type, ret, addrttls, &naddrttls)
+  if (!ParseGeneralReply(env, buf, len, &type, ret, addrttls.data(), &naddrttls)
            .To(&status)) {
     return Nothing<int>();
   }
@@ -1170,11 +1225,13 @@ Maybe<int> AnyTraits::Parse(QueryAnyWrap* wrap,
   }
 
   /* Parse AAAA records */
-  ares_addr6ttl addr6ttls[256];
-  int naddr6ttls = arraysize(addr6ttls);
+  std::vector<ares_addr6ttl> addr6ttls =
+      MakeAddrTTLBuffer<ares_addr6ttl>(buf, len);
+  int naddr6ttls = static_cast<int>(addr6ttls.size());
 
   type = ns_t_aaaa;
-  if (!ParseGeneralReply(env, buf, len, &type, ret, addr6ttls, &naddr6ttls)
+  if (!ParseGeneralReply(
+           env, buf, len, &type, ret, addr6ttls.data(), &naddr6ttls)
            .To(&status)) {
     return Nothing<int>();
   }
@@ -1362,12 +1419,13 @@ Maybe<int> ATraits::Parse(QueryAWrap* wrap,
   HandleScope handle_scope(env->isolate());
   Context::Scope context_scope(env->context());
 
-  ares_addrttl addrttls[256];
-  int naddrttls = arraysize(addrttls), status;
+  std::vector<ares_addrttl> addrttls =
+      MakeAddrTTLBuffer<ares_addrttl>(buf, len);
+  int naddrttls = static_cast<int>(addrttls.size()), status;
   Local<Array> ret = Array::New(env->isolate());
 
   int type = ns_t_a;
-  if (!ParseGeneralReply(env, buf, len, &type, ret, addrttls, &naddrttls)
+  if (!ParseGeneralReply(env, buf, len, &type, ret, addrttls.data(), &naddrttls)
            .To(&status)) {
     return Nothing<int>();
   }
@@ -1375,7 +1433,8 @@ Maybe<int> ATraits::Parse(QueryAWrap* wrap,
     return Just<int>(status);
   }
 
-  Local<Array> ttls = AddrTTLToArray<ares_addrttl>(env, addrttls, naddrttls);
+  Local<Array> ttls =
+      AddrTTLToArray<ares_addrttl>(env, addrttls.data(), naddrttls);
 
   wrap->CallOnComplete(ret, ttls);
   return Just<int>(ARES_SUCCESS);
@@ -1394,12 +1453,13 @@ Maybe<int> AaaaTraits::Parse(QueryAaaaWrap* wrap,
   HandleScope handle_scope(env->isolate());
   Context::Scope context_scope(env->context());
 
-  ares_addr6ttl addrttls[256];
-  int naddrttls = arraysize(addrttls), status;
+  std::vector<ares_addr6ttl> addrttls =
+      MakeAddrTTLBuffer<ares_addr6ttl>(buf, len);
+  int naddrttls = static_cast<int>(addrttls.size()), status;
   Local<Array> ret = Array::New(env->isolate());
 
   int type = ns_t_aaaa;
-  if (!ParseGeneralReply(env, buf, len, &type, ret, addrttls, &naddrttls)
+  if (!ParseGeneralReply(env, buf, len, &type, ret, addrttls.data(), &naddrttls)
            .To(&status)) {
     return Nothing<int>();
   }
@@ -1407,7 +1467,8 @@ Maybe<int> AaaaTraits::Parse(QueryAaaaWrap* wrap,
     return Just<int>(status);
   }
 
-  Local<Array> ttls = AddrTTLToArray<ares_addr6ttl>(env, addrttls, naddrttls);
+  Local<Array> ttls =
+      AddrTTLToArray<ares_addr6ttl>(env, addrttls.data(), naddrttls);
 
   wrap->CallOnComplete(ret, ttls);
   return Just<int>(ARES_SUCCESS);
@@ -1672,20 +1733,41 @@ Maybe<int> SoaTraits::Parse(QuerySoaWrap* wrap,
       Undefined(env->isolate()),  // type
   };
 
-  ares_soa_reply* soa_out;
-  int status = ares_parse_soa_reply(buf, len, &soa_out);
+  ares_dns_record_t* dnsrec = nullptr;
+  int status = ares_dns_parse(buf, len, 0, &dnsrec);
+  if (status != ARES_SUCCESS) {
+    ares_dns_record_destroy(dnsrec);
+    return Just<int>(status);
+  }
+  DeleteFnPtr<ares_dns_record_t, ares_dns_record_destroy> free_me(dnsrec);
 
-  if (status != ARES_SUCCESS) return Just<int>(status);
+  const size_t rr_count = ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER);
+  const ares_dns_rr_t* soa = nullptr;
+  for (size_t i = 0; i < rr_count; i++) {
+    const ares_dns_rr_t* rr =
+        ares_dns_record_rr_get(dnsrec, ARES_SECTION_ANSWER, i);
+    if (ares_dns_rr_get_type(rr) == ARES_REC_TYPE_SOA) {
+      soa = rr;
+      break;
+    }
+  }
 
-  auto cleanup = OnScopeLeave([&]() { ares_free_data(soa_out); });
+  if (soa == nullptr) return Just<int>(ARES_ENODATA);
 
-  values[0] = OneByteString(env->isolate(), soa_out->nsname);
-  values[1] = OneByteString(env->isolate(), soa_out->hostmaster);
-  values[2] = Integer::NewFromUnsigned(env->isolate(), soa_out->serial);
-  values[3] = Integer::New(env->isolate(), soa_out->refresh);
-  values[4] = Integer::New(env->isolate(), soa_out->retry);
-  values[5] = Integer::New(env->isolate(), soa_out->expire);
-  values[6] = Integer::NewFromUnsigned(env->isolate(), soa_out->minttl);
+  const char* nsname = ares_dns_rr_get_str(soa, ARES_RR_SOA_MNAME);
+  const char* hostmaster = ares_dns_rr_get_str(soa, ARES_RR_SOA_RNAME);
+  values[0] = OneByteString(env->isolate(), nsname);
+  values[1] = OneByteString(env->isolate(), hostmaster);
+  values[2] = Integer::NewFromUnsigned(
+      env->isolate(), ares_dns_rr_get_u32(soa, ARES_RR_SOA_SERIAL));
+  values[3] = Integer::New(env->isolate(),
+                           ares_dns_rr_get_u32(soa, ARES_RR_SOA_REFRESH));
+  values[4] =
+      Integer::New(env->isolate(), ares_dns_rr_get_u32(soa, ARES_RR_SOA_RETRY));
+  values[5] = Integer::New(env->isolate(),
+                           ares_dns_rr_get_u32(soa, ARES_RR_SOA_EXPIRE));
+  values[6] = Integer::NewFromUnsigned(
+      env->isolate(), ares_dns_rr_get_u32(soa, ARES_RR_SOA_MINIMUM));
   Local<Object> soa_record;
   if (!NewDictionaryInstance(env->context(), tmpl, values)
            .ToLocal(&soa_record)) {
@@ -1700,8 +1782,8 @@ int ReverseTraits::Send(QueryReverseWrap* wrap, const char* name) {
   permission::PermissionScope scope = permission::PermissionScope::kNet;
   Environment* env_holder = wrap->env();
 
-  if (!env_holder->permission()->is_granted(env_holder, scope, name))
-      [[unlikely]] {
+  if (!env_holder->permission()->is_granted(env_holder, scope, name) &&
+      !env_holder->permission()->warning_only()) [[unlikely]] {
     wrap->QueuePermissionModelResponseCallback(name);
     // Error will be returned in the callback
     return ARES_SUCCESS;
@@ -1769,6 +1851,10 @@ static void Query(const FunctionCallbackInfo<Value>& args) {
   node::Utf8Value utf8name(args.GetIsolate(), string);
   auto plain_name = utf8name.ToStringView();
   std::string name = ada::idna::to_ascii(plain_name);
+
+  // Ensure c-ares did not fall back to loopback resolver.
+  channel->EnsureServers();
+
   channel->ModifyActivityQueryCount(1);
   int err = wrap->Send(name.c_str());
   if (err) {
@@ -1776,6 +1862,8 @@ static void Query(const FunctionCallbackInfo<Value>& args) {
   } else {
     // Release ownership of the pointer allowing the ownership to be transferred
     USE(wrap.release());
+    // The new query can expire before the tick the timer is armed for.
+    channel->RearmTimer();
   }
 
   args.GetReturnValue().Set(err);
@@ -2023,8 +2111,8 @@ void GetNameInfo(const FunctionCallbackInfo<Value>& args) {
 
   int err = 0;
   if (!env->permission()->is_granted(
-          env, permission::PermissionScope::kNet, ip.ToStringView()))
-      [[unlikely]] {
+          env, permission::PermissionScope::kNet, ip.ToStringView()) &&
+      !env->permission()->warning_only()) [[unlikely]] {
     req_wrap->InsufficientPermissionError(*ip);
   } else {
     err = req_wrap->Dispatch(uv_getnameinfo,
@@ -2048,25 +2136,14 @@ void GetServers(const FunctionCallbackInfo<Value>& args) {
 
   Local<Array> server_array = Array::New(env->isolate());
 
-  ares_addr_port_node* servers;
+  char* csv = ares_get_servers_csv(channel->cares_channel());
+  auto cleanup = OnScopeLeave([&]() { ares_free_string(csv); });
+  std::vector<std::pair<std::string, int>> servers = ParseServersCsv(csv);
 
-  int r = ares_get_servers_ports(channel->cares_channel(), &servers);
-  CHECK_EQ(r, ARES_SUCCESS);
-  auto cleanup = OnScopeLeave([&]() { ares_free_data(servers); });
-
-  ares_addr_port_node* cur = servers;
-
-  for (uint32_t i = 0; cur != nullptr; ++i, cur = cur->next) {
-    char ip[INET6_ADDRSTRLEN];
-
-    const void* caddr = static_cast<const void*>(&cur->addr);
-    int err = uv_inet_ntop(cur->family, caddr, ip, sizeof(ip));
-    CHECK_EQ(err, 0);
-
+  for (uint32_t i = 0; i < servers.size(); i++) {
     Local<Value> ret[] = {
-      OneByteString(env->isolate(), ip),
-      Integer::New(env->isolate(), cur->udp_port)
-    };
+        OneByteString(env->isolate(), servers[i].first.c_str()),
+        Integer::New(env->isolate(), servers[i].second)};
 
     if (server_array->Set(env->context(), i,
                           Array::New(env->isolate(), ret, arraysize(ret)))
@@ -2094,15 +2171,9 @@ void SetServers(const FunctionCallbackInfo<Value>& args) {
 
   uint32_t len = arr->Length();
 
-  if (len == 0) {
-    int rv = ares_set_servers(channel->cares_channel(), nullptr);
-    return args.GetReturnValue().Set(rv);
-  }
-
-  std::vector<ares_addr_port_node> servers(len);
-  ares_addr_port_node* last = nullptr;
-
-  int err;
+  // An empty list clears all configured servers. ares_set_servers_ports_csv()
+  // treats an empty string as "blank all servers".
+  std::string csv;
 
   for (uint32_t i = 0; i < len; i++) {
     Local<Value> val;
@@ -2119,45 +2190,35 @@ void SetServers(const FunctionCallbackInfo<Value>& args) {
     if (!elm->Get(env->context(), 1).ToLocal(&ipValue)) return;
     if (!elm->Get(env->context(), 2).ToLocal(&portValue)) return;
 
-    CHECK(familyValue->Int32Value(env->context()).FromJust());
+    CHECK(familyValue->IsInt32());
     CHECK(ipValue->IsString());
-    CHECK(portValue->Int32Value(env->context()).FromJust());
+    CHECK(portValue->IsInt32());
 
-    int fam = familyValue->Int32Value(env->context()).FromJust();
+    int32_t fam = familyValue.As<Int32>()->Value();
     node::Utf8Value ip(env->isolate(), ipValue);
-    int port = portValue->Int32Value(env->context()).FromJust();
+    int32_t port = portValue.As<Int32>()->Value();
 
-    ares_addr_port_node* cur = &servers[i];
+    if (!csv.empty()) csv += ',';
 
-    cur->tcp_port = cur->udp_port = port;
+    // Incoming CSV format expected by c-ares: host[:port][,host[:port]]...
+    // IPv6 addresses must be wrapped in square brackets.
     switch (fam) {
       case 4:
-        cur->family = AF_INET;
-        err = uv_inet_pton(AF_INET, *ip, &cur->addr);
+        csv += *ip;
         break;
       case 6:
-        cur->family = AF_INET6;
-        err = uv_inet_pton(AF_INET6, *ip, &cur->addr);
+        csv += '[';
+        csv += *ip;
+        csv += ']';
         break;
       default:
         UNREACHABLE("Bad address family");
     }
-
-    if (err)
-      break;
-
-    cur->next = nullptr;
-
-    if (last != nullptr)
-      last->next = cur;
-
-    last = cur;
+    csv += ':';
+    csv += std::to_string(port);
   }
 
-  if (err == 0)
-    err = ares_set_servers_ports(channel->cares_channel(), servers.data());
-  else
-    err = ARES_EBADSTR;
+  int err = ares_set_servers_ports_csv(channel->cares_channel(), csv.c_str());
 
   if (err == ARES_SUCCESS)
     channel->set_is_servers_default(false);
@@ -2302,19 +2363,13 @@ void Initialize(Local<Object> target,
   NODE_DEFINE_CONSTANT(target, DNS_ORDER_IPV4_FIRST);
   NODE_DEFINE_CONSTANT(target, DNS_ORDER_IPV6_FIRST);
 
-  Local<FunctionTemplate> aiw =
-      BaseObject::MakeLazilyInitializedJSTemplate(env);
-  aiw->Inherit(AsyncWrap::GetConstructorTemplate(env));
+  Local<FunctionTemplate> aiw = AsyncWrap::MakeLazilyInitializedJSTemplate(env);
   SetConstructorFunction(context, target, "GetAddrInfoReqWrap", aiw);
 
-  Local<FunctionTemplate> niw =
-      BaseObject::MakeLazilyInitializedJSTemplate(env);
-  niw->Inherit(AsyncWrap::GetConstructorTemplate(env));
+  Local<FunctionTemplate> niw = AsyncWrap::MakeLazilyInitializedJSTemplate(env);
   SetConstructorFunction(context, target, "GetNameInfoReqWrap", niw);
 
-  Local<FunctionTemplate> qrw =
-      BaseObject::MakeLazilyInitializedJSTemplate(env);
-  qrw->Inherit(AsyncWrap::GetConstructorTemplate(env));
+  Local<FunctionTemplate> qrw = AsyncWrap::MakeLazilyInitializedJSTemplate(env);
   SetConstructorFunction(context, target, "QueryReqWrap", qrw);
 
   Local<FunctionTemplate> channel_wrap =

@@ -4,8 +4,10 @@
 
 #include <stdlib.h>
 
+#include <array>
 #include <optional>
 
+#include "include/v8-fast-api-calls.h"
 #include "include/v8-function.h"
 #include "src/api/api-inl.h"
 #include "src/codegen/compilation-cache.h"
@@ -16,8 +18,11 @@
 #include "src/strings/unicode-inl.h"
 #include "test/cctest/heap/heap-utils.h"
 #include "test/cctest/test-api.h"
+#include "test/common/flag-utils.h"
 
+using ::v8::Boolean;
 using ::v8::Context;
+using ::v8::Data;
 using ::v8::Function;
 using ::v8::FunctionTemplate;
 using ::v8::Local;
@@ -52,7 +57,7 @@ v8::Intercepted EmptyInterceptorGetter(
 
 v8::Intercepted EmptyInterceptorSetter(
     Local<Name> name, Local<Value> value,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   return v8::Intercepted::kNo;
 }
 
@@ -71,7 +76,7 @@ void EmptyInterceptorEnumerator(
 
 v8::Intercepted EmptyInterceptorDefinerWithSideEffect(
     Local<Name> name, const v8::PropertyDescriptor& desc,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   ApiTestFuzzer::Fuzz();
   v8::Local<v8::Value> result = CompileRun("interceptor_definer_side_effect()");
   if (!result->IsNull()) {
@@ -101,17 +106,17 @@ void SimpleSetterImpl(Local<String> name_str,
 }
 
 void SimpleGetterCallback(const v8::FunctionCallbackInfo<v8::Value>& args) {
-  Local<String> name_str = args.Data().As<String>();
+  Local<String> name_str = args.DataV2().As<Value>().As<String>();
   SimpleGetterImpl(name_str, args);
 }
 
 void SimpleSetterCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
-  Local<String> name_str = info.Data().As<String>();
+  Local<String> name_str = info.DataV2().As<Value>().As<String>();
   SimpleSetterImpl(name_str, info);
 }
 
 void SymbolGetterCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
-  Local<Name> name = info.Data().As<Name>();
+  Local<Name> name = info.DataV2().As<Value>().As<Name>();
   CHECK(name->IsSymbol());
   v8::Isolate* isolate = info.GetIsolate();
   Local<Symbol> sym = name.As<Symbol>();
@@ -120,7 +125,7 @@ void SymbolGetterCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
 }
 
 void SymbolSetterCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
-  Local<Name> name = info.Data().As<Name>();
+  Local<Name> name = info.DataV2().As<Value>().As<Name>();
   CHECK(name->IsSymbol());
   v8::Isolate* isolate = info.GetIsolate();
   Local<Symbol> sym = name.As<Symbol>();
@@ -139,7 +144,7 @@ v8::Intercepted InterceptorGetter(
   for (i = 0; name_str[i] && prefix[i]; ++i) {
     if (name_str[i] != prefix[i]) return v8::Intercepted::kNo;
   }
-  Local<Object> self = info.This().As<Object>();
+  Local<Object> self = info.Holder().As<Object>();
   info.GetReturnValue().Set(
       self->GetPrivate(
               info.GetIsolate()->GetCurrentContext(),
@@ -148,8 +153,9 @@ v8::Intercepted InterceptorGetter(
   return v8::Intercepted::kYes;
 }
 
-v8::Intercepted InterceptorSetter(Local<Name> generic_name, Local<Value> value,
-                                  const v8::PropertyCallbackInfo<void>& info) {
+v8::Intercepted InterceptorSetter(
+    Local<Name> generic_name, Local<Value> value,
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   if (generic_name->IsSymbol()) return v8::Intercepted::kNo;
   Local<String> name = generic_name.As<String>();
   // Intercept accesses that set certain integer values, for which the name does
@@ -165,7 +171,7 @@ v8::Intercepted InterceptorSetter(Local<Name> generic_name, Local<Value> value,
 
   Local<Context> context = info.GetIsolate()->GetCurrentContext();
   if (value->IsInt32() && value->Int32Value(context).FromJust() < 10000) {
-    Local<Object> self = info.This().As<Object>();
+    Local<Object> self = info.Holder().As<Object>();
     Local<v8::Private> symbol = v8::Private::ForApi(info.GetIsolate(), name);
     self->SetPrivate(context, symbol, value).FromJust();
     return v8::Intercepted::kYes;
@@ -180,24 +186,53 @@ v8::Intercepted GenericInterceptorGetter(
   if (generic_name->IsSymbol()) {
     Local<Value> name = generic_name.As<Symbol>()->Description(isolate);
     if (name->IsUndefined()) return v8::Intercepted::kNo;
-    str = String::Concat(info.GetIsolate(), v8_str("_sym_"), name.As<String>());
+    str = String::Concat(isolate, v8_str("_sym_"), name.As<String>());
   } else {
     Local<String> name = generic_name.As<String>();
-    String::Utf8Value utf8(info.GetIsolate(), name);
+    String::Utf8Value utf8(isolate, name);
     char* name_str = *utf8;
-    if (*name_str == '_') return v8::Intercepted::kNo;
-    str = String::Concat(info.GetIsolate(), v8_str("_str_"), name);
+    if (*name_str != '$') return v8::Intercepted::kNo;
+    str = String::Concat(isolate, v8_str("_str_"), name);
   }
 
-  Local<Object> self = info.This().As<Object>();
+  Local<Object> self = info.Holder();
   info.GetReturnValue().Set(
-      self->Get(info.GetIsolate()->GetCurrentContext(), str).ToLocalChecked());
+      self->Get(isolate->GetCurrentContext(), str).ToLocalChecked());
+  return v8::Intercepted::kYes;
+}
+
+v8::Intercepted GenericInterceptorQuery(
+    Local<Name> generic_name,
+    const v8::PropertyCallbackInfo<v8::Integer>& info) {
+  v8::Isolate* isolate = info.GetIsolate();
+  Local<String> str;
+  if (generic_name->IsSymbol()) {
+    Local<Value> name = generic_name.As<Symbol>()->Description(isolate);
+    if (name->IsUndefined()) return v8::Intercepted::kNo;
+    str = String::Concat(isolate, v8_str("_sym_"), name.As<String>());
+  } else {
+    Local<String> name = generic_name.As<String>();
+    String::Utf8Value utf8(isolate, name);
+    char* name_str = *utf8;
+    if (*name_str != '$') return v8::Intercepted::kNo;
+    str = String::Concat(isolate, v8_str("_str_"), name);
+  }
+
+  Local<Object> self = info.Holder();
+  v8::PropertyAttribute attributes;
+  bool exists;
+  if (self->GetPropertyAttributes(isolate->GetCurrentContext(), str,
+                                  &attributes)
+          .To(&exists)) {
+    if (!exists) return v8::Intercepted::kNo;
+    info.GetReturnValue().Set(attributes);
+  }
   return v8::Intercepted::kYes;
 }
 
 v8::Intercepted GenericInterceptorSetter(
     Local<Name> generic_name, Local<Value> value,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   v8::Isolate* isolate = info.GetIsolate();
   Local<String> str;
   if (generic_name->IsSymbol()) {
@@ -208,11 +243,11 @@ v8::Intercepted GenericInterceptorSetter(
     Local<String> name = generic_name.As<String>();
     String::Utf8Value utf8(info.GetIsolate(), name);
     char* name_str = *utf8;
-    if (*name_str == '_') return v8::Intercepted::kNo;
+    if (*name_str != '$') return v8::Intercepted::kNo;
     str = String::Concat(info.GetIsolate(), v8_str("_str_"), name);
   }
 
-  Local<Object> self = info.This().As<Object>();
+  Local<Object> self = info.Holder();
   self->Set(info.GetIsolate()->GetCurrentContext(), str, value).FromJust();
   return v8::Intercepted::kYes;
 }
@@ -231,7 +266,7 @@ void AddAccessor(v8::Isolate* isolate, Local<FunctionTemplate> templ,
 
 void AddStringOnlyInterceptor(Local<FunctionTemplate> templ,
                               v8::NamedPropertyGetterCallback getter,
-                              v8::NamedPropertySetterCallback setter) {
+                              v8::NamedPropertySetterCallbackV2 setter) {
   templ->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(
       getter, setter, nullptr, nullptr, nullptr, Local<v8::Value>(),
       v8::PropertyHandlerFlags::kOnlyInterceptStrings));
@@ -239,170 +274,110 @@ void AddStringOnlyInterceptor(Local<FunctionTemplate> templ,
 
 void AddInterceptor(Local<FunctionTemplate> templ,
                     v8::NamedPropertyGetterCallback getter,
-                    v8::NamedPropertySetterCallback setter) {
+                    v8::NamedPropertySetterCallbackV2 setter) {
   templ->InstanceTemplate()->SetHandler(
       v8::NamedPropertyHandlerConfiguration(getter, setter));
 }
 
-v8::Global<v8::Object> bottom_global;
-
-v8::Intercepted CheckThisIndexedPropertyHandler(
+v8::Intercepted DummyIndexedPropertyGetter(
     uint32_t index, const v8::PropertyCallbackInfo<v8::Value>& info) {
-  v8::Isolate* isolate = info.GetIsolate();
-  CheckReturnValue(info, FUNCTION_ADDR(CheckThisIndexedPropertyHandler));
+  CheckReturnValue(info, FUNCTION_ADDR(DummyIndexedPropertyGetter));
   // The request is not intercepted so don't call ApiTestFuzzer::Fuzz() here.
-  CHECK(info.This()
-            ->Equals(isolate->GetCurrentContext(), bottom_global.Get(isolate))
-            .FromJust());
   return v8::Intercepted::kNo;
 }
 
-v8::Intercepted CheckThisNamedPropertyHandler(
+v8::Intercepted DummyNamedPropertyGetter(
     Local<Name> name, const v8::PropertyCallbackInfo<v8::Value>& info) {
-  v8::Isolate* isolate = info.GetIsolate();
-  CheckReturnValue(info, FUNCTION_ADDR(CheckThisNamedPropertyHandler));
+  CheckReturnValue(info, FUNCTION_ADDR(DummyNamedPropertyGetter));
   // The request is not intercepted so don't call ApiTestFuzzer::Fuzz() here.
-  CHECK(info.This()
-            ->Equals(isolate->GetCurrentContext(), bottom_global.Get(isolate))
-            .FromJust());
   return v8::Intercepted::kNo;
 }
 
-v8::Intercepted CheckThisIndexedPropertyDefiner(
+v8::Intercepted DummyIndexedPropertyDefiner(
     uint32_t index, const v8::PropertyDescriptor& desc,
-    const v8::PropertyCallbackInfo<void>& info) {
-  v8::Isolate* isolate = info.GetIsolate();
-  CheckReturnValue(info, FUNCTION_ADDR(CheckThisIndexedPropertyDefiner));
+    const v8::PropertyCallbackInfo<Boolean>& info) {
+  CheckReturnValue(info, FUNCTION_ADDR(DummyIndexedPropertyDefiner));
   // The request is not intercepted so don't call ApiTestFuzzer::Fuzz() here.
-  CHECK(info.This()
-            ->Equals(isolate->GetCurrentContext(), bottom_global.Get(isolate))
-            .FromJust());
   return v8::Intercepted::kNo;
 }
 
-v8::Intercepted CheckThisNamedPropertyDefiner(
+v8::Intercepted DummyNamedPropertyDefiner(
     Local<Name> property, const v8::PropertyDescriptor& desc,
-    const v8::PropertyCallbackInfo<void>& info) {
-  v8::Isolate* isolate = info.GetIsolate();
-  CheckReturnValue(info, FUNCTION_ADDR(CheckThisNamedPropertyDefiner));
+    const v8::PropertyCallbackInfo<Boolean>& info) {
+  CheckReturnValue(info, FUNCTION_ADDR(DummyNamedPropertyDefiner));
   // The request is not intercepted so don't call ApiTestFuzzer::Fuzz() here.
-  CHECK(info.This()
-            ->Equals(isolate->GetCurrentContext(), bottom_global.Get(isolate))
-            .FromJust());
   return v8::Intercepted::kNo;
 }
 
-v8::Intercepted CheckThisIndexedPropertySetter(
+v8::Intercepted DummyIndexedPropertySetter(
     uint32_t index, Local<Value> value,
-    const v8::PropertyCallbackInfo<void>& info) {
-  v8::Isolate* isolate = info.GetIsolate();
-  CheckReturnValue(info, FUNCTION_ADDR(CheckThisIndexedPropertySetter));
+    const v8::PropertyCallbackInfo<Boolean>& info) {
+  CheckReturnValue(info, FUNCTION_ADDR(DummyIndexedPropertySetter));
   // The request is not intercepted so don't call ApiTestFuzzer::Fuzz() here.
-  CHECK(info.This()
-            ->Equals(isolate->GetCurrentContext(), bottom_global.Get(isolate))
-            .FromJust());
   return v8::Intercepted::kNo;
 }
 
-v8::Intercepted CheckThisNamedPropertySetter(
+v8::Intercepted DummyNamedPropertySetter(
     Local<Name> property, Local<Value> value,
-    const v8::PropertyCallbackInfo<void>& info) {
-  v8::Isolate* isolate = info.GetIsolate();
-  CheckReturnValue(info, FUNCTION_ADDR(CheckThisNamedPropertySetter));
+    const v8::PropertyCallbackInfo<Boolean>& info) {
+  CheckReturnValue(info, FUNCTION_ADDR(DummyNamedPropertySetter));
   // The request is not intercepted so don't call ApiTestFuzzer::Fuzz() here.
-  CHECK(info.This()
-            ->Equals(isolate->GetCurrentContext(), bottom_global.Get(isolate))
-            .FromJust());
   return v8::Intercepted::kNo;
 }
 
-v8::Intercepted CheckThisIndexedPropertyDescriptor(
+v8::Intercepted DummyIndexedPropertyDescriptor(
     uint32_t index, const v8::PropertyCallbackInfo<v8::Value>& info) {
-  v8::Isolate* isolate = info.GetIsolate();
-  CheckReturnValue(info, FUNCTION_ADDR(CheckThisIndexedPropertyDescriptor));
+  CheckReturnValue(info, FUNCTION_ADDR(DummyIndexedPropertyDescriptor));
   // The request is not intercepted so don't call ApiTestFuzzer::Fuzz() here.
-  CHECK(info.This()
-            ->Equals(isolate->GetCurrentContext(), bottom_global.Get(isolate))
-            .FromJust());
   return v8::Intercepted::kNo;
 }
 
-v8::Intercepted CheckThisNamedPropertyDescriptor(
+v8::Intercepted DummyNamedPropertyDescriptor(
     Local<Name> property, const v8::PropertyCallbackInfo<v8::Value>& info) {
-  v8::Isolate* isolate = info.GetIsolate();
-  CheckReturnValue(info, FUNCTION_ADDR(CheckThisNamedPropertyDescriptor));
+  CheckReturnValue(info, FUNCTION_ADDR(DummyNamedPropertyDescriptor));
   // The request is not intercepted so don't call ApiTestFuzzer::Fuzz() here.
-  CHECK(info.This()
-            ->Equals(isolate->GetCurrentContext(), bottom_global.Get(isolate))
-            .FromJust());
   return v8::Intercepted::kNo;
 }
 
-v8::Intercepted CheckThisIndexedPropertyQuery(
+v8::Intercepted DummyIndexedPropertyQuery(
     uint32_t index, const v8::PropertyCallbackInfo<v8::Integer>& info) {
-  v8::Isolate* isolate = info.GetIsolate();
-  CheckReturnValue(info, FUNCTION_ADDR(CheckThisIndexedPropertyQuery));
+  CheckReturnValue(info, FUNCTION_ADDR(DummyIndexedPropertyQuery));
   // The request is not intercepted so don't call ApiTestFuzzer::Fuzz() here.
-  CHECK(info.This()
-            ->Equals(isolate->GetCurrentContext(), bottom_global.Get(isolate))
-            .FromJust());
   return v8::Intercepted::kNo;
 }
 
-v8::Intercepted CheckThisNamedPropertyQuery(
+v8::Intercepted DummyNamedPropertyQuery(
     Local<Name> property, const v8::PropertyCallbackInfo<v8::Integer>& info) {
-  v8::Isolate* isolate = info.GetIsolate();
-  CheckReturnValue(info, FUNCTION_ADDR(CheckThisNamedPropertyQuery));
+  CheckReturnValue(info, FUNCTION_ADDR(DummyNamedPropertyQuery));
   // The request is not intercepted so don't call ApiTestFuzzer::Fuzz() here.
-  CHECK(info.This()
-            ->Equals(isolate->GetCurrentContext(), bottom_global.Get(isolate))
-            .FromJust());
   return v8::Intercepted::kNo;
 }
 
-v8::Intercepted CheckThisIndexedPropertyDeleter(
+v8::Intercepted DummyIndexedPropertyDeleter(
     uint32_t index, const v8::PropertyCallbackInfo<v8::Boolean>& info) {
-  v8::Isolate* isolate = info.GetIsolate();
-  CheckReturnValue(info, FUNCTION_ADDR(CheckThisIndexedPropertyDeleter));
+  CheckReturnValue(info, FUNCTION_ADDR(DummyIndexedPropertyDeleter));
   // The request is not intercepted so don't call ApiTestFuzzer::Fuzz() here.
-  CHECK(info.This()
-            ->Equals(isolate->GetCurrentContext(), bottom_global.Get(isolate))
-            .FromJust());
   return v8::Intercepted::kNo;
 }
 
-v8::Intercepted CheckThisNamedPropertyDeleter(
+v8::Intercepted DummyNamedPropertyDeleter(
     Local<Name> property, const v8::PropertyCallbackInfo<v8::Boolean>& info) {
-  v8::Isolate* isolate = info.GetIsolate();
-  CheckReturnValue(info, FUNCTION_ADDR(CheckThisNamedPropertyDeleter));
+  CheckReturnValue(info, FUNCTION_ADDR(DummyNamedPropertyDeleter));
   // The request is not intercepted so don't call ApiTestFuzzer::Fuzz() here.
-  CHECK(info.This()
-            ->Equals(isolate->GetCurrentContext(), bottom_global.Get(isolate))
-            .FromJust());
   return v8::Intercepted::kNo;
 }
 
-void CheckThisIndexedPropertyEnumerator(
+void DummyIndexedPropertyEnumerator(
     const v8::PropertyCallbackInfo<v8::Array>& info) {
-  v8::Isolate* isolate = info.GetIsolate();
-  CheckReturnValue(info, FUNCTION_ADDR(CheckThisIndexedPropertyEnumerator));
+  CheckReturnValue(info, FUNCTION_ADDR(DummyIndexedPropertyEnumerator));
   // The request is not intercepted so don't call ApiTestFuzzer::Fuzz() here.
-  CHECK(info.This()
-            ->Equals(isolate->GetCurrentContext(), bottom_global.Get(isolate))
-            .FromJust());
 }
 
-
-void CheckThisNamedPropertyEnumerator(
+void DummyNamedPropertyEnumerator(
     const v8::PropertyCallbackInfo<v8::Array>& info) {
-  v8::Isolate* isolate = info.GetIsolate();
-  CheckReturnValue(info, FUNCTION_ADDR(CheckThisNamedPropertyEnumerator));
+  CheckReturnValue(info, FUNCTION_ADDR(DummyNamedPropertyEnumerator));
   // The request is not intercepted so don't call ApiTestFuzzer::Fuzz() here.
-  CHECK(info.This()
-            ->Equals(isolate->GetCurrentContext(), bottom_global.Get(isolate))
-            .FromJust());
 }
-
 
 int echo_named_call_count;
 
@@ -410,7 +385,8 @@ v8::Intercepted EchoNamedProperty(
     Local<Name> name, const v8::PropertyCallbackInfo<v8::Value>& info) {
   ApiTestFuzzer::Fuzz();
   CHECK(v8_str("data")
-            ->Equals(info.GetIsolate()->GetCurrentContext(), info.Data())
+            ->Equals(info.GetIsolate()->GetCurrentContext(),
+                     info.DataV2().As<v8::Value>())
             .FromJust());
   echo_named_call_count++;
   info.GetReturnValue().Set(name);
@@ -430,98 +406,256 @@ v8::Intercepted InterceptorHasOwnPropertyGetterGC(
   return v8::Intercepted::kNo;
 }
 
-int query_counter_int = 0;
-
 v8::Intercepted QueryCallback(
     Local<Name> property, const v8::PropertyCallbackInfo<v8::Integer>& info) {
+  int& query_counter_int = *GetData<int>(info);
   query_counter_int++;
+
+  auto context = info.GetIsolate()->GetCurrentContext();
+
+  if (v8_str("prop_rw")->Equals(context, property).FromJust()) {
+    info.GetReturnValue().Set(v8::PropertyAttribute::None);
+    return v8::Intercepted::kYes;
+  }
+  if (v8_str("prop_ro")->Equals(context, property).FromJust()) {
+    info.GetReturnValue().Set(v8::PropertyAttribute::ReadOnly);
+    return v8::Intercepted::kYes;
+  }
+
   return v8::Intercepted::kNo;
+}
+
+// Examples that show when the query callback is triggered.
+void TestQueryInterceptor(bool interceptor_is_proto, const bool masking) {
+  v8::Isolate* isolate = CcTest::isolate();
+  v8::HandleScope scope(isolate);
+
+  const bool interceptor_is_object = !interceptor_is_proto;
+
+  int query_counter = 0;
+
+  LocalContext env;
+
+  v8::Local<v8::Object> interceptor;
+  {
+    v8::Local<v8::FunctionTemplate> templ = v8::FunctionTemplate::New(isolate);
+    v8::NamedPropertyHandlerConfiguration config{nullptr};
+    config.query = QueryCallback;
+    config.data = MakeData(isolate, &query_counter);
+    if (!masking) {
+      config.flags = v8::PropertyHandlerFlags::kNonMasking;
+    }
+    templ->InstanceTemplate()->SetHandler(config);
+    interceptor = templ->GetFunction(env.local())
+                      .ToLocalChecked()
+                      ->NewInstance(env.local())
+                      .ToLocalChecked();
+  }
+  env->Global()
+      ->Set(env.local(), v8_str("interceptor"), interceptor)
+      .FromJust();
+
+  v8_run_bool(
+      "Object.defineProperties(interceptor.__proto__, {"
+      "  proto_prop_rw: {configurable:true, writable:true, enumerable:true},"
+      "  proto_prop_ro: {configurable:true, writable:false, enumerable:true},"
+      "});");
+
+  if (interceptor_is_proto) {
+    v8_run_bool("var obj = Object.create(interceptor);");
+  } else {
+    v8_run_bool("var obj = interceptor;");
+  }
+
+  //
+  // Perform operations on properties not intercepted by the interceptor.
+  //
+
+  query_counter = 0;
+  CHECK(
+      v8_run_bool("Object.getOwnPropertyDescriptor(obj, 'x') === undefined;"));
+  if (interceptor_is_object) CHECK_EQ(1, query_counter);
+  if (interceptor_is_proto) CHECK_EQ(0, query_counter);
+
+  query_counter = 0;
+  v8_run_bool("Object.defineProperty(obj, 'not_enum', {value: 17});");
+  if (interceptor_is_object) CHECK_EQ(1, query_counter);
+  if (interceptor_is_proto) CHECK_EQ(0, query_counter);
+
+  query_counter = 0;
+  v8_run_bool(
+      "Object.defineProperty(obj, 'enum', {value: 17, enumerable: true, "
+      "writable: true});");
+  if (interceptor_is_object) CHECK_EQ(1, query_counter);
+  if (interceptor_is_proto) CHECK_EQ(0, query_counter);
+
+  query_counter = 0;
+  CHECK(v8_run_bool("obj.propertyIsEnumerable('enum');"));
+  if (interceptor_is_object) {
+    if (masking) CHECK_EQ(1, query_counter);
+    if (!masking) CHECK_EQ(0, query_counter);
+  }
+  if (interceptor_is_proto) CHECK_EQ(0, query_counter);
+
+  query_counter = 0;
+  CHECK(!v8_run_bool("obj.propertyIsEnumerable('not_enum');"));
+  if (interceptor_is_object) {
+    if (masking) CHECK_EQ(1, query_counter);
+    if (!masking) CHECK_EQ(0, query_counter);
+  }
+  if (interceptor_is_proto) CHECK_EQ(0, query_counter);
+
+  query_counter = 0;
+  CHECK(v8_run_bool("obj.hasOwnProperty('enum');"));
+  CHECK(v8_run_bool("obj.hasOwnProperty('not_enum');"));
+  if (interceptor_is_object && masking) {
+    CHECK_EQ(2, query_counter);
+  } else {
+    CHECK_EQ(0, query_counter);
+  }
+
+  query_counter = 0;
+  CHECK(!v8_run_bool("obj.hasOwnProperty('x');"));
+  if (interceptor_is_object) CHECK_EQ(1, query_counter);
+  if (interceptor_is_proto) CHECK_EQ(0, query_counter);
+
+  query_counter = 0;
+  CHECK(!v8_run_bool("obj.propertyIsEnumerable('undef');"));
+  if (interceptor_is_object) CHECK_EQ(1, query_counter);
+  if (interceptor_is_proto) CHECK_EQ(0, query_counter);
+
+  query_counter = 0;
+  v8_run_bool("Object.defineProperty(obj, 'enum', {value: 42});");
+  if (interceptor_is_object) {
+    if (masking) CHECK_EQ(1, query_counter);
+    if (!masking) CHECK_EQ(0, query_counter);
+  }
+  if (interceptor_is_proto) CHECK_EQ(0, query_counter);
+
+  query_counter = 0;
+  CHECK(!v8_run_bool("'x' in obj;"));
+  CHECK_EQ(1, query_counter);
+
+  //
+  // Perform operations on properties intercepted by the interceptor.
+  //
+
+  // Attempt to store to interceptor's RW property should trigger query
+  // and since there are no setter, the property should be added to the
+  // object itself.
+  query_counter = 0;
+  CHECK_EQ(interceptor_is_object,
+           v8_run_bool("obj.hasOwnProperty('prop_rw');"));
+  if (interceptor_is_object) CHECK_EQ(1, query_counter);
+  if (interceptor_is_proto) CHECK_EQ(0, query_counter);
+
+  query_counter = 0;
+  v8_run_bool("obj.prop_rw = 44;");
+  // First call happens during property lookup and second call happens
+  // (as there are no setter callback) as a part of DefineOwnProperty on
+  // the obj.
+  if (interceptor_is_object) CHECK_EQ(2, query_counter);
+  if (interceptor_is_proto) CHECK_EQ(1, query_counter);
+
+  query_counter = 0;
+  // Either the property already existed on the object or it was added
+  // by the last store.
+  CHECK(v8_run_bool("obj.hasOwnProperty('prop_rw');"));
+  if (interceptor_is_object && masking) {
+    CHECK_EQ(1, query_counter);
+  } else {
+    CHECK_EQ(0, query_counter);
+  }
+  // Attempt to store to interceptor's RO property should trigger query
+  // and since it's RO the store shouldn't happen.
+
+  query_counter = 0;
+  v8_run_bool("obj.prop_ro = 44;");
+  CHECK_EQ(1, query_counter);
+
+  query_counter = 0;
+  CHECK_EQ(interceptor_is_object,
+           v8_run_bool("obj.hasOwnProperty('prop_ro');"));
+  if (interceptor_is_object) CHECK_EQ(1, query_counter);
+  if (interceptor_is_proto) CHECK_EQ(0, query_counter);
+
+  //
+  // Perform operations on properties existing in the interceptor's prototype.
+  //
+
+  query_counter = 0;
+  CHECK(!v8_run_bool("obj.hasOwnProperty('proto_prop_rw');"));
+  if (interceptor_is_object && masking) CHECK_EQ(1, query_counter);
+  if (interceptor_is_object && !masking) CHECK_EQ(0, query_counter);
+  if (interceptor_is_proto) CHECK_EQ(0, query_counter);
+
+  query_counter = 0;
+  CHECK(!v8_run_bool("obj.hasOwnProperty('proto_prop_ro');"));
+  if (interceptor_is_object && masking) CHECK_EQ(1, query_counter);
+  if (interceptor_is_object && !masking) CHECK_EQ(0, query_counter);
+  if (interceptor_is_proto) CHECK_EQ(0, query_counter);
+
+  // Attempt to store to interceptor's prototype's RW property should trigger
+  // query and since it's RW the store should happen.
+  query_counter = 0;
+  v8_run_bool("obj.proto_prop_rw = 44;");
+  // First call happens during property lookup and second call happens
+  // (as there are no setter callback) as a part of DefineOwnProperty on
+  // the obj.
+  if (interceptor_is_object && masking) CHECK_EQ(2, query_counter);
+  if (interceptor_is_proto && masking) CHECK_EQ(1, query_counter);
+  // Property on the prototype chain hides it from non-masking interceptor.
+  if (!masking) CHECK_EQ(0, query_counter);
+
+  query_counter = 0;
+  CHECK(v8_run_bool("obj.hasOwnProperty('proto_prop_rw');"));
+  if (interceptor_is_object && masking) CHECK_EQ(1, query_counter);
+  if (interceptor_is_object && !masking) CHECK_EQ(0, query_counter);
+  if (interceptor_is_proto) CHECK_EQ(0, query_counter);
+
+  // Attempt to store to interceptor's prototype's RO property should not
+  // trigger query because its existence "blocks" the store from happening.
+  query_counter = 0;
+  v8_run_bool("obj.proto_prop_ro = 44;");
+  if (interceptor_is_object) CHECK_EQ(0, query_counter);
+  if (interceptor_is_proto) {
+    // On the way to the interceptor's prototype there's an interceptor which
+    // might be queried.
+    if (masking) CHECK_EQ(1, query_counter);
+    if (!masking) CHECK_EQ(0, query_counter);
+  }
+
+  query_counter = 0;
+  CHECK(!v8_run_bool("obj.hasOwnProperty('proto_prop_ro');"));
+  if (interceptor_is_object && masking) CHECK_EQ(1, query_counter);
+  if (interceptor_is_object && !masking) CHECK_EQ(0, query_counter);
+  if (interceptor_is_proto) CHECK_EQ(0, query_counter);
 }
 
 }  // namespace
 
-// Examples that show when the query callback is triggered.
 THREADED_TEST(QueryInterceptor) {
-  v8::Isolate* isolate = CcTest::isolate();
-  v8::HandleScope scope(isolate);
-  v8::Local<v8::FunctionTemplate> templ = v8::FunctionTemplate::New(isolate);
-  templ->InstanceTemplate()->SetHandler(
-      v8::NamedPropertyHandlerConfiguration(nullptr, nullptr, QueryCallback));
-  LocalContext env;
-  env->Global()
-      ->Set(env.local(), v8_str("obj"), templ->GetFunction(env.local())
-                                            .ToLocalChecked()
-                                            ->NewInstance(env.local())
-                                            .ToLocalChecked())
-      .FromJust();
-  CHECK_EQ(0, query_counter_int);
-  v8::Local<Value> result =
-      v8_compile("Object.getOwnPropertyDescriptor(obj, 'x');")
-          ->Run(env.local())
-          .ToLocalChecked();
-  CHECK_EQ(1, query_counter_int);
-  CHECK_EQ(v8::PropertyAttribute::None,
-           static_cast<v8::PropertyAttribute>(
-               result->Int32Value(env.local()).FromJust()));
+  TestQueryInterceptor(false,  // interceptor_is_prototype
+                       true    // masking
+  );
+}
 
-  v8_compile("Object.defineProperty(obj, 'not_enum', {value: 17});")
-      ->Run(env.local())
-      .ToLocalChecked();
-  CHECK_EQ(2, query_counter_int);
+THREADED_TEST(QueryInterceptorNonMasking) {
+  TestQueryInterceptor(false,  // interceptor_is_prototype
+                       false   // masking
+  );
+}
 
-  v8_compile(
-      "Object.defineProperty(obj, 'enum', {value: 17, enumerable: true, "
-      "writable: true});")
-      ->Run(env.local())
-      .ToLocalChecked();
-  CHECK_EQ(3, query_counter_int);
+THREADED_TEST(QueryInterceptorPrototype) {
+  TestQueryInterceptor(true,  // interceptor_is_prototype
+                       true   // masking
+  );
+}
 
-  CHECK(v8_compile("obj.propertyIsEnumerable('enum');")
-            ->Run(env.local())
-            .ToLocalChecked()
-            ->BooleanValue(isolate));
-  CHECK_EQ(4, query_counter_int);
-
-  CHECK(!v8_compile("obj.propertyIsEnumerable('not_enum');")
-             ->Run(env.local())
-             .ToLocalChecked()
-             ->BooleanValue(isolate));
-  CHECK_EQ(5, query_counter_int);
-
-  CHECK(v8_compile("obj.hasOwnProperty('enum');")
-            ->Run(env.local())
-            .ToLocalChecked()
-            ->BooleanValue(isolate));
-  CHECK_EQ(5, query_counter_int);
-
-  CHECK(v8_compile("obj.hasOwnProperty('not_enum');")
-            ->Run(env.local())
-            .ToLocalChecked()
-            ->BooleanValue(isolate));
-  CHECK_EQ(5, query_counter_int);
-
-  CHECK(!v8_compile("obj.hasOwnProperty('x');")
-             ->Run(env.local())
-             .ToLocalChecked()
-             ->BooleanValue(isolate));
-  CHECK_EQ(6, query_counter_int);
-
-  CHECK(!v8_compile("obj.propertyIsEnumerable('undef');")
-             ->Run(env.local())
-             .ToLocalChecked()
-             ->BooleanValue(isolate));
-  CHECK_EQ(7, query_counter_int);
-
-  v8_compile("Object.defineProperty(obj, 'enum', {value: 42});")
-      ->Run(env.local())
-      .ToLocalChecked();
-  CHECK_EQ(8, query_counter_int);
-
-  v8_compile("Object.isFrozen('obj.x');")->Run(env.local()).ToLocalChecked();
-  CHECK_EQ(8, query_counter_int);
-
-  v8_compile("'x' in obj;")->Run(env.local()).ToLocalChecked();
-  CHECK_EQ(9, query_counter_int);
+THREADED_TEST(QueryInterceptorPrototypeNonMasking) {
+  TestQueryInterceptor(true,  // interceptor_is_prototype
+                       false  // masking
+  );
 }
 
 namespace {
@@ -538,7 +672,7 @@ v8::Intercepted GetterCallback(
 }
 
 v8::Intercepted SetterCallback(Local<Name> property, Local<Value> value,
-                               const v8::PropertyCallbackInfo<void>& info) {
+                               const v8::PropertyCallbackInfo<Boolean>& info) {
   set_was_called = true;
   set_was_called_counter++;
   return v8::Intercepted::kNo;
@@ -546,7 +680,7 @@ v8::Intercepted SetterCallback(Local<Name> property, Local<Value> value,
 
 v8::Intercepted InterceptingSetterCallback(
     Local<Name> property, Local<Value> value,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   return v8::Intercepted::kYes;
 }
 
@@ -698,6 +832,49 @@ THREADED_TEST(InterceptorFunctionRedeclareWithQueryCallback) {
   v8::Script::Compile(ctx, code).ToLocalChecked()->Run(ctx).ToLocalChecked();
 }
 
+// A lexical declaration must throw when the interceptor reports the property
+// as non-configurable (DontDelete), per HasRestrictedGlobalProperty checks in
+// https://tc39.es/ecma262/#sec-globaldeclarationinstantiation.
+THREADED_TEST(LexicalDeclThrowsForRestrictedGlobalViaInterceptor) {
+  v8::HandleScope scope(CcTest::isolate());
+  LocalContext env;
+  v8::Local<v8::FunctionTemplate> templ =
+      v8::FunctionTemplate::New(CcTest::isolate());
+
+  v8::Local<ObjectTemplate> object_template = templ->InstanceTemplate();
+  object_template->SetHandler(v8::NamedPropertyHandlerConfiguration(
+      nullptr, nullptr, QueryCallbackSetDontDelete, nullptr, nullptr,
+      v8::Local<v8::Value>(),
+      v8::PropertyHandlerFlags::kHasDontDeleteProperty));
+  v8::Local<v8::Context> ctx =
+      v8::Context::New(CcTest::isolate(), nullptr, object_template);
+
+  v8::TryCatch try_catch(CcTest::isolate());
+  v8::Local<v8::String> code = v8_str("let x;");
+  CHECK(v8::Script::Compile(ctx, code).ToLocalChecked()->Run(ctx).IsEmpty());
+  CHECK(try_catch.HasCaught());
+}
+
+// Without kHasDontDeleteProperty, the interceptor is not consulted for
+// HasRestrictedGlobalProperty and lexical declarations succeed.
+THREADED_TEST(LexicalDeclSucceedsWithoutRestrictedGlobalFlag) {
+  v8::HandleScope scope(CcTest::isolate());
+  LocalContext env;
+  v8::Local<v8::FunctionTemplate> templ =
+      v8::FunctionTemplate::New(CcTest::isolate());
+
+  v8::Local<ObjectTemplate> object_template = templ->InstanceTemplate();
+  object_template->SetHandler(v8::NamedPropertyHandlerConfiguration(
+      nullptr, nullptr, QueryCallbackSetDontDelete));
+  v8::Local<v8::Context> ctx =
+      v8::Context::New(CcTest::isolate(), nullptr, object_template);
+
+  v8::TryCatch try_catch(CcTest::isolate());
+  v8::Local<v8::String> code = v8_str("let x;");
+  CHECK(!v8::Script::Compile(ctx, code).ToLocalChecked()->Run(ctx).IsEmpty());
+  CHECK(!try_catch.HasCaught());
+}
+
 // Regression test for chromium bug 656648.
 // Do not crash on non-masking, intercepting setter callbacks.
 THREADED_TEST(NonMaskingInterceptor) {
@@ -774,7 +951,7 @@ v8::Intercepted GetterCallbackOrder(
 
 v8::Intercepted DefinerCallbackOrder(
     Local<Name> property, const v8::PropertyDescriptor& desc,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   // Get called before DefineProperty because we query the descriptor first.
   CHECK(get_was_called_in_order);
   define_was_called_in_order = true;
@@ -937,9 +1114,9 @@ THREADED_TEST(InterceptorHasOwnPropertyCausingGC) {
 namespace {
 
 void CheckInterceptorIC(v8::NamedPropertyGetterCallback getter,
-                        v8::NamedPropertySetterCallback setter,
+                        v8::NamedPropertySetterCallbackV2 setter,
                         v8::NamedPropertyQueryCallback query,
-                        v8::NamedPropertyDefinerCallback definer,
+                        v8::NamedPropertyDefinerCallbackV2 definer,
                         v8::PropertyHandlerFlags flags, const char* source,
                         std::optional<int> expected) {
   v8::Isolate* isolate = CcTest::isolate();
@@ -980,7 +1157,9 @@ v8::Intercepted InterceptorLoadICGetter(
   v8::Isolate* isolate = CcTest::isolate();
   CHECK_EQ(isolate, info.GetIsolate());
   v8::Local<v8::Context> context = isolate->GetCurrentContext();
-  CHECK(v8_str("data")->Equals(context, info.Data()).FromJust());
+  CHECK(v8_str("data")
+            ->Equals(context, info.DataV2().As<v8::Value>())
+            .FromJust());
   CHECK(v8_str("x")->Equals(context, name).FromJust());
   info.GetReturnValue().Set(v8::Integer::New(isolate, 42));
   return v8::Intercepted::kYes;
@@ -1195,13 +1374,14 @@ THREADED_TEST(InterceptorLoadICInvalidatedFieldViaGlobal) {
       42 * 10);
 }
 
-static void SetOnThis(Local<Name> name, Local<Value> value,
-                      const v8::PropertyCallbackInfo<void>& info) {
-  info.This()
-      .As<Object>()
+namespace {
+void SetOnHolder(Local<Name> name, Local<Value> value,
+                 const v8::PropertyCallbackInfo<Boolean>& info) {
+  info.Holder()
       ->CreateDataProperty(info.GetIsolate()->GetCurrentContext(), name, value)
       .FromJust();
 }
+}  // namespace
 
 THREADED_TEST(InterceptorLoadICWithCallbackOnHolder) {
   v8::Isolate* isolate = CcTest::isolate();
@@ -1354,7 +1534,7 @@ THREADED_TEST(InterceptorLoadICInvalidatedCallback) {
   templ_o->SetHandler(
       v8::NamedPropertyHandlerConfiguration(InterceptorLoadXICGetter));
   v8::Local<v8::ObjectTemplate> templ_p = ObjectTemplate::New(isolate);
-  templ_p->SetNativeDataProperty(v8_str("y"), Return239Callback, SetOnThis);
+  templ_p->SetNativeDataProperty(v8_str("y"), Return239Callback, SetOnHolder);
 
   LocalContext context;
   context->Global()
@@ -1394,7 +1574,7 @@ THREADED_TEST(InterceptorLoadICInvalidatedCallbackViaGlobal) {
   templ_o->SetHandler(
       v8::NamedPropertyHandlerConfiguration(InterceptorLoadXICGetter));
   v8::Local<v8::ObjectTemplate> templ_p = ObjectTemplate::New(isolate);
-  templ_p->SetNativeDataProperty(v8_str("y"), Return239Callback, SetOnThis);
+  templ_p->SetNativeDataProperty(v8_str("y"), Return239Callback, SetOnHolder);
 
   LocalContext context;
   context->Global()
@@ -1423,12 +1603,16 @@ THREADED_TEST(InterceptorLoadICInvalidatedCallbackViaGlobal) {
 }
 
 // Test load of a non-existing global when a global object has an interceptor.
-THREADED_TEST(InterceptorLoadGlobalICGlobalWithInterceptor) {
+void InterceptorLoadGlobalICGlobalWithInterceptor(bool masking) {
   v8::Isolate* isolate = CcTest::isolate();
   v8::HandleScope scope(isolate);
   v8::Local<v8::ObjectTemplate> templ_global = v8::ObjectTemplate::New(isolate);
-  templ_global->SetHandler(v8::NamedPropertyHandlerConfiguration(
-      EmptyInterceptorGetter, EmptyInterceptorSetter));
+  v8::NamedPropertyHandlerConfiguration config(EmptyInterceptorGetter,
+                                               EmptyInterceptorSetter);
+  if (!masking) {
+    config.flags = v8::PropertyHandlerFlags::kNonMasking;
+  }
+  templ_global->SetHandler(config);
 
   LocalContext context(nullptr, templ_global);
   i::DirectHandle<i::JSReceiver> global_proxy =
@@ -1484,15 +1668,29 @@ THREADED_TEST(InterceptorLoadGlobalICGlobalWithInterceptor) {
   CHECK(value->BooleanValue(isolate));
 }
 
+THREADED_TEST(InterceptorLoadGlobalICGlobalWithNonMaskingInterceptor) {
+  const bool masking = false;
+  InterceptorLoadGlobalICGlobalWithInterceptor(masking);
+}
+
+THREADED_TEST(InterceptorLoadGlobalICGlobalWithMaskingInterceptor) {
+  const bool masking = true;
+  InterceptorLoadGlobalICGlobalWithInterceptor(masking);
+}
+
 // Test load of a non-existing global through prototype chain when a global
 // object has an interceptor.
-THREADED_TEST(InterceptorLoadICGlobalWithInterceptor) {
+void InterceptorLoadICGlobalWithInterceptor(bool masking) {
   i::v8_flags.allow_natives_syntax = true;
   v8::Isolate* isolate = CcTest::isolate();
   v8::HandleScope scope(isolate);
   v8::Local<v8::ObjectTemplate> templ_global = v8::ObjectTemplate::New(isolate);
-  templ_global->SetHandler(v8::NamedPropertyHandlerConfiguration(
-      GenericInterceptorGetter, GenericInterceptorSetter));
+  v8::NamedPropertyHandlerConfiguration config(GenericInterceptorGetter,
+                                               GenericInterceptorSetter);
+  if (!masking) {
+    config.flags = v8::PropertyHandlerFlags::kNonMasking;
+  }
+  templ_global->SetHandler(config);
 
   LocalContext context(nullptr, templ_global);
   i::DirectHandle<i::JSReceiver> global_proxy =
@@ -1506,9 +1704,10 @@ THREADED_TEST(InterceptorLoadICGlobalWithInterceptor) {
   ExpectInt32(
       "(function() {"
       "  var f = function(obj) { "
-      "    return obj.foo;"
+      "    return obj.$foo;"
       "  };"
-      "  var obj = { __proto__: this, _str_foo: 42 };"
+      "  this._str_$foo = 42;"
+      "  var obj = { __proto__: this };"
       "  for (var i = 0; i < 1500; i++) obj['p' + i] = 0;"
       "  /* Ensure that |obj| is in dictionary mode. */"
       "  if (%HasFastProperties(obj)) return -1;"
@@ -1518,6 +1717,16 @@ THREADED_TEST(InterceptorLoadICGlobalWithInterceptor) {
       "  return f(obj);"
       "})();",
       42);
+}
+
+THREADED_TEST(InterceptorLoadICGlobalWithNonMaskingInterceptor) {
+  const bool masking = false;
+  InterceptorLoadICGlobalWithInterceptor(masking);
+}
+
+THREADED_TEST(InterceptorLoadICGlobalWithMaskingInterceptor) {
+  const bool masking = true;
+  InterceptorLoadICGlobalWithInterceptor(masking);
 }
 
 namespace {
@@ -1776,7 +1985,7 @@ TEST(Crash_InterceptorDefineICWithSideEffectfulCallbacks) {
 namespace {
 v8::Intercepted InterceptorStoreICSetter(
     Local<Name> key, Local<Value> value,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   v8::Local<v8::Context> context = info.GetIsolate()->GetCurrentContext();
   CHECK(v8_str("x")->Equals(context, key).FromJust());
   CHECK_EQ(42, value->Int32Value(context).FromJust());
@@ -1924,6 +2133,138 @@ THREADED_TEST(EmptyInterceptorVsStoreGlobalICs) {
                      120);
 }
 
+namespace {
+
+void CheckGlobalInterceptorIC(v8::NamedPropertyGetterCallback getter,
+                              v8::NamedPropertySetterCallbackV2 setter,
+                              v8::NamedPropertyQueryCallback query,
+                              v8::PropertyHandlerFlags flags,
+                              const char* source, std::optional<int> expected) {
+  v8::Isolate* isolate = CcTest::isolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::ObjectTemplate> templ_global = v8::ObjectTemplate::New(isolate);
+  v8::NamedPropertyHandlerConfiguration config(
+      getter, setter, query, nullptr /* deleter */, nullptr /* enumerator */,
+      nullptr /* definer */, nullptr /* descriptor */, {}, flags);
+  templ_global->SetHandler(config);
+
+  LocalContext context(nullptr, templ_global);
+  i::DirectHandle<i::JSReceiver> global_proxy =
+      v8::Utils::OpenDirectHandle<Object, i::JSReceiver>(context->Global());
+  CHECK(IsJSGlobalProxy(*global_proxy));
+  i::DirectHandle<i::JSGlobalObject> global(
+      i::Cast<i::JSGlobalObject>(global_proxy->map()->prototype()),
+      CcTest::i_isolate());
+  CHECK(global->map()->has_named_interceptor());
+
+  v8::Local<Value> value = CompileRun(source);
+  if (expected) {
+    CHECK_EQ(*expected, value->Int32Value(context.local()).FromJust());
+  } else {
+    CHECK(value.IsEmpty());
+  }
+}
+
+void StoreGlobalICWithGlobalInterceptor(bool masking) {
+  v8::PropertyHandlerFlags flags = v8::PropertyHandlerFlags::kNone;
+  if (!masking) {
+    flags = v8::PropertyHandlerFlags::kNonMasking;
+  }
+
+  // In sloppy mode storing to global must succeed.
+  CheckGlobalInterceptorIC(      //
+      GenericInterceptorGetter,  //
+      GenericInterceptorSetter,  //
+      GenericInterceptorQuery,   //
+      flags,                     //
+      R"(
+        // Make interceptor behave like it has a read-only property "$y".
+        Object.defineProperty(globalThis, '_str_$y',
+                              {value: 153, writable: false});
+
+        let result = 0;
+
+        result += (typeof($x) === 'undefined' ? 0 : 10000);
+        result += ($y === 153                 ? 0 : 10000);
+
+        for (var i = 0; i < 20; i++) {
+          try {
+            $x = i;  // not intercepted, absent variable
+            result++;
+          } catch (e) {
+          }
+        }
+        for (var i = 0; i < 20; i++) {
+          try {
+            $y = i;  // intercepted, read only property
+            result++;
+          } catch (e) {
+          }
+        }
+
+        // Check contextual stores succeeded.
+        result += ($x === 19  ? 0 : 100);
+        result += ($y === 153 ? 0 : 1000);
+
+        result
+      )",
+      40);
+
+  // In strict mode storing to global must throw.
+  CheckGlobalInterceptorIC(      //
+      GenericInterceptorGetter,  //
+      GenericInterceptorSetter,  //
+      GenericInterceptorQuery,   //
+      flags,
+      R"(
+        'use strict';
+
+        // Make interceptor behave like it has a read-only property "$y".
+        Object.defineProperty(globalThis, '_str_$y',
+                              {value: 153, writable: false});
+
+        let result = 0;
+
+        result += (typeof($x) === 'undefined' ? 0 : 10000);
+        result += ($y === 153                 ? 0 : 10000);
+
+        for (var i = 0; i < 20; i++) {
+          try {
+            $x = i;  // not intercepted, absent variable
+          } catch (e) {
+            result++;
+          }
+        }
+        for (var i = 0; i < 20; i++) {
+          try {
+            $y = i;  // intercepted, read only property
+          } catch (e) {
+            result++;
+          }
+        }
+
+        // Check contextual stores did not happen.
+        result += (typeof($x) === 'undefined' ? 0 : 100);
+        result += ($y === 153                 ? 0 : 1000);
+
+        result
+      )",
+      40);
+}
+
+}  // namespace
+
+// Checks correctness of global objects with interceptor vs contextual stores.
+THREADED_TEST(StoreGlobalICWithGlobalNonMaskingInterceptor) {
+  const bool masking = false;
+  StoreGlobalICWithGlobalInterceptor(masking);
+}
+
+THREADED_TEST(StoreGlobalICWithGlobalMaskingInterceptor) {
+  const bool masking = true;
+  StoreGlobalICWithGlobalInterceptor(masking);
+}
+
 THREADED_TEST(LegacyInterceptorDoesNotSeeSymbols) {
   LocalContext env;
   v8::Isolate* isolate = CcTest::isolate();
@@ -1976,9 +2317,9 @@ THREADED_TEST(GenericInterceptorDoesSeeSymbols) {
   ExpectInt32("child._sym_age", 10);
 
   // Check that it also sees strings.
-  CompileRun("child.foo = 47");
-  ExpectInt32("child.foo", 47);
-  ExpectInt32("child._str_foo", 47);
+  CompileRun("child.$foo = 47");
+  ExpectInt32("child.$foo", 47);
+  ExpectInt32("child._str_$foo", 47);
 
   // Check that the interceptor can punt (in this case, on anonymous symbols).
   CompileRun("child[anon] = 31337");
@@ -2026,19 +2367,19 @@ THREADED_TEST(NamedPropertyHandlerGetter) {
 namespace {
 v8::Intercepted NotInterceptingPropertyDefineCallback(
     Local<Name> name, const v8::PropertyDescriptor& desc,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   return v8::Intercepted::kNo;
 }
 
 v8::Intercepted InterceptingPropertyDefineCallback(
     Local<Name> name, const v8::PropertyDescriptor& desc,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   return v8::Intercepted::kYes;
 }
 
 v8::Intercepted CheckDescriptorInDefineCallback(
     Local<Name> name, const v8::PropertyDescriptor& desc,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   CHECK(!desc.has_writable());
   CHECK(!desc.has_value());
   CHECK(!desc.has_enumerable());
@@ -2135,19 +2476,19 @@ THREADED_TEST(PropertyDefinerCallback) {
 namespace {
 v8::Intercepted NotInterceptingPropertyDefineCallbackIndexed(
     uint32_t index, const v8::PropertyDescriptor& desc,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   return v8::Intercepted::kNo;
 }
 
 v8::Intercepted InterceptingPropertyDefineCallbackIndexed(
     uint32_t index, const v8::PropertyDescriptor& desc,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   return v8::Intercepted::kYes;
 }
 
 v8::Intercepted CheckDescriptorInDefineCallbackIndexed(
     uint32_t index, const v8::PropertyDescriptor& desc,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   CHECK(!desc.has_writable());
   CHECK(!desc.has_value());
   CHECK(desc.has_enumerable());
@@ -2273,7 +2614,7 @@ THREADED_TEST(PropertyDefinerCallbackForFreeze) {
 namespace {
 v8::Intercepted CheckEnumerablePropertyDefineCallback(
     Local<Name> name, const v8::PropertyDescriptor& desc,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   CHECK(desc.has_value());
   CHECK_EQ(42, desc.value()
                    ->Int32Value(info.GetIsolate()->GetCurrentContext())
@@ -2314,7 +2655,7 @@ THREADED_TEST(PropertyDefinerCallbackEnumerable) {
 namespace {
 v8::Intercepted CheckConfigurablePropertyDefineCallback(
     Local<Name> name, const v8::PropertyDescriptor& desc,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   CHECK(desc.has_value());
   CHECK_EQ(42, desc.value()
                    ->Int32Value(info.GetIsolate()->GetCurrentContext())
@@ -2354,7 +2695,7 @@ THREADED_TEST(PropertyDefinerCallbackConfigurable) {
 namespace {
 v8::Intercepted CheckWritablePropertyDefineCallback(
     Local<Name> name, const v8::PropertyDescriptor& desc,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   CHECK(desc.has_writable());
   CHECK(desc.writable());
   return v8::Intercepted::kYes;
@@ -2390,7 +2731,7 @@ THREADED_TEST(PropertyDefinerCallbackWritable) {
 namespace {
 v8::Intercepted CheckGetterPropertyDefineCallback(
     Local<Name> name, const v8::PropertyDescriptor& desc,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   CHECK(desc.has_get());
   CHECK(!desc.has_set());
   return v8::Intercepted::kYes;
@@ -2426,7 +2767,7 @@ THREADED_TEST(PropertyDefinerCallbackWithGetter) {
 namespace {
 v8::Intercepted CheckSetterPropertyDefineCallback(
     Local<Name> name, const v8::PropertyDescriptor& desc,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   CHECK(desc.has_set());
   CHECK(!desc.has_get());
   return v8::Intercepted::kYes;
@@ -2461,14 +2802,14 @@ namespace {
 std::vector<std::string> definer_calls;
 v8::Intercepted LogDefinerCallsAndContinueCallback(
     Local<Name> name, const v8::PropertyDescriptor& desc,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   String::Utf8Value utf8(info.GetIsolate(), name);
   definer_calls.push_back(*utf8);
   return v8::Intercepted::kNo;
 }
 v8::Intercepted LogDefinerCallsAndStopCallback(
     Local<Name> name, const v8::PropertyDescriptor& desc,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   String::Utf8Value utf8(info.GetIsolate(), name);
   definer_calls.push_back(*utf8);
   return v8::Intercepted::kYes;
@@ -2656,6 +2997,55 @@ THREADED_TEST(PropertyDefinerCallbackInDefineNamedOwnIC) {
 }
 
 namespace {
+int descriptor_callback_count;
+v8::Intercepted CheckDescriptorInDefineNamedOwnICCallback(
+    Local<Name> name, const v8::PropertyDescriptor& desc,
+    const v8::PropertyCallbackInfo<Boolean>& info) {
+  ++descriptor_callback_count;
+  CHECK(desc.has_value());
+  CHECK_EQ(42, desc.value()
+                   ->Int32Value(info.GetIsolate()->GetCurrentContext())
+                   .FromJust());
+  CHECK(desc.has_writable());
+  CHECK(desc.writable());
+  CHECK(desc.has_enumerable());
+  CHECK(desc.enumerable());
+  CHECK(desc.has_configurable());
+  CHECK(desc.configurable());
+  return v8::Intercepted::kYes;
+}
+}  // namespace
+
+THREADED_TEST(PropertyDefinerCallbackDescriptorInDefineNamedOwnIC) {
+  v8::HandleScope scope(CcTest::isolate());
+  LocalContext env;
+  v8::Local<v8::FunctionTemplate> templ =
+      v8::FunctionTemplate::New(CcTest::isolate());
+  templ->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(
+      nullptr, nullptr, nullptr, nullptr, nullptr,
+      CheckDescriptorInDefineNamedOwnICCallback));
+  Local<Object> obj = templ->GetFunction(env.local())
+                          .ToLocalChecked()
+                          ->NewInstance(env.local())
+                          .ToLocalChecked();
+  env->Global()->Set(env.local(), v8_str("obj"), obj).FromJust();
+
+  descriptor_callback_count = 0;
+  CompileRun(R"(
+    class Base {
+      constructor(arg) {
+        return arg;
+      }
+    }
+    class Derived extends Base {
+      field = 42;
+    }
+    new Derived(obj);
+  )");
+  CHECK_EQ(1, descriptor_callback_count);
+}
+
+namespace {
 v8::Intercepted EmptyPropertyDescriptorCallback(
     Local<Name> name, const v8::PropertyCallbackInfo<v8::Value>& info) {
   return v8::Intercepted::kNo;
@@ -2733,7 +3123,8 @@ v8::Intercepted EchoIndexedProperty(
     uint32_t index, const v8::PropertyCallbackInfo<v8::Value>& info) {
   ApiTestFuzzer::Fuzz();
   CHECK(v8_num(637)
-            ->Equals(info.GetIsolate()->GetCurrentContext(), info.Data())
+            ->Equals(info.GetIsolate()->GetCurrentContext(),
+                     info.DataV2().As<v8::Value>())
             .FromJust());
   echo_indexed_call_count++;
   info.GetReturnValue().Set(v8_num(index));
@@ -2768,21 +3159,23 @@ THREADED_TEST(PropertyHandlerInPrototype) {
   v8::HandleScope scope(isolate);
 
   v8::Local<v8::FunctionTemplate> templ = v8::FunctionTemplate::New(isolate);
+  // Originally, the interceptor callbacks used to check receiver value passed
+  // to the callbacks, but this functionality was removed, so now the test just
+  // triggers interceptor callbacks which don't handle the requests.
   templ->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(
-      CheckThisIndexedPropertyHandler, CheckThisIndexedPropertySetter,
-      CheckThisIndexedPropertyQuery, CheckThisIndexedPropertyDeleter,
-      CheckThisIndexedPropertyEnumerator));
+      DummyIndexedPropertyGetter, DummyIndexedPropertySetter,
+      DummyIndexedPropertyQuery, DummyIndexedPropertyDeleter,
+      DummyIndexedPropertyEnumerator));
 
   templ->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(
-      CheckThisNamedPropertyHandler, CheckThisNamedPropertySetter,
-      CheckThisNamedPropertyQuery, CheckThisNamedPropertyDeleter,
-      CheckThisNamedPropertyEnumerator));
+      DummyNamedPropertyGetter, DummyNamedPropertySetter,
+      DummyNamedPropertyQuery, DummyNamedPropertyDeleter,
+      DummyNamedPropertyEnumerator));
 
   Local<v8::Object> bottom = templ->GetFunction(env.local())
                                  .ToLocalChecked()
                                  ->NewInstance(env.local())
                                  .ToLocalChecked();
-  bottom_global.Reset(isolate, bottom);
   Local<v8::Object> top = templ->GetFunction(env.local())
                               .ToLocalChecked()
                               ->NewInstance(env.local())
@@ -2792,8 +3185,8 @@ THREADED_TEST(PropertyHandlerInPrototype) {
                                  ->NewInstance(env.local())
                                  .ToLocalChecked();
 
-  bottom->SetPrototypeV2(env.local(), middle).FromJust();
-  middle->SetPrototypeV2(env.local(), top).FromJust();
+  bottom->SetPrototype(env.local(), middle).FromJust();
+  middle->SetPrototype(env.local(), top).FromJust();
   env->Global()->Set(env.local(), v8_str("obj"), bottom).FromJust();
 
   // Indexed and named get.
@@ -2814,8 +3207,6 @@ THREADED_TEST(PropertyHandlerInPrototype) {
 
   // Enumerators.
   CompileRun("for (var p in obj) ;");
-
-  bottom_global.Reset();
 }
 
 TEST(PropertyHandlerInPrototypeWithDefine) {
@@ -2824,21 +3215,23 @@ TEST(PropertyHandlerInPrototypeWithDefine) {
   v8::HandleScope scope(isolate);
 
   v8::Local<v8::FunctionTemplate> templ = v8::FunctionTemplate::New(isolate);
+  // Originally, the interceptor callbacks used to check receiver value passed
+  // to the callbacks, but this functionality was removed, so now the test just
+  // triggers interceptor callbacks which don't handle the requests.
   templ->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(
-      CheckThisIndexedPropertyHandler, CheckThisIndexedPropertySetter,
-      CheckThisIndexedPropertyDescriptor, CheckThisIndexedPropertyDeleter,
-      CheckThisIndexedPropertyEnumerator, CheckThisIndexedPropertyDefiner));
+      DummyIndexedPropertyGetter, DummyIndexedPropertySetter,
+      DummyIndexedPropertyDescriptor, DummyIndexedPropertyDeleter,
+      DummyIndexedPropertyEnumerator, DummyIndexedPropertyDefiner));
 
   templ->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(
-      CheckThisNamedPropertyHandler, CheckThisNamedPropertySetter,
-      CheckThisNamedPropertyDescriptor, CheckThisNamedPropertyDeleter,
-      CheckThisNamedPropertyEnumerator, CheckThisNamedPropertyDefiner));
+      DummyNamedPropertyGetter, DummyNamedPropertySetter,
+      DummyNamedPropertyDescriptor, DummyNamedPropertyDeleter,
+      DummyNamedPropertyEnumerator, DummyNamedPropertyDefiner));
 
   Local<v8::Object> bottom = templ->GetFunction(env.local())
                                  .ToLocalChecked()
                                  ->NewInstance(env.local())
                                  .ToLocalChecked();
-  bottom_global.Reset(isolate, bottom);
   Local<v8::Object> top = templ->GetFunction(env.local())
                               .ToLocalChecked()
                               ->NewInstance(env.local())
@@ -2848,8 +3241,8 @@ TEST(PropertyHandlerInPrototypeWithDefine) {
                                  ->NewInstance(env.local())
                                  .ToLocalChecked();
 
-  bottom->SetPrototypeV2(env.local(), middle).FromJust();
-  middle->SetPrototypeV2(env.local(), top).FromJust();
+  bottom->SetPrototype(env.local(), middle).FromJust();
+  middle->SetPrototype(env.local(), top).FromJust();
   env->Global()->Set(env.local(), v8_str("obj"), bottom).FromJust();
 
   // Indexed and named get.
@@ -2874,8 +3267,6 @@ TEST(PropertyHandlerInPrototypeWithDefine) {
   // Indexed and named propertyDescriptor.
   CompileRun("Object.getOwnPropertyDescriptor(obj, 2);");
   CompileRun("Object.getOwnPropertyDescriptor(obj, 'z');");
-
-  bottom_global.Reset();
 }
 
 namespace {
@@ -3334,7 +3725,7 @@ namespace {
 v8::Intercepted XPropertyGetter(
     Local<Name> property, const v8::PropertyCallbackInfo<v8::Value>& info) {
   ApiTestFuzzer::Fuzz();
-  CHECK(info.Data()->IsUndefined());
+  CHECK(info.DataV2().As<v8::Value>()->IsUndefined());
   info.GetReturnValue().Set(property);
   return v8::Intercepted::kYes;
 }
@@ -3387,7 +3778,7 @@ THREADED_TEST(NamedInterceptorDictionaryIC) {
       "interceptor_obj.x = 42;"
       "interceptor_obj.y = 10;"
       "delete interceptor_obj.y;"
-      "get_x(interceptor_obj)");
+      "for (var i = 0; i < 10; i++) get_x(interceptor_obj);");
   CHECK(result->Equals(context.local(), v8_str("x")).FromJust());
 }
 
@@ -3441,7 +3832,7 @@ namespace {
 v8::Intercepted SetXOnPrototypeGetter(
     Local<Name> property, const v8::PropertyCallbackInfo<v8::Value>& info) {
   // Set x on the prototype object and do not handle the get request.
-  v8::Local<v8::Value> proto = info.HolderV2()->GetPrototypeV2();
+  v8::Local<v8::Value> proto = info.Holder()->GetPrototype();
   proto.As<v8::Object>()
       ->Set(info.GetIsolate()->GetCurrentContext(), v8_str("x"),
             v8::Integer::New(info.GetIsolate(), 23))
@@ -3487,7 +3878,7 @@ v8::Intercepted IndexedPropertyGetter(
 
 v8::Intercepted IndexedPropertySetter(
     uint32_t index, Local<Value> value,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   if (index == 39) {
     // Side effects are allowed only when the property is present or throws.
     ApiTestFuzzer::Fuzz();
@@ -3543,7 +3934,7 @@ v8::Intercepted UnboxedDoubleIndexedPropertyGetter(
 
 v8::Intercepted UnboxedDoubleIndexedPropertySetter(
     uint32_t index, Local<Value> value,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   if (index < 25) {
     // Side effects are allowed only when the property is present or throws.
     ApiTestFuzzer::Fuzz();
@@ -3566,7 +3957,7 @@ void UnboxedDoubleIndexedPropertyEnumerator(
 }
 }  // namespace
 
-// Make sure that the the interceptor code in the runtime properly handles
+// Make sure that the interceptor code in the runtime properly handles
 // merging property name lists for double-array-backed arrays.
 THREADED_TEST(IndexedInterceptorUnboxedDoubleWithIndexedAccessor) {
   v8::Isolate* isolate = CcTest::isolate();
@@ -3595,62 +3986,6 @@ THREADED_TEST(IndexedInterceptorUnboxedDoubleWithIndexedAccessor) {
   Local<Script> key_count_check = v8_compile("key_count;");
   result = key_count_check->Run(context.local()).ToLocalChecked();
   CHECK(v8_num(40013)->Equals(context.local(), result).FromJust());
-}
-
-namespace {
-void SloppyArgsIndexedPropertyEnumerator(
-    const v8::PropertyCallbackInfo<v8::Array>& info) {
-  // Force the list of returned keys to be stored in a Arguments object.
-  Local<Script> indexed_property_names_script = v8_compile(
-      "function f(w,x) {"
-      " return arguments;"
-      "}"
-      "keys = f(0, 1, 2, 3);"
-      "keys;");
-  Local<Object> result =
-      indexed_property_names_script->Run(info.GetIsolate()->GetCurrentContext())
-          .ToLocalChecked()
-          .As<Object>();
-  // Have to populate the handle manually, as it's not Cast-able.
-  i::DirectHandle<i::JSReceiver> o =
-      v8::Utils::OpenDirectHandle<Object, i::JSReceiver>(result);
-  i::DirectHandle<i::JSArray> array(
-      i::UncheckedCast<i::JSArray>(*o),
-      reinterpret_cast<i::Isolate*>(info.GetIsolate()));
-  info.GetReturnValue().Set(v8::Utils::ToLocal(array));
-}
-
-v8::Intercepted SloppyIndexedPropertyGetter(
-    uint32_t index, const v8::PropertyCallbackInfo<v8::Value>& info) {
-  ApiTestFuzzer::Fuzz();
-  if (index < 4) {
-    info.GetReturnValue().Set(v8_num(index));
-    return v8::Intercepted::kYes;
-  }
-  return v8::Intercepted::kNo;
-}
-}  // namespace
-
-// Make sure that the the interceptor code in the runtime properly handles
-// merging property name lists for non-string arguments arrays.
-THREADED_TEST(IndexedInterceptorSloppyArgsWithIndexedAccessor) {
-  v8::Isolate* isolate = CcTest::isolate();
-  v8::HandleScope scope(isolate);
-  Local<ObjectTemplate> templ = ObjectTemplate::New(isolate);
-  templ->SetHandler(v8::IndexedPropertyHandlerConfiguration(
-      SloppyIndexedPropertyGetter, nullptr, nullptr, nullptr,
-      SloppyArgsIndexedPropertyEnumerator));
-  LocalContext context;
-  context->Global()
-      ->Set(context.local(), v8_str("obj"),
-            templ->NewInstance(context.local()).ToLocalChecked())
-      .FromJust();
-  Local<Script> create_args_script = v8_compile(
-      "var key_count = 0;"
-      "for (x in obj) {key_count++;} key_count;");
-  Local<Value> result =
-      create_args_script->Run(context.local()).ToLocalChecked();
-  CHECK(v8_num(4)->Equals(context.local(), result).FromJust());
 }
 
 namespace {
@@ -3938,8 +4273,8 @@ THREADED_TEST(IndexedInterceptorOnProto) {
 
 namespace {
 
-void CheckIndexedInterceptorHasIC(v8::IndexedPropertyGetterCallbackV2 getter,
-                                  v8::IndexedPropertyQueryCallbackV2 query,
+void CheckIndexedInterceptorHasIC(v8::IndexedPropertyGetterCallback getter,
+                                  v8::IndexedPropertyQueryCallback query,
                                   const char* source, int expected) {
   v8::Isolate* isolate = CcTest::isolate();
   v8::HandleScope scope(isolate);
@@ -5018,7 +5353,7 @@ int interceptor_ic_exception_set_count = 0;
 
 v8::Intercepted InterceptorICExceptionSetter(
     Local<Name> key, Local<Value> value,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   if (++interceptor_ic_exception_set_count > 20) {
     // Side effects are allowed only when the property is present or throws.
     ApiTestFuzzer::Fuzz();
@@ -5056,8 +5391,7 @@ THREADED_TEST(NullNamedInterceptor) {
   v8::Isolate* isolate = CcTest::isolate();
   v8::HandleScope scope(isolate);
   v8::Local<v8::ObjectTemplate> templ = ObjectTemplate::New(isolate);
-  templ->SetHandler(v8::NamedPropertyHandlerConfiguration(
-      static_cast<v8::NamedPropertyGetterCallback>(nullptr)));
+  templ->SetHandler(v8::NamedPropertyHandlerConfiguration(nullptr));
   LocalContext context;
   templ->Set(CcTest::isolate(), "x", v8_num(42));
   v8::Local<v8::Object> obj =
@@ -5074,8 +5408,7 @@ THREADED_TEST(NullIndexedInterceptor) {
   v8::Isolate* isolate = CcTest::isolate();
   v8::HandleScope scope(isolate);
   v8::Local<v8::ObjectTemplate> templ = ObjectTemplate::New(isolate);
-  templ->SetHandler(v8::IndexedPropertyHandlerConfiguration(
-      static_cast<v8::IndexedPropertyGetterCallbackV2>(nullptr)));
+  templ->SetHandler(v8::IndexedPropertyHandlerConfiguration(nullptr));
   LocalContext context;
   templ->Set(CcTest::isolate(), "42", v8_num(42));
   v8::Local<v8::Object> obj =
@@ -5323,11 +5656,9 @@ THREADED_TEST(GetOwnPropertyNamesWithInterceptor) {
   obj_template->Set(isolate, "7", v8::Integer::New(isolate, 7));
   obj_template->Set(isolate, "x", v8::Integer::New(isolate, 42));
   obj_template->SetHandler(v8::IndexedPropertyHandlerConfiguration(
-      static_cast<v8::IndexedPropertyGetterCallbackV2>(nullptr), nullptr,
-      nullptr, nullptr, IndexedPropertyEnumerator));
+      nullptr, nullptr, nullptr, nullptr, IndexedPropertyEnumerator));
   obj_template->SetHandler(v8::NamedPropertyHandlerConfiguration(
-      static_cast<v8::NamedPropertyGetterCallback>(nullptr), nullptr, nullptr,
-      nullptr, NamedPropertyEnumerator));
+      nullptr, nullptr, nullptr, nullptr, NamedPropertyEnumerator));
 
   LocalContext context;
   v8::Local<v8::Object> global = context->Global();
@@ -5392,8 +5723,7 @@ THREADED_TEST(GetOwnPropertyNamesWithIndexedInterceptorExceptions_regress4026) {
   obj_template->Set(isolate, "x", v8::Integer::New(isolate, 42));
   // First just try a failing indexed interceptor.
   obj_template->SetHandler(v8::IndexedPropertyHandlerConfiguration(
-      static_cast<v8::IndexedPropertyGetterCallbackV2>(nullptr), nullptr,
-      nullptr, nullptr, IndexedPropertyEnumeratorException));
+      nullptr, nullptr, nullptr, nullptr, IndexedPropertyEnumeratorException));
 
   LocalContext context;
   v8::Local<v8::Object> global = context->Global();
@@ -5479,15 +5809,10 @@ struct PreprocessExceptionTestConfig {
   bool descriptor_should_throw : 1 = false;
 };
 
-// This tag value has been picked arbitrarily between 0 and
-// V8_EXTERNAL_POINTER_TAG_COUNT.
-constexpr v8::ExternalPointerTypeTag kTestConfigTag = 14;
-
 template <typename T>
 PreprocessExceptionTestConfig* GetPETConfig(
     const v8::PropertyCallbackInfo<T>& info) {
-  return reinterpret_cast<PreprocessExceptionTestConfig*>(
-      v8::External::Cast(*info.Data())->Value(kTestConfigTag));
+  return GetData<PreprocessExceptionTestConfig>(info);
 }
 
 const char* ToString(v8::ExceptionContext kind) {
@@ -5546,7 +5871,7 @@ void PreprocessExceptionTestCallback(v8::ExceptionPropagationMessage info) {
   String::Utf8Value property_name(isolate, info.GetPropertyName());
   String::Utf8Value message(isolate, message_value);
 
-  v8::base::ScopedVector<char> buf(256);
+  std::array<char, 256> buf;
   v8::base::SNPrintF(buf, "%s:%s:%s: %s", *interface_name, *property_name,
                      ToString(info.GetExceptionContext()), *message);
 
@@ -5593,7 +5918,7 @@ v8::Intercepted PETNamedGetter(Local<Name> name,
   return v8::Intercepted::kYes;
 }
 v8::Intercepted PETNamedSetter(Local<Name> name, Local<Value> value,
-                               const v8::PropertyCallbackInfo<void>& info) {
+                               const v8::PropertyCallbackInfo<Boolean>& info) {
   info.GetIsolate()->ThrowError("Named setter failed.");
   return v8::Intercepted::kYes;
 }
@@ -5604,7 +5929,7 @@ v8::Intercepted PETNamedDeleter(
 }
 v8::Intercepted PETNamedDefiner(Local<Name> name,
                                 const v8::PropertyDescriptor& desc,
-                                const v8::PropertyCallbackInfo<void>& info) {
+                                const v8::PropertyCallbackInfo<Boolean>& info) {
   info.GetIsolate()->ThrowError("Named definer failed.");
   return v8::Intercepted::kYes;
 }
@@ -5648,8 +5973,9 @@ v8::Intercepted PETIndexedGetter(uint32_t index,
   }
   return v8::Intercepted::kYes;
 }
-v8::Intercepted PETIndexedSetter(uint32_t index, Local<Value> value,
-                                 const v8::PropertyCallbackInfo<void>& info) {
+v8::Intercepted PETIndexedSetter(
+    uint32_t index, Local<Value> value,
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   info.GetIsolate()->ThrowError("Indexed setter failed.");
   return v8::Intercepted::kYes;
 }
@@ -5658,9 +5984,9 @@ v8::Intercepted PETIndexedDeleter(
   info.GetIsolate()->ThrowError("Indexed deleter failed.");
   return v8::Intercepted::kYes;
 }
-v8::Intercepted PETIndexedDefiner(uint32_t index,
-                                  const v8::PropertyDescriptor& desc,
-                                  const v8::PropertyCallbackInfo<void>& info) {
+v8::Intercepted PETIndexedDefiner(
+    uint32_t index, const v8::PropertyDescriptor& desc,
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   info.GetIsolate()->ThrowError("Indexed definer failed.");
   return v8::Intercepted::kYes;
 }
@@ -5936,13 +6262,13 @@ TEST(PreprocessExceptionFromInterceptorsWithoutDescriptorCallback) {
       nullptr,  // enumerator
       PETNamedDefiner,
       nullptr,  // descriptor
-      v8::External::New(isolate, &config, kTestConfigTag)));
+      MakeData(isolate, &config)));
   obj_template->SetHandler(v8::IndexedPropertyHandlerConfiguration(
       PETIndexedGetter, PETIndexedSetter, PETIndexedQuery, PETIndexedDeleter,
       nullptr,  // enumerator
       PETIndexedDefiner,
       nullptr,  // descriptor
-      v8::External::New(isolate, &config, kTestConfigTag)));
+      MakeData(isolate, &config)));
 
   LocalContext env;
   Local<Context> ctx = env.local();
@@ -5974,13 +6300,11 @@ TEST(PreprocessExceptionFromInterceptorsWithDescriptorCallback) {
   obj_template->SetHandler(v8::NamedPropertyHandlerConfiguration(
       PETNamedGetter, PETNamedSetter, PETNamedQuery, PETNamedDeleter,
       nullptr,  // enumerator
-      PETNamedDefiner, PETNamedDescriptor,
-      v8::External::New(isolate, &config, kTestConfigTag)));
+      PETNamedDefiner, PETNamedDescriptor, MakeData(isolate, &config)));
   obj_template->SetHandler(v8::IndexedPropertyHandlerConfiguration(
       PETIndexedGetter, PETIndexedSetter, PETIndexedQuery, PETIndexedDeleter,
       nullptr,  // enumerator
-      PETIndexedDefiner, PETIndexedDescriptor,
-      v8::External::New(isolate, &config, kTestConfigTag)));
+      PETIndexedDefiner, PETIndexedDescriptor, MakeData(isolate, &config)));
 
   LocalContext env;
   Local<Context> ctx = env.local();
@@ -5993,6 +6317,371 @@ TEST(PreprocessExceptionFromInterceptorsWithDescriptorCallback) {
   TestPreprocessExceptionFromInterceptors(isolate, config, ctx, obj,
                                           is_descriptor_callback_available);
 }
+
+#if V8_ENABLE_WEBASSEMBLY && !defined(V8_ENABLE_CET_SHADOW_STACK)
+namespace {
+
+void InvokeArgAndMaybeThrowCallback(
+    const v8::FunctionCallbackInfo<v8::Value>& info) {
+  v8::Isolate* isolate = info.GetIsolate();
+  if (info.Length() > 0 && info[0]->IsFunction()) {
+    v8::Local<v8::Context> context = isolate->GetCurrentContext();
+    std::ignore = info[0].As<v8::Function>()->Call(context, context->Global(),
+                                                   0, nullptr);
+  }
+  if (info.Length() > 1 && info[1]->IsTrue()) {
+    isolate->ThrowError("Direct callback error.");
+  }
+}
+
+v8::Intercepted UnwindInnerStackThenThrowGetter(
+    v8::Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Value>& info) {
+  v8::Isolate* isolate = info.GetIsolate();
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  CompileRun(ctx, "try { globalThis.stress_throw(); } catch {}")
+      .ToLocalChecked();
+  isolate->ThrowError("After nested unwind.");
+  return v8::Intercepted::kYes;
+}
+
+void SecondaryStackFastApiCallback(v8::Local<v8::Object> receiver, int32_t mode,
+                                   v8::FastApiCallbackOptions& options) {
+  v8::Isolate* isolate = options.isolate;
+  v8::HandleScope handle_scope(isolate);
+  if (mode == 1 || mode == 3) {
+    v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+    const char* holder_name =
+        mode == 1 ? "interceptor_obj" : "unwind_interceptor_obj";
+    v8::Local<v8::Object> obj = ctx->Global()
+                                    ->Get(ctx, v8_str(holder_name))
+                                    .ToLocalChecked()
+                                    .As<v8::Object>();
+    std::ignore = obj->Get(ctx, v8_str("prop"));
+  } else if (mode == 2) {
+    isolate->ThrowError("Fast API error.");
+  }
+}
+
+#ifdef V8_USE_SIMULATOR_WITH_GENERIC_C_CALLS
+v8::AnyCType SecondaryStackFastApiCallbackPatch(v8::AnyCType receiver,
+                                                v8::AnyCType mode,
+                                                v8::AnyCType options) {
+  v8::AnyCType ret;
+  SecondaryStackFastApiCallback(receiver.object_value, mode.int32_value,
+                                *options.options_value);
+  return ret;
+}
+#endif  // V8_USE_SIMULATOR_WITH_GENERIC_C_CALLS
+
+void SecondaryStackSlowApiCallback(
+    const v8::FunctionCallbackInfo<v8::Value>& info) {
+  v8::Isolate* isolate = info.GetIsolate();
+  v8::HandleScope handle_scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  int32_t mode = info[0]->Int32Value(ctx).FromJust();
+  CHECK(mode == 1 || mode == 3);
+  const char* holder_name =
+      mode == 1 ? "interceptor_obj" : "unwind_interceptor_obj";
+  v8::Local<v8::Object> obj = ctx->Global()
+                                  ->Get(ctx, v8_str(holder_name))
+                                  .ToLocalChecked()
+                                  .As<v8::Object>();
+  std::ignore = obj->Get(ctx, v8_str("prop"));
+}
+
+void RunPreprocessExceptionOnWasmSecondaryStackTest(v8::Isolate* isolate,
+                                                    void* reserved_pages,
+                                                    size_t reserve_size) {
+  v8::HandleScope handle_scope(isolate);
+  isolate->SetExceptionPropagationCallback(PreprocessExceptionTestCallback);
+
+  v8::Local<v8::FunctionTemplate> ctor =
+      v8::FunctionTemplate::New(isolate, InvokeArgAndMaybeThrowCallback);
+  ctor->SetClassName(v8_str("MyClass"));
+
+  PreprocessExceptionTestConfig pet_config;
+  pet_config.getter_should_throw = true;
+  v8::Local<v8::FunctionTemplate> interceptor_ctor =
+      v8::FunctionTemplate::New(isolate);
+  interceptor_ctor->SetClassName(v8_str("InterceptorHolder"));
+  interceptor_ctor->InstanceTemplate()->SetHandler(
+      v8::NamedPropertyHandlerConfiguration(PETNamedGetter, nullptr, nullptr,
+                                            nullptr, nullptr,
+                                            MakeData(isolate, &pet_config)));
+
+  v8::Local<v8::FunctionTemplate> unwind_interceptor_ctor =
+      v8::FunctionTemplate::New(isolate);
+  unwind_interceptor_ctor->SetClassName(v8_str("UnwindHolder"));
+  unwind_interceptor_ctor->InstanceTemplate()->SetHandler(
+      v8::NamedPropertyHandlerConfiguration(UnwindInnerStackThenThrowGetter));
+
+#ifdef V8_USE_SIMULATOR_WITH_GENERIC_C_CALLS
+  v8::CFunction c_func = v8::CFunction::Make(
+      SecondaryStackFastApiCallback, SecondaryStackFastApiCallbackPatch);
+#else
+  v8::CFunction c_func = v8::CFunction::Make(SecondaryStackFastApiCallback);
+#endif
+  v8::Local<v8::FunctionTemplate> fast_api_tpl = v8::FunctionTemplate::New(
+      isolate, SecondaryStackSlowApiCallback, v8::Local<v8::Value>(),
+      v8::Local<v8::Signature>(), 1, v8::ConstructorBehavior::kThrow,
+      v8::SideEffectType::kHasSideEffect, &c_func);
+
+  v8::Local<v8::Context> ctx = v8::Context::New(isolate);
+  v8::Context::Scope context_scope(ctx);
+
+  v8::Local<v8::Object> global = ctx->Global();
+  global->Set(ctx, v8_str("MyClass"), ctor->GetFunction(ctx).ToLocalChecked())
+      .FromJust();
+  global
+      ->Set(ctx, v8_str("interceptor_obj"),
+            interceptor_ctor->InstanceTemplate()
+                ->NewInstance(ctx)
+                .ToLocalChecked())
+      .FromJust();
+  global
+      ->Set(ctx, v8_str("unwind_interceptor_obj"),
+            unwind_interceptor_ctor->InstanceTemplate()
+                ->NewInstance(ctx)
+                .ToLocalChecked())
+      .FromJust();
+  global
+      ->Set(ctx, v8_str("fast_api"),
+            fast_api_tpl->GetFunction(ctx).ToLocalChecked())
+      .FromJust();
+
+  CompileRun(
+      ctx,
+      "const vec = (...b) => [b.length, ...b];"
+      "const str = s => vec(...Array.from(s, c => c.charCodeAt(0)));"
+      "const bytes = new Uint8Array(["
+      "  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,"
+      "  1, ...vec(5,"
+      "    0x60, 1, 0x6f, 0,"              // 0: (externref) -> ()
+      "    0x60, 2, 0x6f, 0x7f, 1, 0x7f,"  // 1: (externref, i32) -> i32
+      "    0x60, 1, 0x7f, 0,"              // 2: (i32) -> ()
+      "    0x60, 2, 0x6f, 0x6f, 1, 0x7f,"  // 3: (externref, externref) -> i32
+      "    0x60, 1, 0x7f, 1, 0x6f),"       // 4: (i32) -> externref
+      "  2, ...vec(3,"
+      "    ...str('m'), ...str('tag'), 4, 0, 0,"
+      "    ...str('wasm:js-string'), ...str('charCodeAt'), 0, 1,"
+      "    ...str('m'), ...str('fast_api'), 0, 2),"
+      "  3, ...vec(2, 3, 4),"
+      "  7, ...vec(2,"
+      "    ...str('probe'), 0, 2,"
+      "    ...str('call_fast'), 0, 3),"
+      "  10, ...vec(2,"
+      // probe(exn, s): charCodeAt(s, 0) + (try_table { throw exn },
+      // charCodeAt(s, 0))
+      "    ...vec(0,"
+      "      0x20, 1, 0x41, 0, 0x10, 0,"
+      "      0x02, 0x40, 0x1f, 0x40, 1, 0x02, 0,"
+      "        0x20, 0, 0x08, 0,"
+      "      0x0b, 0x0b,"
+      "      0x20, 1, 0x41, 0, 0x10, 0,"
+      "      0x6a, 0x0b),"
+      // call_fast(mode): try_table (catch tag 0) { fast_api(mode) }
+      "    ...vec(0,"
+      "      0x02, 0x6f, 0x1f, 0x40, 1, 0x00, 0, 0,"
+      "        0x20, 0, 0x10, 1,"
+      "      0x0b, 0xd0, 0x6f, 0x0b, 0x0b))"
+      "]);"
+      "const mod = new WebAssembly.Module(bytes, {builtins: ['js-string']});"
+      "const inst = new WebAssembly.Instance(mod, {"
+      "  m: {tag: WebAssembly.JSTag, fast_api: globalThis.fast_api}"
+      "});"
+      "globalThis.probe_raw = inst.exports.probe;"
+      "globalThis.promising_probe = WebAssembly.promising(inst.exports.probe);"
+      "globalThis.promising_call_fast ="
+      "    WebAssembly.promising(inst.exports.call_fast);")
+      .ToLocalChecked();
+
+  if (!i::v8_flags.liftoff_only && !i::v8_flags.disable_optimizing_compilers) {
+    CompileRun(ctx, "%WasmTierUpFunction(globalThis.probe_raw);")
+        .ToLocalChecked();
+  }
+
+  if (reserved_pages != nullptr) {
+    CHECK(
+        i::GetPlatformPageAllocator()->FreePages(reserved_pages, reserve_size));
+  }
+
+  // 1. Wasm `throw` caught locally on a JSPI secondary stack inside an API
+  // callback must NOT trigger ExceptionPropagationCallback (nor run JS getters
+  // that transition `s` into a ThinString mid-function).
+  CompileRun(ctx,
+             "globalThis.getter_ran = false;"
+             "const key = {['A'.repeat(32)]: 1};"
+             "const s = String.fromCharCode(...new Array(32).fill(65));"
+             "%SimulateNewspaceFull();"
+             "const exn = {"
+             "  get message() {"
+             "    ({})[s];"
+             "    globalThis.getter_ran = true;"
+             "    return 'wasm error';"
+             "  }"
+             "};"
+             "globalThis.probe_result = -1;"
+             "new MyClass(() => {"
+             "  promising_probe(exn, s).then(v => {"
+             "    globalThis.probe_result = v;"
+             "  });"
+             "}, false);")
+      .ToLocalChecked();
+  isolate->PerformMicrotaskCheckpoint();
+  CHECK(CompileRun(ctx, "!globalThis.getter_ran")
+            .ToLocalChecked()
+            ->BooleanValue(isolate));
+  CHECK_EQ(130, CompileRun(ctx, "globalThis.probe_result")
+                    .ToLocalChecked()
+                    ->Int32Value(ctx)
+                    .FromJust());
+
+  // 2. An exception thrown directly by the API callback on the central stack
+  // after the JSPI call returns must still be preprocessed.
+  {
+    v8::TryCatch try_catch(isolate);
+    std::ignore = CompileRun(
+        ctx,
+        "new MyClass(() => promising_probe({message: 'inner'}, 'B'.repeat(32)),"
+        "            true);");
+    CheckMessage(try_catch, ":MyClass:Constructor: Direct callback error.");
+  }
+
+  // 3. An API interceptor invoked from C++ while the topmost V8 frame is on a
+  // JSPI secondary stack must still have its direct exception preprocessed.
+  CompileRun(ctx,
+             "globalThis.caught_msg = '';"
+             "new MyClass(() => {"
+             "  promising_call_fast(1).then(e => {"
+             "    globalThis.caught_msg = e.message;"
+             "  });"
+             "}, false);")
+      .ToLocalChecked();
+  isolate->PerformMicrotaskCheckpoint();
+  {
+    v8::Local<v8::Value> msg =
+        CompileRun(ctx, "globalThis.caught_msg").ToLocalChecked();
+    v8::String::Utf8Value utf8(isolate, msg);
+    CHECK_EQ(std::string(*utf8),
+             std::string(
+                 "InterceptorHolder:prop:NamedGetter: Named getter failed."));
+  }
+
+#ifdef V8_ENABLE_TURBOFAN
+  // 4. A direct ThrowError inside a Wasm Fast API call (WASM_TO_JS frame on the
+  // JSPI secondary stack) must not crash or be misattributed to an outer API
+  // callback.
+  if (i::v8_flags.turbo_fast_api_calls) {
+    CompileRun(ctx,
+               "globalThis.caught_msg = '';"
+               "new MyClass(() => {"
+               "  promising_call_fast(2).then(e => {"
+               "    globalThis.caught_msg = e.message;"
+               "  });"
+               "}, false);")
+        .ToLocalChecked();
+    isolate->PerformMicrotaskCheckpoint();
+    v8::Local<v8::Value> msg =
+        CompileRun(ctx, "globalThis.caught_msg").ToLocalChecked();
+    v8::String::Utf8Value utf8(isolate, msg);
+    CHECK_EQ(std::string(*utf8), std::string("Fast API error."));
+  }
+#endif  // V8_ENABLE_TURBOFAN
+
+  // 5. Unwinding an inner secondary stack across a stack boundary via
+  // UnwindAndFindHandler() inside an API callback must restore
+  // thread_local_top()->central_stack_sp_ to the outer secondary stack's entry
+  // SP, so a subsequent direct throw from that API callback is still
+  // preprocessed.
+  {
+    i::FlagScope<bool> stress_switch(&i::v8_flags.stress_wasm_stack_switching,
+                                     true);
+    CompileRun(
+        ctx,
+        "const stress_bytes = new Uint8Array(["
+        "  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,"
+        "  1, ...vec(1, 0x60, 0, 0),"
+        "  3, ...vec(1, 0),"
+        "  7, ...vec(1, ...str('stress_throw'), 0, 0),"
+        "  10, ...vec(1, ...vec(0, 0x00, 0x0b))"
+        "]);"
+        "globalThis.stress_throw ="
+        "    new WebAssembly.Instance(new WebAssembly.Module(stress_bytes))"
+        "        .exports.stress_throw;"
+        "globalThis.caught_msg = '';"
+        "new MyClass(() => {"
+        "  promising_call_fast(3).then(e => {"
+        "    globalThis.caught_msg = e.message;"
+        "  });"
+        "}, false);")
+        .ToLocalChecked();
+    isolate->PerformMicrotaskCheckpoint();
+    v8::Local<v8::Value> msg =
+        CompileRun(ctx, "globalThis.caught_msg").ToLocalChecked();
+    v8::String::Utf8Value utf8(isolate, msg);
+    CHECK_EQ(
+        std::string(*utf8),
+        std::string("UnwindHolder:prop:NamedGetter: After nested unwind."));
+  }
+
+  isolate->SetExceptionPropagationCallback(nullptr);
+}
+
+class WasmSecondaryStackExceptionThread
+    : public v8::internal::SandboxableThread {
+ public:
+  WasmSecondaryStackExceptionThread(void* reserved_pages, size_t reserve_size)
+      : SandboxableThread(
+            Options("WasmSecondaryStackExceptionThread", 16 * 1024 * 1024)),
+        reserved_pages_(reserved_pages),
+        reserve_size_(reserve_size) {}
+
+  void Run() override {
+    v8::Isolate::CreateParams create_params;
+    create_params.array_buffer_allocator = CcTest::array_buffer_allocator();
+    v8::Isolate* isolate = v8::Isolate::New(create_params);
+    {
+      v8::Isolate::Scope isolate_scope(isolate);
+      RunPreprocessExceptionOnWasmSecondaryStackTest(isolate, reserved_pages_,
+                                                     reserve_size_);
+    }
+    isolate->Dispose();
+  }
+
+ private:
+  void* reserved_pages_;
+  size_t reserve_size_;
+};
+
+}  // namespace
+
+TEST(PreprocessExceptionOnWasmSecondaryStack) {
+  if (i::v8_flags.jitless || i::v8_flags.wasm_jitless) return;
+
+  i::v8_flags.experimental_report_exceptions_from_callbacks.Set(true);
+  i::v8_flags.allow_natives_syntax.Set(true);
+  i::v8_flags.wasm_unsafe_fast_api_wrapper.Set(true);
+#ifdef DEBUG
+  i::v8_flags.turboshaft_verify_load_elimination.Set(true);
+#endif
+
+  // Test on a worker thread after freeing reserved pages above its stack,
+  // placing the JSPI secondary stack at a higher address than the central stack
+  // (reproducing crbug.com/575939904).
+  v8::PageAllocator* allocator = i::GetPlatformPageAllocator();
+  size_t page_size = allocator->AllocatePageSize();
+  size_t reserve_size = 16 * 1024 * 1024;
+  void* reserved_pages = allocator->AllocatePages(
+      nullptr, reserve_size, page_size, v8::PageAllocator::kNoAccess);
+  WasmSecondaryStackExceptionThread thread(reserved_pages, reserve_size);
+  CHECK(thread.Start());
+  thread.Join();
+
+  // Also test with the JSPI secondary stack mapped below the main thread's
+  // central stack.
+  RunPreprocessExceptionOnWasmSecondaryStackTest(CcTest::isolate(), nullptr, 0);
+}
+#endif  // V8_ENABLE_WEBASSEMBLY && !defined(V8_ENABLE_CET_SHADOW_STACK)
 
 namespace {
 
@@ -6007,9 +6696,9 @@ Local<Object> BuildWrappedObject(v8::Isolate* isolate, T* data) {
 }
 
 template <typename T>
-T* GetWrappedObject(Local<Value> data) {
+T* GetWrappedObject(Local<Data> data) {
   return reinterpret_cast<T*>(
-      Object::Cast(*data)->GetAlignedPointerFromInternalField(
+      data.As<Value>().As<Object>()->GetAlignedPointerFromInternalField(
           0, kApiInterceptorTag));
 }
 
@@ -6023,10 +6712,10 @@ struct ShouldInterceptData {
   bool should_intercept;
 };
 
-v8::Intercepted ShouldNamedInterceptor(
+v8::Intercepted ShouldNamedGetterInterceptor(
     Local<Name> name, const v8::PropertyCallbackInfo<Value>& info) {
-  CheckReturnValue(info, FUNCTION_ADDR(ShouldNamedInterceptor));
-  auto data = GetWrappedObject<ShouldInterceptData>(info.Data());
+  CheckReturnValue(info, FUNCTION_ADDR(ShouldNamedGetterInterceptor));
+  auto data = GetWrappedObject<ShouldInterceptData>(info.DataV2());
   if (!data->should_intercept) return v8::Intercepted::kNo;
   // Side effects are allowed only when the property is present or throws.
   ApiTestFuzzer::Fuzz();
@@ -6034,43 +6723,33 @@ v8::Intercepted ShouldNamedInterceptor(
   return v8::Intercepted::kYes;
 }
 
-}  // namespace
-
-THREADED_TEST(NonMaskingInterceptorOwnProperty) {
-  auto isolate = CcTest::isolate();
-  v8::HandleScope handle_scope(isolate);
-  LocalContext context;
-
-  ShouldInterceptData intercept_data;
-  intercept_data.value = 239;
-  intercept_data.should_intercept = true;
-
-  auto interceptor_templ = v8::ObjectTemplate::New(isolate);
-  v8::NamedPropertyHandlerConfiguration conf(ShouldNamedInterceptor);
-  conf.flags = v8::PropertyHandlerFlags::kNonMasking;
-  conf.data = BuildWrappedObject<ShouldInterceptData>(isolate, &intercept_data);
-  interceptor_templ->SetHandler(conf);
-
-  auto interceptor =
-      interceptor_templ->NewInstance(context.local()).ToLocalChecked();
-  context->Global()
-      ->Set(context.local(), v8_str("obj"), interceptor)
-      .FromJust();
-
-  ExpectInt32("obj.whatever", 239);
-
-  CompileRun("obj.whatever = 4;");
-
-  // obj.whatever exists, thus it is not affected by the non-masking
-  // interceptor.
-  ExpectInt32("obj.whatever", 4);
-
-  CompileRun("delete obj.whatever;");
-  ExpectInt32("obj.whatever", 239);
+v8::Intercepted ShouldIndexedGetterInterceptor(
+    uint32_t index, const v8::PropertyCallbackInfo<Value>& info) {
+  CheckReturnValue(info, FUNCTION_ADDR(ShouldIndexedGetterInterceptor));
+  auto data = GetWrappedObject<ShouldInterceptData>(info.DataV2());
+  if (!data->should_intercept) return v8::Intercepted::kNo;
+  // Side effects are allowed only when the property is present or throws.
+  ApiTestFuzzer::Fuzz();
+  info.GetReturnValue().Set(v8_num(data->value));
+  return v8::Intercepted::kYes;
 }
 
+v8::Intercepted ShouldNamedSetterInterceptor(
+    Local<Name> name, Local<Value> value,
+    const v8::PropertyCallbackInfo<Boolean>& info) {
+  CheckReturnValue(info, FUNCTION_ADDR(ShouldNamedSetterInterceptor));
+  auto data = GetWrappedObject<ShouldInterceptData>(info.DataV2());
+  if (!data->should_intercept) return v8::Intercepted::kNo;
+  // Side effects are allowed only when the property is present or throws.
+  ApiTestFuzzer::Fuzz();
+  Local<Context> context = info.GetIsolate()->GetCurrentContext();
+  if (value->IsInt32()) {
+    USE(value->Int32Value(context).To(&data->value));
+  }
+  return v8::Intercepted::kYes;
+}
 
-THREADED_TEST(NonMaskingInterceptorPrototypeProperty) {
+void TestNonMaskingInterceptorOwnProperty(bool with_setter) {
   auto isolate = CcTest::isolate();
   v8::HandleScope handle_scope(isolate);
   LocalContext context;
@@ -6080,7 +6759,103 @@ THREADED_TEST(NonMaskingInterceptorPrototypeProperty) {
   intercept_data.should_intercept = true;
 
   auto interceptor_templ = v8::ObjectTemplate::New(isolate);
-  v8::NamedPropertyHandlerConfiguration conf(ShouldNamedInterceptor);
+  v8::NamedPropertyHandlerConfiguration conf(ShouldNamedGetterInterceptor);
+  if (with_setter) conf.setter = ShouldNamedSetterInterceptor;
+  conf.flags = v8::PropertyHandlerFlags::kNonMasking;
+  conf.data = BuildWrappedObject<ShouldInterceptData>(isolate, &intercept_data);
+  interceptor_templ->SetHandler(conf);
+
+  auto interceptor =
+      interceptor_templ->NewInstance(context.local()).ToLocalChecked();
+  context->Global()
+      ->Set(context.local(), v8_str("obj"), interceptor)
+      .FromJust();
+  auto i_interceptor = v8::Utils::OpenHandle(*interceptor);
+
+  CompileRun(
+      "function get() { return obj.whatever; } "
+      "function set(v) { obj.whatever = v; } "
+      "function trainICs() { "
+      "  for (var i = 0; i < 20; i++) {"
+      "    var v = get();"
+      "    set(v);"
+      "  }"
+      "}"
+      "trainICs();");
+  CHECK_EQ(intercept_data.value, 239);
+
+  ExpectInt32("obj.whatever", 239);
+  ExpectInt32("get()", 239);
+
+  CompileRun("obj.whatever = 4;");
+  if (with_setter) {
+    CHECK_EQ(i_interceptor->map()->NumberOfOwnDescriptors(), 0);
+    CHECK_EQ(intercept_data.value, 4);
+    ExpectInt32("obj.whatever", 4);
+
+    // Store through IC should also trigger setter callback.
+    CompileRun("set(44);");
+    CHECK_EQ(intercept_data.value, 44);
+    ExpectInt32("obj.whatever", 44);
+
+  } else {
+    // No interceptor setter -> store adds property to the receiver.
+    CHECK_EQ(i_interceptor->map()->NumberOfOwnDescriptors(), 1);
+    CHECK_EQ(intercept_data.value, 239);
+
+    // obj.whatever exists, thus it is not affected by the non-masking
+    // interceptor.
+    ExpectInt32("obj.whatever", 4);
+
+    // Stores through ICs should also store to the object.
+    CompileRun("trainICs(); set(55);");
+    CHECK_EQ(intercept_data.value, 239);
+
+    ExpectInt32("obj.whatever", 55);
+  }
+  intercept_data.value = 1239;
+
+  CompileRun("delete obj.whatever;");
+  ExpectInt32("obj.whatever", 1239);
+  ExpectInt32("get()", 1239);
+
+  if (with_setter) {
+    // If the store is not intercepted then the property should be added to
+    // receiver.
+    intercept_data.should_intercept = false;
+    CHECK_EQ(i_interceptor->map()->NumberOfOwnDescriptors(), 0);
+    // CompileRun("obj.whatever = 257;");
+    CompileRun("set(257);");
+    CHECK_EQ(i_interceptor->map()->NumberOfOwnDescriptors(), 1);
+
+    intercept_data.should_intercept = true;
+    ExpectInt32("obj.whatever", 257);
+    CHECK_EQ(intercept_data.value, 1239);
+  }
+}
+
+}  // namespace
+
+THREADED_TEST(NonMaskingInterceptorWithSetterOwnProperty) {
+  TestNonMaskingInterceptorOwnProperty(true);
+}
+
+THREADED_TEST(NonMaskingInterceptorWithoutSetterOwnProperty) {
+  TestNonMaskingInterceptorOwnProperty(false);
+}
+
+void TestNonMaskingInterceptorPrototypeProperty(bool with_setter) {
+  auto isolate = CcTest::isolate();
+  v8::HandleScope handle_scope(isolate);
+  LocalContext context;
+
+  ShouldInterceptData intercept_data;
+  intercept_data.value = 239;
+  intercept_data.should_intercept = true;
+
+  auto interceptor_templ = v8::ObjectTemplate::New(isolate);
+  v8::NamedPropertyHandlerConfiguration conf(ShouldNamedGetterInterceptor);
+  if (with_setter) conf.setter = ShouldNamedSetterInterceptor;
   conf.flags = v8::PropertyHandlerFlags::kNonMasking;
   conf.data = BuildWrappedObject<ShouldInterceptData>(isolate, &intercept_data);
   interceptor_templ->SetHandler(conf);
@@ -6091,6 +6866,7 @@ THREADED_TEST(NonMaskingInterceptorPrototypeProperty) {
       ->Set(context.local(), v8_str("obj"), interceptor)
       .FromJust();
 
+  // [[Get]]
   ExpectInt32("obj.whatever", 239);
 
   CompileRun("obj.__proto__ = {'whatever': 4};");
@@ -6098,8 +6874,40 @@ THREADED_TEST(NonMaskingInterceptorPrototypeProperty) {
 
   CompileRun("delete obj.__proto__.whatever;");
   ExpectInt32("obj.whatever", 239);
+
+  // [[Set]]
+  CompileRun("obj.__proto__ = {'whatever': 77};");
+  CompileRun("obj.whatever = 5;");
+  CHECK_EQ(intercept_data.value, 239);
+
+  CompileRun("delete obj.__proto__.whatever;");
+  CompileRun("obj.whatever = 7;");
+  ExpectInt32("obj.whatever", 7);
+
+  // Regardless of the setter existence, the property was already added to
+  // the receiver.
+  CHECK_EQ(intercept_data.value, 239);
+
+  if (with_setter) {
+    // Delete property on receiver to make stores trigger the setter again.
+    CompileRun("delete obj.whatever;");
+    CompileRun("obj.whatever = 157;");
+
+    CHECK_EQ(intercept_data.value, 157);
+    ExpectInt32("obj.whatever", 157);
+
+    intercept_data.should_intercept = false;
+    CompileRun("obj.whatever = 257;");
+  }
 }
 
+THREADED_TEST(NonMaskingInterceptorWithSetterPrototypeProperty) {
+  TestNonMaskingInterceptorPrototypeProperty(true);
+}
+
+THREADED_TEST(NonMaskingInterceptorWithoutSetterPrototypeProperty) {
+  TestNonMaskingInterceptorPrototypeProperty(false);
+}
 
 THREADED_TEST(NonMaskingInterceptorPrototypePropertyIC) {
   auto isolate = CcTest::isolate();
@@ -6111,7 +6919,7 @@ THREADED_TEST(NonMaskingInterceptorPrototypePropertyIC) {
   intercept_data.should_intercept = true;
 
   auto interceptor_templ = v8::ObjectTemplate::New(isolate);
-  v8::NamedPropertyHandlerConfiguration conf(ShouldNamedInterceptor);
+  v8::NamedPropertyHandlerConfiguration conf(ShouldNamedGetterInterceptor);
   conf.flags = v8::PropertyHandlerFlags::kNonMasking;
   conf.data = BuildWrappedObject<ShouldInterceptData>(isolate, &intercept_data);
   interceptor_templ->SetHandler(conf);
@@ -6172,6 +6980,90 @@ THREADED_TEST(NonMaskingInterceptorPrototypePropertyIC) {
   CompileRun("outer.whatever = 4;");
   ExpectInt32("f(obj)", 239);
   ExpectInt32("f(outer)", 4);
+}
+
+THREADED_TEST(NonMaskingInterceptorOwnPropertyTransition) {
+  LocalContext context;
+  auto isolate = context.isolate();
+  v8::HandleScope handle_scope(isolate);
+
+  ShouldInterceptData intercept_data;
+  intercept_data.value = 239;
+  intercept_data.should_intercept = true;
+
+  auto interceptor_templ = v8::ObjectTemplate::New(isolate);
+  v8::NamedPropertyHandlerConfiguration conf(ShouldNamedGetterInterceptor);
+  conf.flags = v8::PropertyHandlerFlags::kNonMasking;
+  conf.data = BuildWrappedObject<ShouldInterceptData>(isolate, &intercept_data);
+  interceptor_templ->SetHandler(conf);
+
+  auto interceptor =
+      interceptor_templ->NewInstance(context.local()).ToLocalChecked();
+  context->Global()
+      ->Set(context.local(), v8_str("obj"), interceptor)
+      .FromJust();
+
+  // Need prototype property to force lookup failure during transition below.
+  CompileRun("Object.getPrototypeOf(obj).prop = 42;");
+
+  CompileRun(R"(
+    Object.defineProperty(obj, "prop", {
+      get: function () {
+        return 139;
+      }
+    });
+  )");
+  ExpectInt32("obj.prop", 139);
+}
+
+THREADED_TEST(NonMaskingIndexedInterceptorOwnProperty) {
+  LocalContext context;
+  auto isolate = context.isolate();
+  v8::HandleScope handle_scope(isolate);
+
+  ShouldInterceptData obj_data;
+  obj_data.value = 239;
+  obj_data.should_intercept = true;
+
+  ShouldInterceptData proto_data;
+  proto_data.value = 153;
+  // The prototype's interceptor doesn't claim the property, so a regular get
+  // still falls through to the receiver's non-masking interceptor. Its mere
+  // presence is what must make the own-property lookup stop, though.
+  proto_data.should_intercept = false;
+
+  // Prototype object with a (masking) indexed interceptor.
+  auto proto_templ = v8::ObjectTemplate::New(isolate);
+  {
+    v8::IndexedPropertyHandlerConfiguration conf(
+        ShouldIndexedGetterInterceptor);
+    conf.data = BuildWrappedObject<ShouldInterceptData>(isolate, &proto_data);
+    proto_templ->SetHandler(conf);
+  }
+  auto proto = proto_templ->NewInstance(context.local()).ToLocalChecked();
+
+  // Receiver object with a non-masking indexed interceptor.
+  auto obj_templ = v8::ObjectTemplate::New(isolate);
+  {
+    v8::IndexedPropertyHandlerConfiguration conf(
+        ShouldIndexedGetterInterceptor);
+    conf.flags = v8::PropertyHandlerFlags::kNonMasking;
+    conf.data = BuildWrappedObject<ShouldInterceptData>(isolate, &obj_data);
+    obj_templ->SetHandler(conf);
+  }
+  auto obj = obj_templ->NewInstance(context.local()).ToLocalChecked();
+  obj->SetPrototype(context.local(), proto).FromJust();
+
+  context->Global()->Set(context.local(), v8_str("obj"), obj).FromJust();
+
+  // A second indexed interceptor on the prototype chain is *not* invisible (in
+  // contrast to named interceptors). An own-property lookup that skips the
+  // receiver's non-masking interceptor must not report the index as an own
+  // property of the receiver.
+  CHECK(!v8_run_bool("obj.hasOwnProperty(0);"));
+
+  // The non-masking interceptor still serves the value via a regular lookup.
+  ExpectInt32("obj[0]", 239);
 }
 
 namespace {
@@ -6342,38 +7234,6 @@ THREADED_TEST(EnumeratorsAndUnenumerableNamedPropertiesWithoutSet) {
   ExpectInt32("Object.keys(obj).length", 1);
 }
 
-THREADED_TEST(EnumeratorsAndUnenumerableIndexedPropertiesArgumentsElements) {
-  v8::Isolate* isolate = CcTest::isolate();
-  v8::HandleScope scope(isolate);
-  v8::Local<v8::ObjectTemplate> obj = ObjectTemplate::New(isolate);
-  obj->SetHandler(v8::IndexedPropertyHandlerConfiguration(
-      ConcatIndexedPropertyGetter, nullptr, RestrictiveIndexedQuery, nullptr,
-      SloppyArgsIndexedPropertyEnumerator));
-  LocalContext context;
-  context->Global()
-      ->Set(context.local(), v8_str("obj"),
-            obj->NewInstance(context.local()).ToLocalChecked())
-      .FromJust();
-
-  ExpectInt32("Object.getOwnPropertyNames(obj).length", 4);
-  ExpectString("Object.getOwnPropertyNames(obj)[0]", "0");
-  ExpectString("Object.getOwnPropertyNames(obj)[1]", "1");
-  ExpectString("Object.getOwnPropertyNames(obj)[2]", "2");
-  ExpectString("Object.getOwnPropertyNames(obj)[3]", "3");
-
-  ExpectTrue("Object.getOwnPropertyDescriptor(obj, '2').enumerable");
-
-  ExpectInt32("Object.entries(obj).length", 1);
-  ExpectString("Object.entries(obj)[0][0]", "2");
-  ExpectInt32("Object.entries(obj)[0][1]", 4);
-
-  ExpectInt32("Object.keys(obj).length", 1);
-  ExpectString("Object.keys(obj)[0]", "2");
-
-  ExpectInt32("Object.values(obj).length", 1);
-  ExpectInt32("Object.values(obj)[0]", 4);
-}
-
 THREADED_TEST(EnumeratorsAndUnenumerableIndexedProperties) {
   // The enumerator interceptor returns a list
   // of items which are filtered according to the
@@ -6443,7 +7303,7 @@ v8::Intercepted DatabaseGetter(Local<Name> name,
                                const v8::PropertyCallbackInfo<Value>& info) {
   auto context = info.GetIsolate()->GetCurrentContext();
   v8::MaybeLocal<Value> maybe_db =
-      info.HolderV2()->GetRealNamedProperty(context, v8_str("db"));
+      info.Holder()->GetRealNamedProperty(context, v8_str("db"));
   if (maybe_db.IsEmpty()) return v8::Intercepted::kNo;
   Local<v8::Object> db = maybe_db.ToLocalChecked().As<v8::Object>();
   if (!db->Has(context, name).FromJust()) return v8::Intercepted::kNo;
@@ -6455,14 +7315,15 @@ v8::Intercepted DatabaseGetter(Local<Name> name,
 }
 
 v8::Intercepted DatabaseSetter(Local<Name> name, Local<Value> value,
-                               const v8::PropertyCallbackInfo<void>& info) {
+                               const v8::PropertyCallbackInfo<Boolean>& info) {
   auto context = info.GetIsolate()->GetCurrentContext();
-  if (name->Equals(context, v8_str("db")).FromJust())
+  if (name->Equals(context, v8_str("db")).FromJust()) {
     return v8::Intercepted::kNo;
+  }
 
   // Side effects are allowed only when the property is present or throws.
   ApiTestFuzzer::Fuzz();
-  Local<v8::Object> db = info.HolderV2()
+  Local<v8::Object> db = info.Holder()
                              ->GetRealNamedProperty(context, v8_str("db"))
                              .ToLocalChecked()
                              .As<v8::Object>();
@@ -6509,32 +7370,97 @@ THREADED_TEST(NonMaskingInterceptorGlobalEvalRegression) {
       9);
 }
 
-namespace {
-v8::Intercepted CheckReceiver(Local<Name> name,
-                              const v8::PropertyCallbackInfo<v8::Value>& info) {
-  CHECK(info.This()->IsObject());
-  return v8::Intercepted::kNo;
-}
-}  // namespace
+class ArrayLike {
+ public:
+  static v8::Intercepted Getter(
+      uint32_t index, const v8::PropertyCallbackInfo<v8::Value>& info) {
+    auto& data = GetData<ArrayLike>(info)->data_;
+    if (index < data.size()) {
+      info.GetReturnValue().Set(data[index]);
+      return v8::Intercepted::kYes;
+    }
+    return v8::Intercepted::kNo;
+  }
+  static v8::Intercepted Query(
+      uint32_t index, const v8::PropertyCallbackInfo<v8::Integer>& info) {
+    auto& data = GetData<ArrayLike>(info)->data_;
+    if (index < data.size()) {
+      return v8::Intercepted::kYes;
+    }
+    return v8::Intercepted::kNo;
+  }
 
-TEST(Regress609134Interceptor) {
-  LocalContext env;
-  v8::Isolate* isolate = env.isolate();
-  v8::HandleScope scope(isolate);
-  auto fun_templ = v8::FunctionTemplate::New(isolate);
-  fun_templ->InstanceTemplate()->SetHandler(
-      v8::NamedPropertyHandlerConfiguration(CheckReceiver));
+  static uint32_t IndexOf(Local<Value> value, uint32_t start_index,
+                          uint32_t end_index, uint32_t* in_out_length,
+                          const v8::PropertyCallbackInfo<void>& info) {
+    auto& self = *GetData<ArrayLike>(info);
+    self.index_of_count_++;
 
-  CHECK(env->Global()
-            ->Set(env.local(), v8_str("Fun"),
-                  fun_templ->GetFunction(env.local()).ToLocalChecked())
-            .FromJust());
+    Local<Context> context = info.GetIsolate()->GetCurrentContext();
+    auto& data = self.data_;
+    uint32_t length = static_cast<uint32_t>(data.size());
+    *in_out_length = length;
 
-  CompileRun(
-      "var f = new Fun();"
-      "Number.prototype.__proto__ = f;"
-      "var a = 42;"
-      "for (var i = 0; i<3; i++) { a.foo; }");
+    // This array contains only int32_t values.
+    if (!value->IsInt32()) return i::kMaxUInt32;
+    int32_t needle = value->ToInt32(context).ToLocalChecked()->Value();
+
+    // Cap the indices, in case the builtin used arbitrary "length" value.
+    start_index = std::min(start_index, length);
+    end_index = std::min(end_index, length);
+
+    auto begin = data.begin() + start_index;
+    auto end = data.begin() + end_index;
+
+    auto iter = std::find(begin, end, needle);
+    if (iter == data.end()) return i::kMaxUInt32;
+    return static_cast<uint32_t>(std::distance(data.begin(), iter));
+  }
+
+  static void LengthGetter(Local<Name> property,
+                           const v8::PropertyCallbackInfo<Value>& info) {
+    ArrayLike* self = GetData<ArrayLike>(info);
+
+    info.GetReturnValue().Set(static_cast<uint32_t>(self->data_.size()));
+  }
+
+  std::vector<int32_t> data_;
+  uint32_t index_of_count_ = 0;
+};
+
+THREADED_TEST(ArrayLikeInterceptor) {
+  auto isolate = CcTest::isolate();
+  i::v8_flags.fast_api_indexof = true;
+  v8::HandleScope handle_scope(isolate);
+  LocalContext context;
+
+  const size_t N = 512;
+  ArrayLike array_like;
+  array_like.data_.reserve(N);
+  for (size_t i = 0; i < N; i++) {
+    array_like.data_.push_back(static_cast<int32_t>(i + 15));
+  }
+
+  auto interceptor_templ = v8::ObjectTemplate::New(isolate);
+  v8::IndexedPropertyHandlerConfiguration conf(ArrayLike::Getter, nullptr,
+                                               ArrayLike::Query);
+  conf.index_of = ArrayLike::IndexOf;
+  conf.data = MakeData(isolate, &array_like);
+  interceptor_templ->SetHandler(conf);
+  interceptor_templ->SetNativeDataProperty(
+      v8_str("length"), ArrayLike::LengthGetter, nullptr, conf.data,
+      v8::PropertyAttribute::ReadOnly, v8::SideEffectType::kHasNoSideEffect);
+
+  context->Global()
+      ->Set(context.local(), v8_str("interceptor"),
+            interceptor_templ->NewInstance(context.local()).ToLocalChecked())
+      .FromJust();
+
+  ExpectInt32("interceptor.length", N);
+  ExpectInt32("interceptor[153-15]", 153);
+  ExpectInt32("Array.prototype.indexOf.call(interceptor, 153);", 153 - 15);
+
+  CHECK_EQ(array_like.index_of_count_, 1);
 }
 
 namespace {
@@ -6544,25 +7470,25 @@ constexpr v8::ExternalPointerTypeTag kCallsTag = 15;
 v8::Intercepted Regress42204611_Getter(
     Local<Name> name, const v8::PropertyCallbackInfo<v8::Value>& info) {
   std::vector<std::string>* calls = reinterpret_cast<std::vector<std::string>*>(
-      info.Data().As<v8::External>()->Value(kCallsTag));
+      info.DataV2().As<v8::External>()->Value(kCallsTag));
 
   calls->push_back("getter");
   return v8::Intercepted::kNo;
 }
 v8::Intercepted Regress42204611_Setter(
     Local<Name> name, Local<Value> value,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   std::vector<std::string>* calls = reinterpret_cast<std::vector<std::string>*>(
-      info.Data().As<v8::External>()->Value(kCallsTag));
+      info.DataV2().As<v8::External>()->Value(kCallsTag));
 
   calls->push_back("setter");
   return v8::Intercepted::kNo;
 }
 v8::Intercepted Regress42204611_Definer(
     Local<Name> name, const v8::PropertyDescriptor& descriptor,
-    const v8::PropertyCallbackInfo<void>& info) {
+    const v8::PropertyCallbackInfo<Boolean>& info) {
   std::vector<std::string>* calls = reinterpret_cast<std::vector<std::string>*>(
-      info.Data().As<v8::External>()->Value(kCallsTag));
+      info.DataV2().As<v8::External>()->Value(kCallsTag));
 
   calls->push_back("definer");
   return v8::Intercepted::kNo;
@@ -6605,4 +7531,236 @@ THREADED_TEST(Regress42204611) {
   //   2. The definer when trying to intercept the define itself,
   //   3. The setter when applying the property descriptor.
   CHECK_EQ(calls, std::vector<std::string>({"getter", "definer", "setter"}));
+}
+
+namespace {
+
+v8::Intercepted ThrowingQueryCallback(
+    Local<Name> property, const v8::PropertyCallbackInfo<v8::Integer>& info) {
+  ApiTestFuzzer::Fuzz();
+  auto throw_on_query = *GetData<bool>(info);
+  if (!throw_on_query) return v8::Intercepted::kNo;
+  auto isolate = info.GetIsolate();
+  auto context = isolate->GetCurrentContext();
+  if (v8_str("foo")->Equals(context, property).FromJust()) {
+    isolate->ThrowException(v8_str("interceptor exception"));
+    return v8::Intercepted::kYes;
+  }
+  return v8::Intercepted::kNo;
+}
+
+}  // namespace
+
+THREADED_TEST(HasOwnPropertyWithInterceptorThrow) {
+  LocalContext env;
+  auto isolate = env.isolate();
+  v8::HandleScope scope(isolate);
+  auto fun_templ = v8::FunctionTemplate::New(isolate);
+  auto instance_templ = fun_templ->InstanceTemplate();
+  bool throw_on_query;
+  auto data = MakeData(isolate, &throw_on_query);
+  instance_templ->SetHandler(v8::NamedPropertyHandlerConfiguration(
+      nullptr, nullptr, ThrowingQueryCallback, nullptr, nullptr, data,
+      v8::PropertyHandlerFlags::kNone));
+  auto function = fun_templ->GetFunction(env.local()).ToLocalChecked();
+  auto obj = function->NewInstance(env.local()).ToLocalChecked();
+  env->Global()->Set(env.local(), v8_str("obj"), obj).FromJust();
+
+  // Turn off throw while installing property behind masking interceptor.
+  throw_on_query = false;
+  CHECK(obj->Set(env.local(), v8_str("foo"), v8_num(42)).FromJust());
+  throw_on_query = true;
+
+  // Check hasOwnProperty via api.
+  {
+    v8::TryCatch try_catch(isolate);
+    v8::Maybe<bool> result = obj->HasOwnProperty(env.local(), v8_str("foo"));
+    CHECK(result.IsNothing());
+    CHECK(try_catch.HasCaught());
+    CHECK(try_catch.Exception()->StrictEquals(v8_str("interceptor exception")));
+  }
+  // Check hasOwnProperty via js.
+  {
+    v8::TryCatch try_catch(isolate);
+    v8::Local<v8::Value> result = CompileRun(R"(
+      var r;
+      try { r = obj.hasOwnProperty('foo'); } catch(e) { r = e; }
+      r;
+    )");
+    CHECK(result->StrictEquals(v8_str("interceptor exception")));
+  }
+}
+
+namespace {
+
+// Query interceptor that, on the outer script's first lexical name, re-enters
+// V8 to compile an inner script declaring c_0..c_9. That inner script grows the
+// (full) ScriptContextTable into a fresh, larger table.
+v8::Intercepted ReenterOnLexicalQuery(
+    Local<Name> property, const v8::PropertyCallbackInfo<v8::Integer>& info) {
+  v8::Isolate* isolate = info.GetIsolate();
+  String::Utf8Value name(isolate, property);
+  if (*name == nullptr || strncmp(*name, "v_", 2) != 0) {
+    return v8::Intercepted::kNo;
+  }
+  std::string inner;
+  for (int i = 0; i < 9; i++) inner += "let c_" + std::to_string(i) + " = 0;\n";
+  inner += "let c_9 = 1234;\n";
+  CompileRun(inner.c_str());
+  return v8::Intercepted::kNo;
+}
+
+// Adds script contexts until the native context's ScriptContextTable is full,
+// so that the next NewScriptContext grows (and reallocates) it.
+void FillScriptContextTableToCapacity(Local<Context> context) {
+  int i = 0;
+  while (true) {
+    i::DirectHandle<i::Context> i_context =
+        v8::Utils::OpenDirectHandle(*context);
+    i::Tagged<i::ScriptContextTable> table =
+        i_context->native_context()->script_context_table();
+    int length = table->length(v8::kAcquireLoad).value();
+    int capacity = table->capacity().value();
+    if (length > 0 && length == capacity) break;
+    CompileRun(("let d_" + std::to_string(i++) + " = 0;").c_str());
+  }
+}
+
+}  // namespace
+
+// Regression test for a re-entrancy bug in NewScriptContext: a global-object
+// property interceptor invoked from the name-clash check can grow and replace
+// the ScriptContextTable. Extending the stale table captured before the loop
+// resurrected the pre-interceptor table, dropping the re-entrant additions, so
+// two contexts ended up at the same index and cached global ICs read/wrote out
+// of bounds.
+TEST(ScriptContextTableReentrancy) {
+  v8::Isolate* isolate = CcTest::isolate();
+  v8::HandleScope scope(isolate);
+
+  Local<ObjectTemplate> global_template = ObjectTemplate::New(isolate);
+  global_template->SetHandler(v8::NamedPropertyHandlerConfiguration(
+      nullptr, nullptr, ReenterOnLexicalQuery, nullptr, nullptr, Local<Value>(),
+      v8::PropertyHandlerFlags::kHasDontDeleteProperty));
+
+  Local<Context> context = Context::New(isolate, nullptr, global_template);
+  v8::Context::Scope context_scope(context);
+
+  FillScriptContextTableToCapacity(context);
+
+  // Compiling the outer script grabs a handle to the now-full table and, via
+  // the clash check for `v_0`, re-enters V8 through the interceptor, which
+  // declares an inner script (c_0..c_9) that grows and replaces the table.
+  CompileRun("let v_0 = 0;");
+
+  // Both the inner script's lexicals and the outer script's must survive: with
+  // the stale-handle bug the outer Add dropped the inner script's context, so
+  // c_9 was lost entirely.
+  CHECK_EQ(1234, v8_run_int32("c_9"));
+  CHECK_EQ(0, v8_run_int32("v_0"));
+}
+
+namespace {
+
+// Query interceptor that, the first time it sees the outer script's second
+// lexical name `b`, re-enters V8 to declare `a` -- a name the outer clash
+// check has already passed by then.
+v8::Intercepted ReenterAndDeclareEarlierName(
+    Local<Name> property, const v8::PropertyCallbackInfo<v8::Integer>& info) {
+  v8::Isolate* isolate = info.GetIsolate();
+  String::Utf8Value name(isolate, property);
+  if (*name == nullptr || strcmp(*name, "b") != 0) {
+    return v8::Intercepted::kNo;
+  }
+  bool& declared_a = *GetData<bool>(info);
+  if (!declared_a) {
+    declared_a = true;
+    CompileRun("let a = 1;");
+  }
+  return v8::Intercepted::kNo;
+}
+
+}  // namespace
+
+// Regression test: the name-clash check in NewScriptContext runs before each
+// name's interceptor, so a re-entrant declaration colliding with an
+// already-checked name used to slip past clash detection and end up as a
+// silent duplicate binding added by ScriptContextTable::Add. Compiling
+// `let a; let b;` re-enters on `b` to declare `a`, which must turn the outer
+// `a` into a redeclaration SyntaxError rather than a second binding.
+TEST(ScriptContextTableReentrantClash) {
+  v8::Isolate* isolate = CcTest::isolate();
+  v8::HandleScope scope(isolate);
+
+  bool declared_a = false;
+  Local<ObjectTemplate> global_template = ObjectTemplate::New(isolate);
+  global_template->SetHandler(v8::NamedPropertyHandlerConfiguration(
+      nullptr, nullptr, ReenterAndDeclareEarlierName, nullptr, nullptr,
+      MakeData(isolate, &declared_a),
+      v8::PropertyHandlerFlags::kHasDontDeleteProperty));
+
+  Local<Context> context = Context::New(isolate, nullptr, global_template);
+  v8::Context::Scope context_scope(context);
+
+  v8::TryCatch try_catch(isolate);
+  CompileRun("let a; let b;");
+  CHECK(try_catch.HasCaught());
+  CHECK(try_catch.Exception()->IsNativeError());
+  String::Utf8Value message(isolate, try_catch.Message()->Get());
+  CHECK_NOT_NULL(strstr(*message, "has already been declared"));
+
+  // The re-entrant declaration committed before the outer script was rejected.
+  CHECK_EQ(1, v8_run_int32("a"));
+}
+
+namespace {
+
+constexpr uint32_t kDenseInterceptorLength = 2;
+
+v8::Intercepted DenseSetterMonomorphicBypass(
+    uint32_t index, v8::Local<v8::Value> value,
+    const v8::PropertyCallbackInfo<v8::Boolean>& info) {
+  if (index >= kDenseInterceptorLength) return v8::Intercepted::kNo;
+  int& setter_count = *GetData<int>(info);
+  setter_count++;
+  return v8::Intercepted::kYes;
+}
+
+}  // namespace
+
+TEST(RegressKeyedStoreICMonomorphicBypassInterceptor) {
+  v8::internal::v8_flags.allow_natives_syntax = true;
+  v8::Isolate* isolate = CcTest::isolate();
+  v8::HandleScope scope(isolate);
+  LocalContext env;
+
+  int setter_count = 0;
+  v8::Local<v8::FunctionTemplate> templ = v8::FunctionTemplate::New(isolate);
+  templ->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(
+      nullptr, DenseSetterMonomorphicBypass, nullptr, nullptr, nullptr,
+      MakeData(isolate, &setter_count)));
+
+  v8::Local<v8::Object> obj = templ->GetFunction(env.local())
+                                  .ToLocalChecked()
+                                  ->NewInstance(env.local())
+                                  .ToLocalChecked();
+
+  env->Global()->Set(env.local(), v8_str("obj"), obj).FromJust();
+
+  CompileRun(
+      "function f(o, i, v) { o[i] = v; }\n"
+      "%PrepareFunctionForOptimization(f);\n"
+      // Index 2 is outside [0, length), so it is not intercepted and goes to
+      // the fast elements backing store (allocating capacity > 2) while making
+      // the IC monomorphic with StoreFastElementIC_InBounds.
+      "f(obj, 2, 1);\n"
+      // Indices 0 and 1 are in [0, length) and must call the interceptor.
+      "f(obj, 0, 2);\n"
+      "f(obj, 1, 3);\n");
+
+  CHECK_EQ(2, setter_count);
+
+  CHECK_EQ(1, v8_run_int32("obj[2]"));
+  CHECK(CompileRun("obj[0]")->IsUndefined());
+  CHECK(CompileRun("obj[1]")->IsUndefined());
 }

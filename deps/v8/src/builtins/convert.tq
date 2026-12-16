@@ -148,6 +148,9 @@ FromConstexpr<float64, constexpr int32>(i: constexpr int32): float64 {
 FromConstexpr<float64, constexpr float64>(i: constexpr float64): float64 {
   return Float64Constant(i);
 }
+FromConstexpr<float32, constexpr float32>(i: constexpr float32): float32 {
+  return Float32Constant(i);
+}
 FromConstexpr<bool, constexpr bool>(b: constexpr bool): bool {
   return BoolConstant(b);
 }
@@ -165,9 +168,9 @@ FromConstexpr<LanguageModeSmi, constexpr LanguageMode>(
     c: constexpr LanguageMode): LanguageModeSmi {
   return %RawDownCast<LanguageModeSmi>(SmiConstant(c));
 }
-FromConstexpr<PromiseState, constexpr PromiseState>(c: constexpr PromiseState):
-    PromiseState {
-  return %RawDownCast<PromiseState>(Int32Constant(c));
+FromConstexpr<PromisePromiseState, constexpr PromisePromiseState>(
+    c: constexpr PromisePromiseState): PromisePromiseState {
+  return %RawDownCast<PromisePromiseState>(Int32Constant(c));
 }
 FromConstexpr<InstanceType, constexpr InstanceType>(c: constexpr InstanceType):
     InstanceType {
@@ -182,6 +185,11 @@ FromConstexpr<IterationKind, constexpr IterationKind>(
 FromConstexpr<string::TrimMode, string::constexpr TrimMode>(
     c: string::constexpr TrimMode): string::TrimMode {
   return %RawDownCast<string::TrimMode>(Unsigned(%FromConstexpr<int32>(c)));
+}
+
+FromConstexpr<PrivateSymbolKind, constexpr PrivateSymbolKind>(
+    c: constexpr PrivateSymbolKind): PrivateSymbolKind {
+  return %RawDownCast<PrivateSymbolKind>(Unsigned(%FromConstexpr<int32>(c)));
 }
 
 macro Convert<To: type, From: type>(i: From): To {
@@ -289,6 +297,9 @@ Convert<uint32, uintptr>(ui: uintptr): uint32 {
 }
 Convert<intptr, Smi>(s: Smi): intptr {
   return SmiUntag(s);
+}
+Convert<uintptr, Smi>(s: Smi): uintptr {
+  return Unsigned(SmiUntag(s));
 }
 Convert<uintptr, PositiveSmi>(ps: PositiveSmi): uintptr {
   return Unsigned(SmiUntag(ps));
@@ -433,8 +444,8 @@ extern macro BIntToSmi(bint): Smi;
 Convert<Smi, bint>(v: bint): Smi {
   return BIntToSmi(v);
 }
-Convert<PromiseState, int32>(s: int32): PromiseState {
-  return %RawDownCast<PromiseState>(s);
+Convert<PromisePromiseState, int32>(s: int32): PromisePromiseState {
+  return %RawDownCast<PromisePromiseState>(s);
 }
 Convert<I8X16, Simd128>(s: Simd128): I8X16 {
   return %RawDownCast<I8X16>(s);

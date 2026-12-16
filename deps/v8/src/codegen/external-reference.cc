@@ -8,9 +8,10 @@
 
 #include "include/cppgc/allocation.h"
 #include "include/v8-fast-api-calls.h"
-#include "src/api/api-inl.h"
+#include "src/api/api.h"
 #include "src/base/bits.h"
 #include "src/base/ieee754.h"
+#include "src/base/logging.h"
 #include "src/base/macros.h"
 #include "src/codegen/cpu-features.h"
 #include "src/common/globals.h"
@@ -22,6 +23,7 @@
 #include "src/execution/isolate.h"
 #include "src/execution/microtask-queue.h"
 #include "src/execution/simulator.h"
+#include "src/handles/handle-scope-implementer-inl.h"
 #include "src/heap/heap-inl.h"
 #include "src/heap/heap.h"
 #include "src/ic/stub-cache.h"
@@ -31,8 +33,10 @@
 #include "src/numbers/hash-seed-inl.h"
 #include "src/numbers/ieee754.h"
 #include "src/numbers/math-random.h"
+#include "src/objects/dictionary-inl.h"
 #include "src/objects/elements-kind.h"
 #include "src/objects/elements.h"
+#include "src/objects/module.h"
 #include "src/objects/object-type.h"
 #include "src/objects/objects-inl.h"
 #include "src/objects/ordered-hash-table.h"
@@ -42,6 +46,7 @@
 #include "src/regexp/regexp-macro-assembler-arch.h"
 #include "src/regexp/regexp-result-vector.h"
 #include "src/regexp/regexp-stack.h"
+#include "src/sandbox/testing.h"
 #include "src/strings/string-search.h"
 #include "src/strings/unicode-inl.h"
 #include "third_party/fp16/src/include/fp16.h"
@@ -214,10 +219,6 @@ constexpr struct alignas(16) {
 
 // Implementation of ExternalReference
 
-bool ExternalReference::IsIsolateFieldId() const {
-  return (raw_ > 0 && raw_ <= static_cast<Address>(kNumIsolateFieldIds));
-}
-
 Address ExternalReference::address() const {
   // If this CHECK triggers, then an ExternalReference gets created with an
   // IsolateFieldId where the root register is not available, and therefore
@@ -229,8 +230,7 @@ Address ExternalReference::address() const {
 
 int32_t ExternalReference::offset_from_root_register() const {
   CHECK(IsIsolateFieldId());
-  return static_cast<int32_t>(
-      IsolateData::GetOffset(static_cast<IsolateFieldId>(raw_)));
+  return IsolateData::GetOffset(GetIsolateFieldId());
 }
 
 static ExternalReference::Type BuiltinCallTypeForResultSize(int result_size) {
@@ -283,15 +283,6 @@ ExternalReference ExternalReference::isolate_address() {
   return ExternalReference(IsolateFieldId::kIsolateAddress);
 }
 
-ExternalReference ExternalReference::jslimit_address() {
-  return ExternalReference(IsolateFieldId::kJsLimitAddress);
-}
-
-ExternalReference ExternalReference::handle_scope_implementer_address(
-    Isolate* isolate) {
-  return ExternalReference(isolate->handle_scope_implementer_address());
-}
-
 #ifdef V8_ENABLE_SANDBOX
 ExternalReference ExternalReference::sandbox_base_address() {
   return ExternalReference(Sandbox::current()->base_address());
@@ -317,50 +308,6 @@ ExternalReference ExternalReference::empty_backing_store_buffer() {
       Sandbox::current()->constants().empty_backing_store_buffer_address());
 }
 
-ExternalReference ExternalReference::external_pointer_table_address(
-    Isolate* isolate) {
-  return ExternalReference(isolate->external_pointer_table_address());
-}
-
-ExternalReference
-ExternalReference::shared_external_pointer_table_address_address(
-    Isolate* isolate) {
-  return ExternalReference(
-      isolate->shared_external_pointer_table_address_address());
-}
-
-ExternalReference ExternalReference::trusted_pointer_table_base_address(
-    Isolate* isolate) {
-  // TODO(saelo): maybe the external pointer table external references should
-  // also directly return the table base address?
-  return ExternalReference(isolate->trusted_pointer_table_base_address());
-}
-
-ExternalReference ExternalReference::shared_trusted_pointer_table_base_address(
-    Isolate* isolate) {
-  // TODO(saelo): maybe the external pointer table external references should
-  // also directly return the table base address?
-  return ExternalReference(
-      isolate->shared_trusted_pointer_table_base_address());
-}
-
-ExternalReference
-ExternalReference::address_of_code_pointer_table_base_address() {
-  return ExternalReference(IsolateFieldId::kCodePointerTableBaseAddress);
-}
-
-ExternalReference ExternalReference::code_pointer_table_base_address(
-    Isolate* isolate) {
-  return ExternalReference(isolate->code_pointer_table_base_address());
-}
-
-#ifndef V8_COMPRESS_POINTERS_IN_MULTIPLE_CAGES
-ExternalReference ExternalReference::global_code_pointer_table_base_address() {
-  return ExternalReference(
-      IsolateGroup::current()->code_pointer_table()->base_address());
-}
-#endif
-
 ExternalReference ExternalReference::memory_chunk_metadata_table_address() {
   return ExternalReference(
       reinterpret_cast<Address>(MemoryChunk::MetadataTableAddress()));
@@ -368,25 +315,14 @@ ExternalReference ExternalReference::memory_chunk_metadata_table_address() {
 
 #endif  // V8_ENABLE_SANDBOX
 
-#ifdef V8_ENABLE_LEAPTIERING
-
-ExternalReference ExternalReference::js_dispatch_table_address() {
-  // TODO(saelo): maybe rename to js_dispatch_table_base_address?
-  return ExternalReference(
-      IsolateGroup::current()->js_dispatch_table()->base_address());
+ExternalReference ExternalReference::js_dispatch_table_address(
+    Isolate* isolate) {
+  return ExternalReference(isolate->js_dispatch_table().base_address());
 }
-
-#endif  // V8_ENABLE_LEAPTIERING
 
 ExternalReference ExternalReference::interpreter_dispatch_table_address(
     Isolate* isolate) {
   return ExternalReference(isolate->interpreter()->dispatch_table_address());
-}
-
-ExternalReference ExternalReference::interpreter_dispatch_counters(
-    Isolate* isolate) {
-  return ExternalReference(
-      isolate->interpreter()->bytecode_dispatch_counters_table());
 }
 
 ExternalReference
@@ -409,9 +345,9 @@ ExternalReference ExternalReference::Create(StatsCounter* counter) {
 }
 
 // static
-ExternalReference ExternalReference::Create(IsolateAddressId id,
+ExternalReference ExternalReference::Create(IsolateFieldId id,
                                             Isolate* isolate) {
-  return ExternalReference(isolate->get_address_from_id(id));
+  return ExternalReference(isolate->isolate_data()->GetAddress(id));
 }
 
 // static
@@ -502,8 +438,8 @@ FUNCTION_REFERENCE(ieee754_fp16_raw_bits_to_fp32_raw_bits,
 FUNCTION_REFERENCE(write_barrier_marking_from_code_function,
                    WriteBarrier::MarkingFromCode)
 
-FUNCTION_REFERENCE(write_barrier_indirect_pointer_marking_from_code_function,
-                   WriteBarrier::IndirectPointerMarkingFromCode)
+FUNCTION_REFERENCE(write_barrier_trusted_pointer_marking_from_code_function,
+                   WriteBarrier::TrustedPointerMarkingFromCode)
 
 FUNCTION_REFERENCE(write_barrier_shared_marking_from_code_function,
                    WriteBarrier::SharedMarkingFromCode)
@@ -517,16 +453,18 @@ FUNCTION_REFERENCE(insert_remembered_set_function,
 FUNCTION_REFERENCE(verify_skipped_write_barrier,
                    Heap::VerifySkippedWriteBarrier)
 
-FUNCTION_REFERENCE(verify_skipped_indirect_write_barrier,
-                   Heap::VerifySkippedIndirectWriteBarrier)
+FUNCTION_REFERENCE(verify_skipped_trusted_write_barrier,
+                   Heap::VerifySkippedTrustedWriteBarrier)
 
 namespace {
 
-intptr_t DebugBreakAtEntry(Isolate* isolate, Address raw_sfi) {
+// Returns an smi if it needs to break, Code otherwise.
+Address DebugBreakAtEntry(Isolate* isolate, Address raw_sfi) {
   DisallowGarbageCollection no_gc;
   Tagged<SharedFunctionInfo> sfi =
       Cast<SharedFunctionInfo>(Tagged<Object>(raw_sfi));
-  return isolate->debug()->BreakAtEntry(sfi) ? 1 : 0;
+  return isolate->debug()->BreakAtEntry(sfi) ? Smi::zero().ptr()
+                                             : sfi->GetCode(isolate).ptr();
 }
 
 Address DebugGetCoverageInfo(Isolate* isolate, Address raw_sfi) {
@@ -614,7 +552,12 @@ FUNCTION_REFERENCE(wasm_suspend_stack, wasm::suspend_stack)
 FUNCTION_REFERENCE(wasm_resume_jspi_stack, wasm::resume_jspi_stack)
 FUNCTION_REFERENCE(wasm_resume_wasmfx_stack, wasm::resume_wasmfx_stack)
 FUNCTION_REFERENCE(wasm_suspend_wasmfx_stack, wasm::suspend_wasmfx_stack)
-FUNCTION_REFERENCE(wasm_return_stack, wasm::return_stack)
+FUNCTION_REFERENCE(wasm_switch_wasmfx_stack, wasm::switch_wasmfx_stack)
+FUNCTION_REFERENCE(wasm_return_jspi_stack, wasm::return_jspi_stack)
+FUNCTION_REFERENCE(wasm_return_wasmfx_stack, wasm::return_wasmfx_stack)
+FUNCTION_REFERENCE(wasm_retire_stack, wasm::retire_stack)
+FUNCTION_REFERENCE(wasmfx_set_wasm_code, wasm::wasmfx_set_wasm_code)
+FUNCTION_REFERENCE(wasm_cont_bind, wasm::cont_bind)
 FUNCTION_REFERENCE(wasm_switch_to_the_central_stack,
                    wasm::switch_to_the_central_stack)
 FUNCTION_REFERENCE(wasm_switch_from_the_central_stack,
@@ -625,7 +568,6 @@ FUNCTION_REFERENCE(wasm_switch_from_the_central_stack_for_js,
                    wasm::switch_from_the_central_stack_for_js)
 FUNCTION_REFERENCE(wasm_grow_stack, wasm::grow_stack)
 FUNCTION_REFERENCE(wasm_shrink_stack, wasm::shrink_stack)
-FUNCTION_REFERENCE(wasm_load_old_fp, wasm::load_old_fp)
 FUNCTION_REFERENCE(wasm_f32_trunc, wasm::f32_trunc_wrapper)
 FUNCTION_REFERENCE(wasm_f32_floor, wasm::f32_floor_wrapper)
 FUNCTION_REFERENCE(wasm_f32_ceil, wasm::f32_ceil_wrapper)
@@ -652,10 +594,12 @@ FUNCTION_REFERENCE(wasm_float64_to_uint64_sat,
                    wasm::float64_to_uint64_sat_wrapper)
 FUNCTION_REFERENCE(wasm_float16_to_float32, wasm::float16_to_float32_wrapper)
 FUNCTION_REFERENCE(wasm_float32_to_float16, wasm::float32_to_float16_wrapper)
+#if V8_TARGET_ARCH_32_BIT
 FUNCTION_REFERENCE(wasm_int64_div, wasm::int64_div_wrapper)
 FUNCTION_REFERENCE(wasm_int64_mod, wasm::int64_mod_wrapper)
 FUNCTION_REFERENCE(wasm_uint64_div, wasm::uint64_div_wrapper)
 FUNCTION_REFERENCE(wasm_uint64_mod, wasm::uint64_mod_wrapper)
+#endif
 FUNCTION_REFERENCE(wasm_word32_ctz, base::bits::CountTrailingZeros<uint32_t>)
 FUNCTION_REFERENCE(wasm_word64_ctz, base::bits::CountTrailingZeros<uint64_t>)
 FUNCTION_REFERENCE(wasm_word32_popcnt, base::bits::CountPopulation<uint32_t>)
@@ -664,6 +608,10 @@ FUNCTION_REFERENCE(wasm_word32_rol, wasm::word32_rol_wrapper)
 FUNCTION_REFERENCE(wasm_word32_ror, wasm::word32_ror_wrapper)
 FUNCTION_REFERENCE(wasm_word64_rol, wasm::word64_rol_wrapper)
 FUNCTION_REFERENCE(wasm_word64_ror, wasm::word64_ror_wrapper)
+FUNCTION_REFERENCE(wasm_int128_add, wasm::wasm_int128_add_wrapper)
+FUNCTION_REFERENCE(wasm_int128_sub, wasm::wasm_int128_sub_wrapper)
+FUNCTION_REFERENCE(wasm_int64_mul_wide_s, wasm::wasm_int64_mul_wide_s_wrapper)
+FUNCTION_REFERENCE(wasm_int64_mul_wide_u, wasm::wasm_int64_mul_wide_u_wrapper)
 FUNCTION_REFERENCE(wasm_f64x2_ceil, wasm::f64x2_ceil_wrapper)
 FUNCTION_REFERENCE(wasm_f64x2_floor, wasm::f64x2_floor_wrapper)
 FUNCTION_REFERENCE(wasm_f64x2_trunc, wasm::f64x2_trunc_wrapper)
@@ -707,6 +655,7 @@ FUNCTION_REFERENCE(wasm_f16x8_demote_f64x2_zero,
                    wasm::f16x8_demote_f64x2_zero_wrapper)
 FUNCTION_REFERENCE(wasm_f16x8_qfma, wasm::f16x8_qfma_wrapper)
 FUNCTION_REFERENCE(wasm_f16x8_qfms, wasm::f16x8_qfms_wrapper)
+FUNCTION_REFERENCE(wasm_data_drop, wasm::data_drop_wrapper)
 FUNCTION_REFERENCE(wasm_memory_init, wasm::memory_init_wrapper)
 FUNCTION_REFERENCE(wasm_memory_copy, wasm::memory_copy_wrapper)
 FUNCTION_REFERENCE(wasm_memory_fill, wasm::memory_fill_wrapper)
@@ -718,7 +667,9 @@ FUNCTION_REFERENCE_WITH_TYPE(wasm_string_to_f64, wasm::flat_string_to_f64,
 
 int32_t (&futex_emulation_wake)(void*, uint32_t) = FutexEmulation::Wake;
 FUNCTION_REFERENCE(wasm_atomic_notify, futex_emulation_wake)
-
+int32_t (&futex_emulation_waitqueue_wait)(Address,
+                                          uint32_t) = FutexEmulation::Wake;
+FUNCTION_REFERENCE(wasm_waitqueue_notify, futex_emulation_waitqueue_wait)
 #define V(Name) RAW_FUNCTION_REFERENCE(wasm_##Name, wasm::Name)
 WASM_JS_EXTERNAL_REFERENCE_LIST(V)
 #undef V
@@ -735,7 +686,7 @@ class GCedBuffer final : public cppgc::GarbageCollected<GCedBuffer> {
   void Trace(cppgc::Visitor* visitor) const {}
 };
 
-void* allocate_buffer_impl(Isolate* isolate, size_t size) {
+void* allocate_buffer_impl(Isolate* isolate, uint32_t size) {
   void* result = cppgc::MakeGarbageCollected<GCedBuffer>(
       isolate->heap()->cpp_heap()->GetAllocationHandle(),
       cppgc::AdditionalBytes(size));
@@ -754,29 +705,6 @@ void* allocate_buffer_impl(Isolate* isolate, size_t size) {
 }  // namespace
 
 FUNCTION_REFERENCE(allocate_buffer, allocate_buffer_impl)
-
-static void f64_acos_wrapper(Address data) {
-  double input = ReadUnalignedValue<double>(data);
-  WriteUnalignedValue(data, base::ieee754::acos(input));
-}
-
-FUNCTION_REFERENCE(f64_acos_wrapper_function, f64_acos_wrapper)
-
-static void f64_asin_wrapper(Address data) {
-  double input = ReadUnalignedValue<double>(data);
-  WriteUnalignedValue<double>(data, base::ieee754::asin(input));
-}
-
-FUNCTION_REFERENCE(f64_asin_wrapper_function, f64_asin_wrapper)
-
-
-static void f64_mod_wrapper(Address data) {
-  double dividend = ReadUnalignedValue<double>(data);
-  double divisor = ReadUnalignedValue<double>(data + sizeof(dividend));
-  WriteUnalignedValue<double>(data, Modulo(dividend, divisor));
-}
-
-FUNCTION_REFERENCE(f64_mod_wrapper_function, f64_mod_wrapper)
 
 ExternalReference ExternalReference::isolate_root(Isolate* isolate) {
   return ExternalReference(isolate->isolate_root());
@@ -868,6 +796,9 @@ ExternalReference ExternalReference::address_of_pending_message(
 
 FUNCTION_REFERENCE(abort_with_reason, i::abort_with_reason)
 
+FUNCTION_REFERENCE(abort_with_sandbox_violation,
+                   i::abort_with_sandbox_violation)
+
 ExternalReference ExternalReference::address_of_min_int() {
   return ExternalReference(reinterpret_cast<Address>(&double_min_int_constant));
 }
@@ -887,12 +818,17 @@ ExternalReference ExternalReference::address_of_builtin_subclassing_flag() {
   return ExternalReference(&v8_flags.builtin_subclassing);
 }
 
+ExternalReference ExternalReference::address_of_js_pr_3883_flag() {
+  return ExternalReference(&v8_flags.js_pr_3883);
+}
+
 ExternalReference ExternalReference::address_of_runtime_stats_flag() {
   return ExternalReference(&TracingFlags::runtime_stats);
 }
 
-ExternalReference ExternalReference::address_of_shared_string_table_flag() {
-  return ExternalReference(&v8_flags.shared_string_table);
+ExternalReference
+ExternalReference::address_of_track_array_buffer_views_flag() {
+  return ExternalReference(&v8_flags.track_array_buffer_views);
 }
 
 #ifdef V8_ENABLE_CET_SHADOW_STACK
@@ -995,9 +931,9 @@ ExternalReference::address_of_wasm_f64x2_convert_low_i32x4_u_int_mask() {
       reinterpret_cast<Address>(&wasm_f64x2_convert_low_i32x4_u_int_mask));
 }
 
-ExternalReference ExternalReference::supports_wasm_simd_128_address() {
+ExternalReference ExternalReference::supports_simd_128_address() {
   return ExternalReference(
-      reinterpret_cast<Address>(&CpuFeatures::supports_wasm_simd_128_));
+      reinterpret_cast<Address>(&CpuFeatures::supports_simd_128_));
 }
 
 ExternalReference ExternalReference::address_of_wasm_double_2_power_52() {
@@ -1040,9 +976,10 @@ namespace {
 static uintptr_t BaselinePCForNextExecutedBytecode(Address raw_code_obj,
                                                    int bytecode_offset,
                                                    Address raw_bytecode_array) {
-  Tagged<Code> code_obj = SbxCast<Code>(Tagged<Object>(raw_code_obj));
-  Tagged<BytecodeArray> bytecode_array =
-      SbxCast<BytecodeArray>(Tagged<Object>(raw_bytecode_array));
+  Tagged<Code> code_obj =
+      SbxCast<Code>(TrustedCast<TrustedObject>(Tagged<Object>(raw_code_obj)));
+  Tagged<BytecodeArray> bytecode_array = SbxCast<BytecodeArray>(
+      TrustedCast<TrustedObject>(Tagged<Object>(raw_bytecode_array)));
   return code_obj->GetBaselinePCForNextExecutedBytecode(bytecode_offset,
                                                         bytecode_array);
 }
@@ -1077,6 +1014,7 @@ ExternalReference ExternalReference::invoke_function_callback(
     case CallApiCallbackMode::kOptimizedNoProfiling:
       return ExternalReference();
   }
+  UNREACHABLE();
 }
 
 ExternalReference ExternalReference::invoke_accessor_getter_callback() {
@@ -1086,24 +1024,49 @@ ExternalReference ExternalReference::invoke_accessor_getter_callback() {
   return ExternalReference::Create(&thunk_fun, thunk_type);
 }
 
+ExternalReference
+ExternalReference::invoke_named_interceptor_getter_callback() {
+  Address thunk_address = FUNCTION_ADDR(&InvokeNamedInterceptorGetterCallback);
+  ExternalReference::Type thunk_type = ExternalReference::DIRECT_GETTER_CALL;
+  ApiFunction thunk_fun(thunk_address);
+  return ExternalReference::Create(&thunk_fun, thunk_type);
+}
+
+ExternalReference
+ExternalReference::invoke_named_interceptor_setter_callback() {
+  Address thunk_address = FUNCTION_ADDR(&InvokeNamedInterceptorSetterCallback);
+  ExternalReference::Type thunk_type = ExternalReference::DIRECT_SETTER_CALL;
+  ApiFunction thunk_fun(thunk_address);
+  return ExternalReference::Create(&thunk_fun, thunk_type);
+}
+
 #if V8_TARGET_ARCH_X64
-#define re_stack_check_func RegExpMacroAssemblerX64::CheckStackGuardState
+#define re_stack_check_func \
+  regexp::RegExpMacroAssemblerX64::CheckStackGuardState
 #elif V8_TARGET_ARCH_IA32
-#define re_stack_check_func RegExpMacroAssemblerIA32::CheckStackGuardState
+#define re_stack_check_func \
+  regexp::RegExpMacroAssemblerIA32::CheckStackGuardState
 #elif V8_TARGET_ARCH_ARM64
-#define re_stack_check_func RegExpMacroAssemblerARM64::CheckStackGuardState
+#define re_stack_check_func \
+  regexp::RegExpMacroAssemblerARM64::CheckStackGuardState
 #elif V8_TARGET_ARCH_ARM
-#define re_stack_check_func RegExpMacroAssemblerARM::CheckStackGuardState
+#define re_stack_check_func \
+  regexp::RegExpMacroAssemblerARM::CheckStackGuardState
 #elif V8_TARGET_ARCH_PPC64
-#define re_stack_check_func RegExpMacroAssemblerPPC::CheckStackGuardState
+#define re_stack_check_func \
+  regexp::RegExpMacroAssemblerPPC::CheckStackGuardState
 #elif V8_TARGET_ARCH_MIPS64
-#define re_stack_check_func RegExpMacroAssemblerMIPS::CheckStackGuardState
+#define re_stack_check_func \
+  regexp::RegExpMacroAssemblerMIPS::CheckStackGuardState
 #elif V8_TARGET_ARCH_LOONG64
-#define re_stack_check_func RegExpMacroAssemblerLOONG64::CheckStackGuardState
+#define re_stack_check_func \
+  regexp::RegExpMacroAssemblerLOONG64::CheckStackGuardState
 #elif V8_TARGET_ARCH_S390X
-#define re_stack_check_func RegExpMacroAssemblerS390::CheckStackGuardState
+#define re_stack_check_func \
+  regexp::RegExpMacroAssemblerS390::CheckStackGuardState
 #elif V8_TARGET_ARCH_RISCV32 || V8_TARGET_ARCH_RISCV64
-#define re_stack_check_func RegExpMacroAssemblerRISCV::CheckStackGuardState
+#define re_stack_check_func \
+  regexp::RegExpMacroAssemblerRISCV::CheckStackGuardState
 #else
 UNREACHABLE();
 #endif
@@ -1111,31 +1074,44 @@ UNREACHABLE();
 FUNCTION_REFERENCE(re_check_stack_guard_state, re_stack_check_func)
 #undef re_stack_check_func
 
-FUNCTION_REFERENCE(re_grow_stack, NativeRegExpMacroAssembler::GrowStack)
+FUNCTION_REFERENCE(re_grow_stack, regexp::NativeRegExpMacroAssembler::GrowStack)
 
 FUNCTION_REFERENCE(re_match_for_call_from_js,
-                   IrregexpInterpreter::MatchForCallFromJs)
+                   regexp::IrregexpInterpreter::MatchForCallFromJs)
 
 FUNCTION_REFERENCE(re_experimental_match_for_call_from_js,
-                   ExperimentalRegExp::MatchForCallFromJs)
+                   regexp::ExperimentalRegExp::MatchForCallFromJs)
 
 FUNCTION_REFERENCE(re_atom_exec_raw, RegExp::AtomExecRaw)
 
-FUNCTION_REFERENCE(allocate_regexp_result_vector, RegExpResultVector::Allocate)
-FUNCTION_REFERENCE(free_regexp_result_vector, RegExpResultVector::Free)
+FUNCTION_REFERENCE(re_split_cache_enter, regexp::ResultsCache::EnterRaw)
 
-FUNCTION_REFERENCE(re_case_insensitive_compare_unicode,
-                   NativeRegExpMacroAssembler::CaseInsensitiveCompareUnicode)
+FUNCTION_REFERENCE(allocate_regexp_result_vector,
+                   regexp::ResultVector::Allocate)
+FUNCTION_REFERENCE(free_regexp_result_vector, regexp::ResultVector::Free)
 
-FUNCTION_REFERENCE(re_case_insensitive_compare_non_unicode,
-                   NativeRegExpMacroAssembler::CaseInsensitiveCompareNonUnicode)
+#ifdef V8_ENABLE_REGEXP_DIAGNOSTICS
+ExternalReference ExternalReference::address_of_trace_regexp_exec() {
+  return ExternalReference(&v8_flags.trace_regexp_exec);
+}
+FUNCTION_REFERENCE(address_of_regexp_trace_begin, RegExp::TraceExecutionBegin)
+FUNCTION_REFERENCE(address_of_regexp_trace_end, RegExp::TraceExecutionEnd)
+#endif  // V8_ENABLE_REGEXP_DIAGNOSTICS
+
+FUNCTION_REFERENCE(
+    re_case_insensitive_compare_unicode,
+    regexp::NativeRegExpMacroAssembler::CaseInsensitiveCompareUnicode)
+
+FUNCTION_REFERENCE(
+    re_case_insensitive_compare_non_unicode,
+    regexp::NativeRegExpMacroAssembler::CaseInsensitiveCompareNonUnicode)
 
 FUNCTION_REFERENCE(re_is_character_in_range_array,
-                   RegExpMacroAssembler::IsCharacterInRangeArray)
+                   regexp::RegExpMacroAssembler::IsCharacterInRangeArray)
 
 ExternalReference ExternalReference::re_word_character_map() {
   return ExternalReference(
-      NativeRegExpMacroAssembler::word_character_map_address());
+      regexp::RegExpMacroAssembler::word_character_map_address());
 }
 
 ExternalReference
@@ -1145,20 +1121,9 @@ ExternalReference::address_of_regexp_static_result_offsets_vector(
       isolate->address_of_regexp_static_result_offsets_vector());
 }
 
-ExternalReference ExternalReference::address_of_regexp_stack_limit_address(
+ExternalReference ExternalReference::address_of_regexp_stack_thread_local(
     Isolate* isolate) {
-  return ExternalReference(isolate->regexp_stack()->limit_address_address());
-}
-
-ExternalReference ExternalReference::address_of_regexp_stack_memory_top_address(
-    Isolate* isolate) {
-  return ExternalReference(
-      isolate->regexp_stack()->memory_top_address_address());
-}
-
-ExternalReference ExternalReference::address_of_regexp_stack_stack_pointer(
-    Isolate* isolate) {
-  return ExternalReference(isolate->regexp_stack()->stack_pointer_address());
+  return ExternalReference(isolate->regexp_stack()->thread_local_address());
 }
 
 FUNCTION_REFERENCE_WITH_TYPE(ieee754_acos_function, base::ieee754::acos,
@@ -1177,6 +1142,8 @@ FUNCTION_REFERENCE_WITH_TYPE(ieee754_atan2_function, base::ieee754::atan2,
                              BUILTIN_FP_FP_CALL)
 FUNCTION_REFERENCE_WITH_TYPE(ieee754_cbrt_function, base::ieee754::cbrt,
                              BUILTIN_FP_CALL)
+FUNCTION_REFERENCE_WITH_TYPE(ieee754_cos_function, base::ieee754::cos,
+                             BUILTIN_FP_CALL)
 FUNCTION_REFERENCE_WITH_TYPE(ieee754_cosh_function, base::ieee754::cosh,
                              BUILTIN_FP_CALL)
 FUNCTION_REFERENCE_WITH_TYPE(ieee754_exp_function, base::ieee754::exp,
@@ -1191,6 +1158,8 @@ FUNCTION_REFERENCE_WITH_TYPE(ieee754_log10_function, base::ieee754::log10,
                              BUILTIN_FP_CALL)
 FUNCTION_REFERENCE_WITH_TYPE(ieee754_log2_function, base::ieee754::log2,
                              BUILTIN_FP_CALL)
+FUNCTION_REFERENCE_WITH_TYPE(ieee754_sin_function, base::ieee754::sin,
+                             BUILTIN_FP_CALL)
 FUNCTION_REFERENCE_WITH_TYPE(ieee754_sinh_function, base::ieee754::sinh,
                              BUILTIN_FP_CALL)
 FUNCTION_REFERENCE_WITH_TYPE(ieee754_tan_function, base::ieee754::tan,
@@ -1199,32 +1168,6 @@ FUNCTION_REFERENCE_WITH_TYPE(ieee754_tanh_function, base::ieee754::tanh,
                              BUILTIN_FP_CALL)
 FUNCTION_REFERENCE_WITH_TYPE(ieee754_pow_function, math::pow,
                              BUILTIN_FP_FP_CALL)
-
-#if defined(V8_USE_LIBM_TRIG_FUNCTIONS)
-ExternalReference ExternalReference::ieee754_sin_function() {
-  static_assert(
-      IsValidExternalReferenceType<decltype(&base::ieee754::libm_sin)>::value);
-  static_assert(IsValidExternalReferenceType<
-                decltype(&base::ieee754::fdlibm_sin)>::value);
-  auto* f = v8_flags.use_libm_trig_functions ? base::ieee754::libm_sin
-                                             : base::ieee754::fdlibm_sin;
-  return ExternalReference(Redirect(FUNCTION_ADDR(f), BUILTIN_FP_CALL));
-}
-ExternalReference ExternalReference::ieee754_cos_function() {
-  static_assert(
-      IsValidExternalReferenceType<decltype(&base::ieee754::libm_cos)>::value);
-  static_assert(IsValidExternalReferenceType<
-                decltype(&base::ieee754::fdlibm_cos)>::value);
-  auto* f = v8_flags.use_libm_trig_functions ? base::ieee754::libm_cos
-                                             : base::ieee754::fdlibm_cos;
-  return ExternalReference(Redirect(FUNCTION_ADDR(f), BUILTIN_FP_CALL));
-}
-#else
-FUNCTION_REFERENCE_WITH_TYPE(ieee754_sin_function, base::ieee754::sin,
-                             BUILTIN_FP_CALL)
-FUNCTION_REFERENCE_WITH_TYPE(ieee754_cos_function, base::ieee754::cos,
-                             BUILTIN_FP_CALL)
-#endif
 
 void* libc_memchr(void* string, int character, size_t search_length) {
   return memchr(string, character, search_length);
@@ -1271,7 +1214,8 @@ ExternalReference ExternalReference::printf_function() {
   return ExternalReference(Redirect(FUNCTION_ADDR(std::printf)));
 }
 
-FUNCTION_REFERENCE(refill_math_random, MathRandom::RefillCache)
+FUNCTION_REFERENCE(initialize_and_maybe_refill_math_random,
+                   MathRandom::InitializeAndMaybeRefillCache)
 
 template <typename SubjectChar, typename PatternChar>
 ExternalReference ExternalReference::search_string_raw() {
@@ -1416,8 +1360,8 @@ static size_t NameDictionaryLookupForwardedStringWithHandle(Isolate* isolate,
   ReadOnlyRoots roots(isolate);
   uint32_t hash = key->hash();
   InternalIndex entry = mode == kFindExisting
-                            ? dict->FindEntry(isolate, roots, key, hash)
-                            : dict->FindInsertionEntry(isolate, roots, hash);
+                            ? dict->FindEntry(roots, key, hash)
+                            : dict->FindInsertionEntry(roots, hash);
   return entry.raw_value();
 }
 
@@ -1452,8 +1396,8 @@ static size_t NameDictionaryLookupForwardedString(Isolate* isolate,
   ReadOnlyRoots roots(isolate);
   uint32_t hash = key->hash();
   InternalIndex entry = mode == kFindExisting
-                            ? dict->FindEntry(isolate, roots, key, hash)
-                            : dict->FindInsertionEntry(isolate, roots, hash);
+                            ? dict->FindEntry(roots, key, hash)
+                            : dict->FindInsertionEntry(roots, hash);
   return entry.raw_value();
 }
 
@@ -1511,9 +1455,6 @@ FUNCTION_REFERENCE(replace_unpaired_surrogates, ReplaceUnpairedSurrogates)
 
 FUNCTION_REFERENCE(mutable_big_int_absolute_add_and_canonicalize_function,
                    MutableBigInt_AbsoluteAddAndCanonicalize)
-
-FUNCTION_REFERENCE(mutable_big_int_absolute_compare_function,
-                   MutableBigInt_AbsoluteCompare)
 
 FUNCTION_REFERENCE(mutable_big_int_absolute_sub_and_canonicalize_function,
                    MutableBigInt_AbsoluteSubAndCanonicalize)
@@ -1601,13 +1542,6 @@ ExternalReference::search_string_raw<const base::uc16, const uint8_t>();
 template ExternalReference
 ExternalReference::search_string_raw<const base::uc16, const base::uc16>();
 
-ExternalReference ExternalReference::FromRawAddress(Address address) {
-  if (address <= static_cast<Address>(kNumIsolateFieldIds)) {
-    return ExternalReference(static_cast<IsolateFieldId>(address));
-  }
-  return ExternalReference(address);
-}
-
 ExternalReference ExternalReference::cpu_features() {
   DCHECK(CpuFeatures::initialized_);
   return ExternalReference(&CpuFeatures::supported_);
@@ -1616,6 +1550,26 @@ ExternalReference ExternalReference::cpu_features() {
 ExternalReference ExternalReference::promise_hook_flags_address(
     Isolate* isolate) {
   return ExternalReference(isolate->promise_hook_flags_address());
+}
+
+ExternalReference
+ExternalReference::compare_operation_feedback_transition_table() {
+  return ExternalReference(CompareOperationFeedback::GetTransitionMapAddress());
+}
+
+ExternalReference ExternalReference::compare_operation_feedback_encode_table() {
+  return ExternalReference(
+      CompareOperationFeedback::GetFeedbackEncodeTableAddress());
+}
+
+ExternalReference
+ExternalReference::binary_operation_feedback_transition_table() {
+  return ExternalReference(BinaryOperationFeedback::GetTransitionMapAddress());
+}
+
+ExternalReference ExternalReference::binary_operation_feedback_encode_table() {
+  return ExternalReference(
+      BinaryOperationFeedback::GetFeedbackEncodeTableAddress());
 }
 
 ExternalReference ExternalReference::promise_hook_address(Isolate* isolate) {
@@ -1859,17 +1813,76 @@ void tsan_seq_cst_store_64_bits(Address addr, int64_t value) {
 #endif  // V8_TARGET_ARCH_X64
 }
 
-// Same as above, for relaxed loads.
-base::Atomic32 tsan_relaxed_load_32_bits(Address addr, int64_t value) {
+// Same as above, for release stores.
+void tsan_release_store_8_bits(Address addr, int64_t value) {
 #if V8_TARGET_ARCH_X64
+  base::Release_Store(reinterpret_cast<base::Atomic8*>(addr),
+                      static_cast<base::Atomic8>(value));
+#else
+  UNREACHABLE();
+#endif  // V8_TARGET_ARCH_X64
+}
+
+void tsan_release_store_16_bits(Address addr, int64_t value) {
+#if V8_TARGET_ARCH_X64
+  base::Release_Store(reinterpret_cast<base::Atomic16*>(addr),
+                      static_cast<base::Atomic16>(value));
+#else
+  UNREACHABLE();
+#endif  // V8_TARGET_ARCH_X64
+}
+
+void tsan_release_store_32_bits(Address addr, int64_t value) {
+#if V8_TARGET_ARCH_X64
+  base::Release_Store(reinterpret_cast<base::Atomic32*>(addr),
+                      static_cast<base::Atomic32>(value));
+#else
+  UNREACHABLE();
+#endif  // V8_TARGET_ARCH_X64
+}
+
+void tsan_release_store_64_bits(Address addr, int64_t value) {
+#if V8_TARGET_ARCH_X64
+  base::Release_Store(reinterpret_cast<base::Atomic64*>(addr),
+                      static_cast<base::Atomic64>(value));
+#else
+  UNREACHABLE();
+#endif  // V8_TARGET_ARCH_X64
+}
+
+// Similarly like above, for relaxed loads.
+// If `invoke_tsan_acquire`, the `shared_base` parameter is a wasm shared object
+// and is the base object of `addr`. In that case we must invoke TSAN_ACQUIRE
+// to define the dependence between the initialization release fence and this
+// load.
+base::Atomic32 tsan_relaxed_load_32_bits(Address addr, Address shared_base,
+                                         int32_t invoke_tsan_acquire) {
+#if V8_TARGET_ARCH_X64
+  if (invoke_tsan_acquire) {
+    // We might reach this point with a non-shared object, because wasm anyref
+    // may hold a shared reference.
+    Tagged<HeapObject> object(
+        reinterpret_cast<HeapObject*>(shared_base - kHeapObjectTag));
+    if (HeapLayout::InWritableSharedSpace(object)) {
+      TSAN_ACQUIRE(object.address());
+    }
+  }
   return base::Relaxed_Load(reinterpret_cast<base::Atomic32*>(addr));
 #else
   UNREACHABLE();
 #endif  // V8_TARGET_ARCH_X64
 }
 
-base::Atomic64 tsan_relaxed_load_64_bits(Address addr, int64_t value) {
+base::Atomic64 tsan_relaxed_load_64_bits(Address addr, Address shared_base,
+                                         int32_t invoke_tsan_acquire) {
 #if V8_TARGET_ARCH_X64
+  if (invoke_tsan_acquire) {
+    Tagged<HeapObject> object(
+        reinterpret_cast<HeapObject*>(shared_base - kHeapObjectTag));
+    if (HeapLayout::InWritableSharedSpace(object)) {
+      TSAN_ACQUIRE(object.address());
+    }
+  }
   return base::Relaxed_Load(reinterpret_cast<base::Atomic64*>(addr));
 #else
   UNREACHABLE();
@@ -1895,6 +1908,14 @@ IF_TSAN(FUNCTION_REFERENCE, tsan_seq_cst_store_function_32_bits,
         tsan_seq_cst_store_32_bits)
 IF_TSAN(FUNCTION_REFERENCE, tsan_seq_cst_store_function_64_bits,
         tsan_seq_cst_store_64_bits)
+IF_TSAN(FUNCTION_REFERENCE, tsan_release_store_function_8_bits,
+        tsan_release_store_8_bits)
+IF_TSAN(FUNCTION_REFERENCE, tsan_release_store_function_16_bits,
+        tsan_release_store_16_bits)
+IF_TSAN(FUNCTION_REFERENCE, tsan_release_store_function_32_bits,
+        tsan_release_store_32_bits)
+IF_TSAN(FUNCTION_REFERENCE, tsan_release_store_function_64_bits,
+        tsan_release_store_64_bits)
 IF_TSAN(FUNCTION_REFERENCE, tsan_relaxed_load_function_32_bits,
         tsan_relaxed_load_32_bits)
 IF_TSAN(FUNCTION_REFERENCE, tsan_relaxed_load_function_64_bits,
@@ -1930,15 +1951,15 @@ size_t hash_value(ExternalReference reference) {
 namespace {
 static constexpr const char* GetNameOfIsolateFieldId(IsolateFieldId id) {
   switch (id) {
-#define CASE(CamelName, name)        \
-  case IsolateFieldId::k##CamelName: \
-    return #name;
-    EXTERNAL_REFERENCE_LIST_ISOLATE_FIELDS(CASE)
-#undef CASE
-#define CASE(camel, size, name)  \
-  case IsolateFieldId::k##camel: \
-    return #name;
+#define CASE(CamelName, Size, hacker_name) \
+  case IsolateFieldId::k##CamelName:       \
+    return #hacker_name;
     ISOLATE_DATA_FIELDS(CASE)
+#undef CASE
+#define CASE(CamelName, hacker_name, ...) \
+  case IsolateFieldId::k##CamelName:      \
+    return #hacker_name;
+    ISOLATE_DATA_SUBFIELDS(CASE)
 #undef CASE
     default:
       return "unknown";
@@ -1949,9 +1970,7 @@ static constexpr const char* GetNameOfIsolateFieldId(IsolateFieldId id) {
 std::ostream& operator<<(std::ostream& os, ExternalReference reference) {
   os << reinterpret_cast<const void*>(reference.raw());
   if (reference.IsIsolateFieldId()) {
-    os << " <"
-       << GetNameOfIsolateFieldId(static_cast<IsolateFieldId>(reference.raw()))
-       << ">";
+    os << " <" << GetNameOfIsolateFieldId(reference.GetIsolateFieldId()) << ">";
   } else {
     const Runtime::Function* fn =
         Runtime::FunctionForEntry(reference.address());
@@ -1967,6 +1986,22 @@ void abort_with_reason(int reason) {
   } else {
     base::OS::PrintError("abort: <unknown reason: %d>\n", reason);
   }
+  base::OS::Abort();
+  UNREACHABLE();
+}
+
+void abort_with_sandbox_violation() {
+  base::OS::PrintError("\n## V8 sandbox violation detected!\n\n");
+#ifdef V8_ENABLE_SANDBOX
+  // We're reporting a sandbox violation so we must disable the sandbox crash
+  // filter here (if it is enabled). Otherwise it will treat this crash as a
+  // controlled/harmless crash and filter it.
+  SandboxTesting::Disable();
+#endif  // V8_ENABLE_SANDBOX
+  // We must also update the abort mode so that OS::Abort() crashes. Otherwise
+  // it would do a normal exit if sandbox testing/fuzzing mode is enabled.
+  base::g_abort_mode = base::AbortMode::kDefault;
+
   base::OS::Abort();
   UNREACHABLE();
 }

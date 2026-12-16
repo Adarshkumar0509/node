@@ -200,8 +200,39 @@ describe('node:test reporters', { concurrency: true }, () => {
     assert.strictEqual(child.stdout.toString(), '');
     const fileContents = fs.readFileSync(file, 'utf8');
     assert.match(fileContents, /<testsuite .*name="nested".*tests="2".*failures="1".*skipped="0".*>/);
+    // The exact timestamp format is intentionally not pinned here (still under
+    // discussion); assert only that the value is present and a real date.
+    const { 1: timestamp } = fileContents.match(/<testsuite [^>]*timestamp="([^"]+)"/) ?? [];
+    assert.ok(timestamp, 'testsuite should have a timestamp attribute');
+    assert.match(timestamp, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+    assert.ok(!Number.isNaN(Date.parse(timestamp)), `expected a valid date, got ${timestamp}`);
     assert.match(fileContents, /<testcase .*name="failing".*>\s*<failure .*type="testCodeFailure".*message="error".*>/);
-    assert.match(fileContents, /<testcase .*name="ok".*classname="test".*\/>/);
+    assert.match(fileContents, /<testcase .*name="ok".*classname="nested".*\/>/);
     assert.match(fileContents, /<testcase .*name="top level".*classname="test".*\/>/);
+  });
+
+  it('should support the tree reporter', async () => {
+    // Other tests in this file enable colors for the whole process.
+    const env = { ...process.env };
+    delete env.FORCE_COLOR;
+
+    const child = spawnSync(process.execPath, ['--test', '--test-reporter', 'tree', testFile], { env });
+    const stdout = child.stdout.toString();
+    assert.strictEqual(child.stderr.toString(), '');
+    assert.match(stdout, /▶ nested/);
+    assert.match(stdout, /✔ ok/);
+    assert.match(stdout, /✖ failing/);
+    assert.match(stdout, /✖ Execution FAILED after .+ with 2 tests passing and 2 tests failing out of 4 tests over 1 file\./);
+    assert.match(stdout, /✖ Failed tests:/);
+    assert.match(stdout, /✖ Files with failures:/);
+    assert.doesNotMatch(stdout, /ℹ tests 4/);
+  });
+
+  it('should expose the tree reporter', async () => {
+    const { tree } = require('node:test/reporters');
+    const reporter = tree();
+
+    assert.strictEqual(typeof reporter.pipe, 'function');
+    reporter.destroy();
   });
 });

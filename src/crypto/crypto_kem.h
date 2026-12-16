@@ -10,16 +10,10 @@
 #include "memory_tracker.h"
 #include "node_external_reference.h"
 
-#if OPENSSL_VERSION_MAJOR >= 3
-
 namespace node {
 namespace crypto {
 
-enum class KEMMode { Encapsulate, Decapsulate };
-
 struct KEMConfiguration final : public MemoryRetainer {
-  CryptoJobMode job_mode;
-  KEMMode mode;
   KeyObjectData key;
   ByteSource ciphertext;
 
@@ -44,15 +38,35 @@ struct KEMEncapsulateTraits final {
       const v8::FunctionCallbackInfo<v8::Value>& args,
       unsigned int offset,
       KEMConfiguration* params);
+};
 
-  static bool DeriveBits(Environment* env,
-                         const KEMConfiguration& params,
-                         ByteSource* out,
-                         CryptoJobMode mode);
+class KEMEncapsulateJob final : public CryptoJob<KEMEncapsulateTraits> {
+ public:
+  using AdditionalParams = KEMEncapsulateTraits::AdditionalParameters;
 
-  static v8::MaybeLocal<v8::Value> EncodeOutput(Environment* env,
-                                                const KEMConfiguration& params,
-                                                ByteSource* out);
+  static void New(const v8::FunctionCallbackInfo<v8::Value>& args);
+  static void Initialize(Environment* env, v8::Local<v8::Object> target);
+  static void RegisterExternalReferences(ExternalReferenceRegistry* registry);
+
+  KEMEncapsulateJob(Environment* env,
+                    v8::Local<v8::Object> object,
+                    CryptoJobMode mode,
+                    AdditionalParams&& params);
+
+  void DoThreadPoolWork() override;
+  v8::Maybe<void> ToResult(v8::Local<v8::Value>* err,
+                           v8::Local<v8::Value>* result) override;
+
+  SET_SELF_SIZE(KEMEncapsulateJob)
+  void MemoryInfo(MemoryTracker* tracker) const override;
+
+ private:
+  struct Output {
+    ByteSource ciphertext;
+    ByteSource shared_key;
+  };
+
+  std::optional<Output> out_;
 };
 
 struct KEMDecapsulateTraits final {
@@ -71,18 +85,15 @@ struct KEMDecapsulateTraits final {
   static bool DeriveBits(Environment* env,
                          const KEMConfiguration& params,
                          ByteSource* out,
-                         CryptoJobMode mode);
+                         CryptoJobMode mode,
+                         CryptoErrorStore* errors);
 
   static v8::MaybeLocal<v8::Value> EncodeOutput(Environment* env,
                                                 const KEMConfiguration& params,
                                                 ByteSource* out);
 };
 
-using KEMEncapsulateJob = DeriveBitsJob<KEMEncapsulateTraits>;
 using KEMDecapsulateJob = DeriveBitsJob<KEMDecapsulateTraits>;
-
-void InitializeKEM(Environment* env, v8::Local<v8::Object> target);
-void RegisterKEMExternalReferences(ExternalReferenceRegistry* registry);
 
 namespace KEM {
 void Initialize(Environment* env, v8::Local<v8::Object> target);
@@ -92,22 +103,5 @@ void RegisterExternalReferences(ExternalReferenceRegistry* registry);
 }  // namespace crypto
 }  // namespace node
 
-#else
-
-// Provide stub implementations when OpenSSL < 3.0
-namespace node {
-namespace crypto {
-namespace KEM {
-inline void Initialize(Environment* env, v8::Local<v8::Object> target) {
-  // No-op when OpenSSL < 3.0
-}
-inline void RegisterExternalReferences(ExternalReferenceRegistry* registry) {
-  // No-op when OpenSSL < 3.0
-}
-}  // namespace KEM
-}  // namespace crypto
-}  // namespace node
-
-#endif
 #endif  // defined(NODE_WANT_INTERNALS) && NODE_WANT_INTERNALS
 #endif  // SRC_CRYPTO_CRYPTO_KEM_H_

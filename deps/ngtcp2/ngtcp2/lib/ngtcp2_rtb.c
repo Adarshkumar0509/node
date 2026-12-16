@@ -106,6 +106,7 @@ void ngtcp2_rtb_init(ngtcp2_rtb *rtb, ngtcp2_rst *rst, ngtcp2_cc *cc,
   rtb->cc_bytes_in_flight = 0;
   rtb->num_lost_pkts = 0;
   rtb->num_lost_ignore_pkts = 0;
+  rtb->pto_reclaim_pkt_num = -1;
 }
 
 void ngtcp2_rtb_free(ngtcp2_rtb *rtb) {
@@ -200,10 +201,10 @@ static size_t rtb_on_remove(ngtcp2_rtb *rtb, ngtcp2_rtb_entry *ent,
 }
 
 /* NGTCP2_RECLAIM_FLAG_NONE indicates that no flag is set. */
-#define NGTCP2_RECLAIM_FLAG_NONE 0x00u
+#define NGTCP2_RECLAIM_FLAG_NONE 0x00U
 /* NGTCP2_RECLAIM_FLAG_ON_LOSS indicates that frames are reclaimed
    because of the packet loss.*/
-#define NGTCP2_RECLAIM_FLAG_ON_LOSS 0x01u
+#define NGTCP2_RECLAIM_FLAG_ON_LOSS 0x01U
 
 /*
  * rtb_reclaim_frame copies and queues frames included in |ent| for
@@ -247,7 +248,8 @@ static ngtcp2_ssize rtb_reclaim_frame(ngtcp2_rtb *rtb, uint8_t flags,
         fr->stream.offset + ngtcp2_vec_len(fr->stream.data, fr->stream.datacnt);
       range = ngtcp2_range_intersect(&range, &gap);
 
-      if (ngtcp2_range_len(&range) == 0 && !fr->stream.fin &&
+      if (ngtcp2_range_len(&range) == 0 &&
+          (!fr->stream.fin || (strm->flags & NGTCP2_STRM_FLAG_FIN_ACKED)) &&
           /* 0 length STREAM frame with offset == 0 must be
              retransmitted if no non-empty data are sent to this
              stream, fin flag is not set, and no data in this stream
@@ -286,13 +288,9 @@ static ngtcp2_ssize rtb_reclaim_frame(ngtcp2_rtb *rtb, uint8_t flags,
         return rv;
       }
 
-      if (!ngtcp2_strm_is_tx_queued(strm)) {
-        strm->cycle = ngtcp2_conn_tx_strmq_first_cycle(conn);
-
-        rv = ngtcp2_conn_tx_strmq_push(conn, strm);
-        if (rv != 0) {
-          return rv;
-        }
+      rv = ngtcp2_conn_tx_strmq_push_if_not(conn, strm);
+      if (rv != 0) {
+        return rv;
       }
 
       ++num_reclaimed;
@@ -348,6 +346,7 @@ static ngtcp2_ssize rtb_reclaim_frame(ngtcp2_rtb *rtb, uint8_t flags,
 
       rv = ngtcp2_bind_frame_chains(frc, nfrc, rtb->mem);
       if (rv != 0) {
+        ngtcp2_frame_chain_objalloc_del(nfrc, rtb->frc_objalloc, rtb->mem);
         return rv;
       }
 
@@ -375,6 +374,18 @@ static ngtcp2_ssize rtb_reclaim_frame(ngtcp2_rtb *rtb, uint8_t flags,
       }
 
       break;
+    case NGTCP2_FRAME_MAX_STREAMS_BIDI:
+      if (fr->max_streams.max_streams < conn->rx.bidi.max_streams) {
+        continue;
+      }
+
+      break;
+    case NGTCP2_FRAME_MAX_STREAMS_UNI:
+      if (fr->max_streams.max_streams < conn->rx.uni.max_streams) {
+        continue;
+      }
+
+      break;
     case NGTCP2_FRAME_MAX_STREAM_DATA:
       strm = ngtcp2_conn_find_stream(conn, fr->max_stream_data.stream_id);
       if (strm == NULL || !ngtcp2_strm_require_retransmit_max_stream_data(
@@ -383,10 +394,22 @@ static ngtcp2_ssize rtb_reclaim_frame(ngtcp2_rtb *rtb, uint8_t flags,
       }
 
       break;
+    case NGTCP2_FRAME_MAX_DATA:
+      if (fr->max_data.max_data < conn->rx.max_offset) {
+        continue;
+      }
+
+      break;
     case NGTCP2_FRAME_STREAM_DATA_BLOCKED:
       strm = ngtcp2_conn_find_stream(conn, fr->stream_data_blocked.stream_id);
       if (strm == NULL || !ngtcp2_strm_require_retransmit_stream_data_blocked(
                             strm, &fr->stream_data_blocked)) {
+        continue;
+      }
+
+      break;
+    case NGTCP2_FRAME_DATA_BLOCKED:
+      if (fr->data_blocked.max_data != conn->tx.max_offset) {
         continue;
       }
 
@@ -402,6 +425,7 @@ static ngtcp2_ssize rtb_reclaim_frame(ngtcp2_rtb *rtb, uint8_t flags,
 
     rv = ngtcp2_bind_frame_chains(frc, nfrc, rtb->mem);
     if (rv != 0) {
+      ngtcp2_frame_chain_objalloc_del(nfrc, rtb->frc_objalloc, rtb->mem);
       return rv;
     }
 
@@ -481,31 +505,31 @@ static int rtb_on_pkt_lost(ngtcp2_rtb *rtb, ngtcp2_rtb_entry *ent,
     }
   }
 
+  /* DATAGRAM frame is not reclaimed on PTO, so its loss must be
+     notified even if the packet has already been reclaimed on
+     PTO. */
+  if (conn->callbacks.lost_datagram &&
+      (ent->flags & NGTCP2_RTB_ENTRY_FLAG_DATAGRAM)) {
+    rv = conn_process_lost_datagram(conn, ent);
+    if (rv != 0) {
+      return rv;
+    }
+  }
+
   if (ent->flags & NGTCP2_RTB_ENTRY_FLAG_PTO_RECLAIMED) {
-    ngtcp2_log_infof(rtb->log, NGTCP2_LOG_EVENT_LDC,
-                     "pkn=%" PRId64 " has already been reclaimed on PTO",
-                     ent->hd.pkt_num);
+    ngtcp2_log_infof(rtb->log, NGTCP2_LOG_EVENT_LDC, "pkn=", ent->hd.pkt_num,
+                     " has already been reclaimed on PTO");
     assert(!(ent->flags & NGTCP2_RTB_ENTRY_FLAG_LOST_RETRANSMITTED));
     assert(UINT64_MAX == ent->lost_ts);
-  } else {
-    if (conn->callbacks.lost_datagram &&
-        (ent->flags & NGTCP2_RTB_ENTRY_FLAG_DATAGRAM)) {
-      rv = conn_process_lost_datagram(conn, ent);
-      if (rv != 0) {
-        return rv;
-      }
-    }
+  } else if (ent->flags & NGTCP2_RTB_ENTRY_FLAG_RETRANSMITTABLE) {
+    assert(ent->frc);
+    assert(!(ent->flags & NGTCP2_RTB_ENTRY_FLAG_LOST_RETRANSMITTED));
+    assert(UINT64_MAX == ent->lost_ts);
 
-    if (ent->flags & NGTCP2_RTB_ENTRY_FLAG_RETRANSMITTABLE) {
-      assert(ent->frc);
-      assert(!(ent->flags & NGTCP2_RTB_ENTRY_FLAG_LOST_RETRANSMITTED));
-      assert(UINT64_MAX == ent->lost_ts);
-
-      reclaimed =
-        rtb_reclaim_frame(rtb, NGTCP2_RECLAIM_FLAG_ON_LOSS, conn, pktns, ent);
-      if (reclaimed < 0) {
-        return (int)reclaimed;
-      }
+    reclaimed =
+      rtb_reclaim_frame(rtb, NGTCP2_RECLAIM_FLAG_ON_LOSS, conn, pktns, ent);
+    if (reclaimed < 0) {
+      return (int)reclaimed;
     }
   }
 
@@ -596,7 +620,7 @@ static int process_acked_pkt(ngtcp2_rtb_entry *ent, ngtcp2_conn *conn,
     if (conn->dcid.current.max_udp_payload_size < ent->pktlen) {
       conn->dcid.current.max_udp_payload_size = ent->pktlen;
       conn->cstat.max_tx_udp_payload_size =
-        ngtcp2_conn_get_path_max_tx_udp_payload_size(conn);
+        ngtcp2_conn_get_path_max_tx_udp_payload_size2(conn);
     }
 
     if (ngtcp2_pmtud_finished(conn->pmtud)) {
@@ -799,7 +823,7 @@ ngtcp2_ssize ngtcp2_rtb_recv_ack(ngtcp2_rtb *rtb, const ngtcp2_ack *fr,
   size_t i;
   int rv;
   ngtcp2_ksl_it it;
-  size_t num_acked = 0;
+  size_t num_acked = 0, num_cc_acked = 0;
   int64_t pkt_num;
   ngtcp2_cc *cc = rtb->cc;
   ngtcp2_rtb_entry *acked_ent = NULL;
@@ -856,7 +880,10 @@ ngtcp2_ssize ngtcp2_rtb_recv_ack(ngtcp2_rtb *rtb, const ngtcp2_ack *fr,
 
     ent = ngtcp2_ksl_it_get(&it);
 
-    if (ent->flags & NGTCP2_RTB_ENTRY_FLAG_SKIP) {
+    /* A packet cannot acknowledge a packet which was sent after it
+       had been received.  This could happen with a buffered
+       packet. */
+    if ((ent->flags & NGTCP2_RTB_ENTRY_FLAG_SKIP) || pkt_ts < ent->ts) {
       rv = NGTCP2_ERR_PROTO;
       goto fail;
     }
@@ -889,7 +916,7 @@ ngtcp2_ssize ngtcp2_rtb_recv_ack(ngtcp2_rtb *rtb, const ngtcp2_ack *fr,
 
       ent = ngtcp2_ksl_it_get(&it);
 
-      if (ent->flags & NGTCP2_RTB_ENTRY_FLAG_SKIP) {
+      if ((ent->flags & NGTCP2_RTB_ENTRY_FLAG_SKIP) || pkt_ts < ent->ts) {
         rv = NGTCP2_ERR_PROTO;
         goto fail;
       }
@@ -903,8 +930,8 @@ ngtcp2_ssize ngtcp2_rtb_recv_ack(ngtcp2_rtb *rtb, const ngtcp2_ack *fr,
   }
 
   if (cc_ack.largest_pkt_sent_ts != UINT64_MAX && ack_eliciting_pkt_acked) {
-    cc_ack.rtt = ngtcp2_max_uint64(pkt_ts - cc_ack.largest_pkt_sent_ts,
-                                   NGTCP2_NANOSECONDS);
+    cc_ack.rtt =
+      ngtcp2_max(pkt_ts - cc_ack.largest_pkt_sent_ts, NGTCP2_NANOSECONDS);
 
     ngtcp2_conn_update_rtt(conn, cc_ack.rtt, fr->ack_delay_unscaled, ts);
   }
@@ -929,8 +956,10 @@ ngtcp2_ssize ngtcp2_rtb_recv_ack(ngtcp2_rtb *rtb, const ngtcp2_ack *fr,
 
         rtb_on_pkt_acked(rtb, ent, cstat, pktns, ts);
 
-        ++num_acked;
+        ++num_cc_acked;
       }
+
+      ++num_acked;
 
       acked_ent = ent->next;
       ngtcp2_rtb_entry_objalloc_del(ent, rtb->rtb_entry_objalloc,
@@ -941,6 +970,7 @@ ngtcp2_ssize ngtcp2_rtb_recv_ack(ngtcp2_rtb *rtb, const ngtcp2_ack *fr,
     for (ent = acked_ent; ent; ent = acked_ent) {
       rtb_on_pkt_acked(rtb, ent, cstat, pktns, ts);
       acked_ent = ent->next;
+      ++num_cc_acked;
       ++num_acked;
       ngtcp2_rtb_entry_objalloc_del(ent, rtb->rtb_entry_objalloc,
                                     rtb->frc_objalloc, rtb->mem);
@@ -952,9 +982,11 @@ ngtcp2_ssize ngtcp2_rtb_recv_ack(ngtcp2_rtb *rtb, const ngtcp2_ack *fr,
     rtb->cc->on_spurious_congestion(cc, cstat, ts);
   }
 
-  if (num_acked) {
+  if (num_cc_acked) {
     ngtcp2_rst_on_ack_recv(rtb->rst, cstat);
+  }
 
+  if (num_acked) {
     if (conn) {
       rv = rtb_detect_lost_pkt(rtb, &cc_ack, conn, pktns, cstat, ts);
       if (rv != 0) {
@@ -999,7 +1031,7 @@ static int rtb_pkt_lost(ngtcp2_rtb *rtb, ngtcp2_conn_stat *cstat,
   if (loss_time == UINT64_MAX) {
     loss_time = ent->ts + loss_delay;
   } else {
-    loss_time = ngtcp2_min_uint64(loss_time, ent->ts + loss_delay);
+    loss_time = ngtcp2_min(loss_time, ent->ts + loss_delay);
   }
 
   cstat->loss_time[pktns->id] = loss_time;
@@ -1013,8 +1045,8 @@ static int rtb_pkt_lost(ngtcp2_rtb *rtb, ngtcp2_conn_stat *cstat,
 static ngtcp2_duration compute_pkt_loss_delay(const ngtcp2_conn_stat *cstat) {
   /* 9/8 is kTimeThreshold */
   ngtcp2_duration loss_delay =
-    ngtcp2_max_uint64(cstat->latest_rtt, cstat->smoothed_rtt) * 9 / 8;
-  return ngtcp2_max_uint64(loss_delay, NGTCP2_GRANULARITY);
+    ngtcp2_max(cstat->latest_rtt, cstat->smoothed_rtt) * 9 / 8;
+  return ngtcp2_max(loss_delay, NGTCP2_GRANULARITY);
 }
 
 /*
@@ -1056,8 +1088,8 @@ static int rtb_detect_lost_pkt(ngtcp2_rtb *rtb, ngtcp2_cc_ack *cc_ack,
   uint64_t bytes_lost = 0;
   ngtcp2_duration max_ack_delay;
 
-  pkt_thres = ngtcp2_max_uint64(pkt_thres, NGTCP2_PKT_THRESHOLD);
-  pkt_thres = ngtcp2_min_uint64(pkt_thres, 256);
+  pkt_thres = ngtcp2_max(pkt_thres, NGTCP2_PKT_THRESHOLD);
+  pkt_thres = ngtcp2_min(pkt_thres, 256);
   cstat->loss_time[pktns->id] = UINT64_MAX;
   loss_delay = compute_pkt_loss_delay(cstat);
 
@@ -1082,12 +1114,11 @@ static int rtb_detect_lost_pkt(ngtcp2_rtb *rtb, ngtcp2_cc_ack *cc_ack,
 
       congestion_period =
         (cstat->smoothed_rtt +
-         ngtcp2_max_uint64(4 * cstat->rttvar, NGTCP2_GRANULARITY) +
-         max_ack_delay) *
+         ngtcp2_max(4 * cstat->rttvar, NGTCP2_GRANULARITY) + max_ack_delay) *
         NGTCP2_PERSISTENT_CONGESTION_THRESHOLD;
 
-      start_ts = ngtcp2_max_uint64(conn->handshake_confirmed_ts,
-                                   cstat->first_rtt_sample_ts);
+      start_ts =
+        ngtcp2_max(conn->handshake_confirmed_ts, cstat->first_rtt_sample_ts);
 
       for (; !ngtcp2_ksl_it_end(&it); ngtcp2_ksl_it_next(&it)) {
         ent = ngtcp2_ksl_it_get(&it);
@@ -1172,9 +1203,8 @@ static int rtb_detect_lost_pkt(ngtcp2_rtb *rtb, ngtcp2_cc_ack *cc_ack,
       if (pktns->id == NGTCP2_PKTNS_ID_APPLICATION && loss_window &&
           loss_window >= congestion_period) {
         ngtcp2_log_infof(rtb->log, NGTCP2_LOG_EVENT_LDC,
-                         "persistent congestion loss_window=%" PRIu64
-                         " congestion_period=%" PRIu64,
-                         loss_window, congestion_period);
+                         "persistent congestion loss_window=", loss_window,
+                         " congestion_period=", congestion_period);
 
         /* Reset min_rtt, srtt, and rttvar here.  Next new RTT
            sample will be used to recalculate these values. */
@@ -1192,7 +1222,7 @@ static int rtb_detect_lost_pkt(ngtcp2_rtb *rtb, ngtcp2_cc_ack *cc_ack,
     }
   }
 
-  ngtcp2_rtb_remove_excessive_lost_pkt(rtb, (size_t)pkt_thres);
+  ngtcp2_rtb_remove_excessive_lost_pkt(rtb, (size_t)pkt_thres, cstat, ts);
 
   return 0;
 }
@@ -1208,7 +1238,34 @@ int ngtcp2_rtb_detect_lost_pkt(ngtcp2_rtb *rtb, ngtcp2_conn *conn,
                              conn, pktns, cstat, ts);
 }
 
-void ngtcp2_rtb_remove_excessive_lost_pkt(ngtcp2_rtb *rtb, size_t n) {
+/*
+ * rtb_on_lost_pkt_removed is called when a lost packet |ent| is
+ * removed from |rtb| without being acknowledged.  It tells the
+ * congestion controller that the loss is not spurious.
+ */
+static void rtb_on_lost_pkt_removed(ngtcp2_rtb *rtb, ngtcp2_rtb_entry *ent,
+                                    ngtcp2_conn_stat *cstat, ngtcp2_tstamp ts) {
+  ngtcp2_cc *cc = rtb->cc;
+
+  assert(ent->flags & NGTCP2_RTB_ENTRY_FLAG_LOST_RETRANSMITTED);
+
+  --rtb->num_lost_pkts;
+
+  if (ent->flags &
+      (NGTCP2_RTB_ENTRY_FLAG_PMTUD_PROBE | NGTCP2_RTB_ENTRY_FLAG_SKIP)) {
+    --rtb->num_lost_ignore_pkts;
+
+    return;
+  }
+
+  if (cc->on_pkt_lost_confirmed) {
+    cc->on_pkt_lost_confirmed(cc, cstat, ts);
+  }
+}
+
+void ngtcp2_rtb_remove_excessive_lost_pkt(ngtcp2_rtb *rtb, size_t n,
+                                          ngtcp2_conn_stat *cstat,
+                                          ngtcp2_tstamp ts) {
   ngtcp2_ksl_it it = ngtcp2_ksl_end(&rtb->ents);
   ngtcp2_rtb_entry *ent;
   int rv;
@@ -1222,14 +1279,9 @@ void ngtcp2_rtb_remove_excessive_lost_pkt(ngtcp2_rtb *rtb, size_t n) {
     assert(ent->flags & NGTCP2_RTB_ENTRY_FLAG_LOST_RETRANSMITTED);
 
     ngtcp2_log_infof(rtb->log, NGTCP2_LOG_EVENT_LDC,
-                     "removing stale lost pkn=%" PRId64, ent->hd.pkt_num);
+                     "removing stale lost pkn=", ent->hd.pkt_num);
 
-    --rtb->num_lost_pkts;
-
-    if (ent->flags &
-        (NGTCP2_RTB_ENTRY_FLAG_PMTUD_PROBE | NGTCP2_RTB_ENTRY_FLAG_SKIP)) {
-      --rtb->num_lost_ignore_pkts;
-    }
+    rtb_on_lost_pkt_removed(rtb, ent, cstat, ts);
 
     rv = ngtcp2_ksl_remove_hint(&rtb->ents, &it, &it, &ent->hd.pkt_num);
     assert(0 == rv);
@@ -1240,6 +1292,7 @@ void ngtcp2_rtb_remove_excessive_lost_pkt(ngtcp2_rtb *rtb, size_t n) {
 
 void ngtcp2_rtb_remove_expired_lost_pkt(ngtcp2_rtb *rtb,
                                         ngtcp2_duration timeout,
+                                        ngtcp2_conn_stat *cstat,
                                         ngtcp2_tstamp ts) {
   ngtcp2_ksl_it it;
   ngtcp2_rtb_entry *ent;
@@ -1265,14 +1318,9 @@ void ngtcp2_rtb_remove_expired_lost_pkt(ngtcp2_rtb *rtb,
     }
 
     ngtcp2_log_infof(rtb->log, NGTCP2_LOG_EVENT_LDC,
-                     "removing stale lost pkn=%" PRId64, ent->hd.pkt_num);
+                     "removing stale lost pkn=", ent->hd.pkt_num);
 
-    --rtb->num_lost_pkts;
-
-    if (ent->flags &
-        (NGTCP2_RTB_ENTRY_FLAG_PMTUD_PROBE | NGTCP2_RTB_ENTRY_FLAG_SKIP)) {
-      --rtb->num_lost_ignore_pkts;
-    }
+    rtb_on_lost_pkt_removed(rtb, ent, cstat, ts);
 
     rv = ngtcp2_ksl_remove_hint(&rtb->ents, &it, &it, &ent->hd.pkt_num);
     assert(0 == rv);
@@ -1323,18 +1371,26 @@ static int rtb_reclaim_frame_on_retry(ngtcp2_rtb *rtb, ngtcp2_conn *conn,
         break;
       }
 
+      /* 0 length STREAM frame with offset == 0 must be retransmitted
+         only if no non-empty data are sent to this stream, and fin
+         flag is not set.  Otherwise, it shares the offset with the
+         first non-empty (or fin ) STREAM frame, and
+         ngtcp2_strm_streamfrq_push fails. */
+      if (sfr->offset == 0 && sfr->datacnt == 0 && !sfr->fin &&
+          (strm->tx.offset || (strm->flags & NGTCP2_STRM_FLAG_SHUT_WR))) {
+        ngtcp2_frame_chain_objalloc_del(frc, rtb->frc_objalloc, rtb->mem);
+        break;
+      }
+
       rv = ngtcp2_strm_streamfrq_push(strm, frc);
       if (rv != 0) {
         ngtcp2_frame_chain_objalloc_del(frc, rtb->frc_objalloc, rtb->mem);
         return rv;
       }
 
-      if (!ngtcp2_strm_is_tx_queued(strm)) {
-        strm->cycle = ngtcp2_conn_tx_strmq_first_cycle(conn);
-        rv = ngtcp2_conn_tx_strmq_push(conn, strm);
-        if (rv != 0) {
-          return rv;
-        }
+      rv = ngtcp2_conn_tx_strmq_push_if_not(conn, strm);
+      if (rv != 0) {
+        return rv;
       }
 
       break;
@@ -1403,11 +1459,6 @@ int ngtcp2_rtb_reclaim_on_retry(ngtcp2_rtb *rtb, ngtcp2_conn *conn,
       }
     }
 
-    /* We never send PING only probe packet because we should have
-       CRYPTO data or just nothing.  If we have nothing, then we do
-       not send probe packet. */
-    assert(!(ent->flags & NGTCP2_RTB_ENTRY_FLAG_PROBE));
-
     /* We never get ACK before Retry packet. */
     assert(!(ent->flags & NGTCP2_RTB_ENTRY_FLAG_LOST_RETRANSMITTED));
     assert(0 == rtb->num_lost_pkts);
@@ -1417,9 +1468,8 @@ int ngtcp2_rtb_reclaim_on_retry(ngtcp2_rtb *rtb, ngtcp2_conn *conn,
     assert(!(ent->flags & NGTCP2_RTB_ENTRY_FLAG_PMTUD_PROBE));
 
     if (ent->flags & NGTCP2_RTB_ENTRY_FLAG_PTO_RECLAIMED) {
-      ngtcp2_log_infof(rtb->log, NGTCP2_LOG_EVENT_LDC,
-                       "pkn=%" PRId64 " has already been reclaimed on PTO",
-                       ent->hd.pkt_num);
+      ngtcp2_log_infof(rtb->log, NGTCP2_LOG_EVENT_LDC, "pkn=", ent->hd.pkt_num,
+                       " has already been reclaimed on PTO");
 
       ngtcp2_rtb_entry_objalloc_del(ent, rtb->rtb_entry_objalloc,
                                     rtb->frc_objalloc, rtb->mem);
@@ -1490,10 +1540,12 @@ ngtcp2_ssize ngtcp2_rtb_reclaim_on_pto(ngtcp2_rtb *rtb, ngtcp2_conn *conn,
   ngtcp2_ssize reclaimed;
   size_t atmost = num_pkts;
 
-  it = ngtcp2_ksl_end(&rtb->ents);
+  it = ngtcp2_ksl_lower_bound(&rtb->ents, &rtb->pto_reclaim_pkt_num);
   for (; !ngtcp2_ksl_it_begin(&it) && num_pkts;) {
     ngtcp2_ksl_it_prev(&it);
     ent = ngtcp2_ksl_it_get(&it);
+
+    rtb->pto_reclaim_pkt_num = ent->hd.pkt_num;
 
     if ((ent->flags & (NGTCP2_RTB_ENTRY_FLAG_LOST_RETRANSMITTED |
                        NGTCP2_RTB_ENTRY_FLAG_PTO_RECLAIMED)) ||
@@ -1516,15 +1568,22 @@ ngtcp2_ssize ngtcp2_rtb_reclaim_on_pto(ngtcp2_rtb *rtb, ngtcp2_conn *conn,
     assert(rtb->num_retransmittable);
     --rtb->num_retransmittable;
 
+    /* If nothing is reclaimed, no packet is sent on behalf of ent.
+       Keep ent PTO eliciting so that loss detection timer stays armed,
+       and PING is sent as a probe.  Otherwise, if ent and the packets
+       reclaimed earlier are lost, nothing removes them from bytes in
+       flight. */
+    if (reclaimed == 0) {
+      continue;
+    }
+
     if (ent->flags & NGTCP2_RTB_ENTRY_FLAG_PTO_ELICITING) {
       ent->flags &= (uint16_t)~NGTCP2_RTB_ENTRY_FLAG_PTO_ELICITING;
       assert(rtb->num_pto_eliciting);
       --rtb->num_pto_eliciting;
     }
 
-    if (reclaimed) {
-      --num_pkts;
-    }
+    --num_pkts;
   }
 
   return (ngtcp2_ssize)(atmost - num_pkts);

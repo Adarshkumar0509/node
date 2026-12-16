@@ -15,11 +15,15 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
-#include "src/base/fpu.h"
 #include "src/base/hashing.h"
 #include "src/base/lazy-instance.h"
+#include "src/base/logging.h"
 #include "src/base/platform/platform.h"
+#include "src/base/unique-array.h"
 #include "src/codegen/cpu-features.h"
 #include "src/flags/flags-impl.h"
 #include "src/logging/tracing-flags.h"
@@ -51,25 +55,7 @@ static_assert(sizeof(FlagValues) % kMinimumOSPageSize == 0);
 #include "src/flags/flag-definitions.h"  // NOLINT(build/include)
 #undef FLAG_MODE_DEFINE_DEFAULTS
 
-char FlagHelpers::NormalizeChar(char ch) { return ch == '_' ? '-' : ch; }
 
-int FlagHelpers::FlagNamesCmp(const char* a, const char* b) {
-  int i = 0;
-  char ac, bc;
-  do {
-    ac = NormalizeChar(a[i]);
-    bc = NormalizeChar(b[i]);
-    if (ac < bc) return -1;
-    if (ac > bc) return 1;
-    i++;
-  } while (ac != '\0');
-  DCHECK_EQ(bc, '\0');
-  return 0;
-}
-
-bool FlagHelpers::EqualNames(const char* a, const char* b) {
-  return FlagNamesCmp(a, b) == 0;
-}
 
 // Checks if two flag names are equal, allowing for the second name to have a
 // suffix starting with a white space character, e.g. "max_opt < 3". This is
@@ -113,46 +99,84 @@ void Flag::set_string_value(const char* new_value, bool owns_new_value,
   }
 }
 
-bool Flag::ShouldCheckFlagContradictions() {
-  if (v8_flags.allow_overwriting_for_next_flag) {
-    // Setting the flag manually to false before calling Reset() avoids this
-    // becoming re-entrant.
-    v8_flags.allow_overwriting_for_next_flag = false;
-    FindFlagByPointer(&v8_flags.allow_overwriting_for_next_flag)->Reset();
-    return false;
+FlagProcessingMode FlagList::GetFlagProcessingMode() {
+  // The default processing mode is "ignore-contradictions" (mostly for
+  // historical reasons). However, certain testing tools like d8 and
+  // inspector-test explicitly set it to "abort-on-error".
+  if (v8_flags.flag_processing_mode != nullptr) {
+    if (strcmp(v8_flags.flag_processing_mode, "exit-on-error") == 0) {
+      return FlagProcessingMode::kExitOnError;
+    } else if (strcmp(v8_flags.flag_processing_mode, "abort-on-error") == 0) {
+      // Legacy behavior: --fuzzing disables flag contradiction checking in the
+      // default configuration.
+      // TODO(500181840): avoid the need for this workaround by having fuzzers
+      // (that pass random flags) explicitly set the flag processing mode.
+      if (v8_flags.fuzzing) {
+        return FlagProcessingMode::kIgnoreContradictions;
+      } else {
+        return FlagProcessingMode::kAbortOnError;
+      }
+    } else if (strcmp(v8_flags.flag_processing_mode, "ignore-contradictions") ==
+               0) {
+      return FlagProcessingMode::kIgnoreContradictions;
+    } else {
+      base::FatalNoSecurityImpact(
+          "Invalid value for --flag-processing-mode: %s\n",
+          v8_flags.flag_processing_mode);
+    }
   }
-  return v8_flags.abort_on_contradictory_flags && !v8_flags.fuzzing;
+
+  return FlagProcessingMode::kIgnoreContradictions;
 }
+
+bool Flag::ShouldCheckFlagContradictions() {
+  return FlagList::GetFlagProcessingMode() !=
+         FlagProcessingMode::kIgnoreContradictions;
+}
+
+namespace {
+
+struct FlagError : public std::ostringstream {
+  static constexpr const char kHint[] =
+      "If a test variant caused this, it might be necessary to specify "
+      "additional contradictory flags in "
+      "tools/testrunner/local/variants.py.";
+  // MSVC complains about non-returning destructor; disable that.
+  MSVC_SUPPRESS_WARNING(4722)
+  [[noreturn]] ~FlagError() {
+    base::OS::PrintError("Flag processing error: %s.\n", str().c_str());
+    base::OS::PrintError("%s\n", kHint);
+    base::PrintStackTraceIfAvailable();
+
+    FlagProcessingMode mode = FlagList::GetFlagProcessingMode();
+    if (mode == FlagProcessingMode::kExitOnError ||
+        base::FatalErrorsWithNoSecurityImpactShouldExit()) {
+      base::OS::ExitProcess(-1);
+    } else {
+      base::OS::Abort();
+    }
+  }
+};
+
+}  // namespace
 
 bool Flag::CheckFlagChange(SetBy new_set_by, bool change_flag,
                            const char* implied_by) {
+  CHECK_NE(SetBy::kDefault, new_set_by);
   if (new_set_by == SetBy::kWeakImplication &&
       (set_by_ == SetBy::kImplication || set_by_ == SetBy::kCommandLine)) {
     return false;
   }
   if (ShouldCheckFlagContradictions()) {
-    static constexpr const char kHint[] =
-        "If a test variant caused this, it might be necessary to specify "
-        "additional contradictory flags in "
-        "tools/testrunner/local/variants.py.";
-    struct FatalError : public std::ostringstream {
-      // MSVC complains about non-returning destructor; disable that.
-      MSVC_SUPPRESS_WARNING(4722)
-      ~FatalError() {
-        base::FatalNoSecurityImpact("%s.\n%s", str().c_str(), kHint);
-      }
-    };
     // Readonly flags cannot change value.
     if (change_flag && IsReadOnly()) {
-      // Exit instead of abort for certain testing situations.
-      if (v8_flags.exit_on_contradictory_flags) base::OS::ExitProcess(0);
       if (implied_by == nullptr) {
-        FatalError{} << "Contradictory value for readonly flag "
-                     << FlagName{name()};
+        FlagError{} << "Contradictory value for readonly flag "
+                    << FlagName{name()};
       } else {
         DCHECK(IsAnyImplication(new_set_by));
-        FatalError{} << "Contradictory value for readonly flag "
-                     << FlagName{name()} << " implied by " << implied_by;
+        FlagError{} << "Contradictory value for readonly flag "
+                    << FlagName{name()} << " implied by " << implied_by;
       }
     }
     // For bool flags, we only check for a conflict if the value actually
@@ -169,42 +193,38 @@ bool Flag::CheckFlagChange(SetBy new_set_by, bool change_flag,
         break;
       case SetBy::kWeakImplication:
         if (new_set_by == SetBy::kWeakImplication && check_implications) {
-          FatalError{} << "Contradictory weak flag implications from "
-                       << FlagName{implied_by_} << " and "
-                       << FlagName{implied_by} << " for flag "
-                       << FlagName{name()};
+          FlagError{} << "Contradictory weak flag implications from "
+                      << FlagName{implied_by_} << " and "
+                      << FlagName{implied_by} << " for flag "
+                      << FlagName{name()};
         }
         break;
       case SetBy::kImplication:
         if (new_set_by == SetBy::kImplication && check_implications) {
-          FatalError{} << "Contradictory flag implications from "
-                       << FlagName{implied_by_} << " and "
-                       << FlagName{implied_by} << " for flag "
-                       << FlagName{name()};
+          FlagError{} << "Contradictory flag implications from "
+                      << FlagName{implied_by_} << " and "
+                      << FlagName{implied_by} << " for flag "
+                      << FlagName{name()};
         }
         break;
       case SetBy::kCommandLine:
         if (new_set_by == SetBy::kImplication && check_implications) {
-          // Exit instead of abort for certain testing situations.
-          if (v8_flags.exit_on_contradictory_flags) base::OS::ExitProcess(0);
           if (is_bool_flag) {
-            FatalError{} << "Flag " << FlagName{name()} << ": value implied by "
-                         << FlagName{implied_by}
-                         << " conflicts with explicit specification";
+            FlagError{} << "Flag " << FlagName{name()} << ": value implied by "
+                        << FlagName{implied_by}
+                        << " conflicts with explicit specification";
           } else {
-            FatalError{} << "Flag " << FlagName{name()} << " is implied by "
-                         << FlagName{implied_by}
-                         << " but also specified explicitly";
+            FlagError{} << "Flag " << FlagName{name()} << " is implied by "
+                        << FlagName{implied_by}
+                        << " but also specified explicitly";
           }
         } else if (new_set_by == SetBy::kCommandLine && check_implications) {
-          // Exit instead of abort for certain testing situations.
-          if (v8_flags.exit_on_contradictory_flags) base::OS::ExitProcess(0);
           if (is_bool_flag) {
-            FatalError{} << "Command-line provided flag " << FlagName{name()}
-                         << " specified as both true and false";
+            FlagError{} << "Command-line provided flag " << FlagName{name()}
+                        << " specified as both true and false";
           } else {
-            FatalError{} << "Command-line provided flag " << FlagName{name()}
-                         << " specified multiple times";
+            FlagError{} << "Command-line provided flag " << FlagName{name()}
+                        << " specified multiple times";
           }
         }
         break;
@@ -220,11 +240,15 @@ bool Flag::CheckFlagChange(SetBy new_set_by, bool change_flag,
     implied_by_ = implied_by;
 #ifdef DEBUG
     // This only works when implied_by is a flag_name or !flag_name, but it
-    // can also be a condition e.g. flag_name > 3. Since this is only used for
+    // can also be a condition e.g. flag_name < 3. Since this is only used for
     // checks in DEBUG mode, we will just ignore the more complex conditions
     // for now - that will just lead to a nullptr which won't be followed.
-    implied_by_ptr_ = static_cast<Flag*>(FindImplicationFlagByName(
-        implied_by[0] == '!' ? implied_by + 1 : implied_by));
+    if (strchr(implied_by, '<') != nullptr) {
+      implied_by_ptr_ = nullptr;
+    } else {
+      implied_by_ptr_ = static_cast<Flag*>(FindImplicationFlagByName(
+          implied_by[0] == '!' ? implied_by + 1 : implied_by));
+    }
     DCHECK_NE(implied_by_ptr_, this);
 #endif
   }
@@ -260,34 +284,45 @@ bool Flag::IsDefault() const {
 
 void Flag::ReleaseDynamicAllocations() {
   if (type_ != TYPE_STRING) return;
-  if (owns_ptr_) DeleteArray(string_value());
+  if (owns_ptr_) {
+    DeleteArray(string_value());
+    owns_ptr_ = false;
+  }
 }
 
 void Flag::Reset() {
+  set_by_ = SetBy::kDefault;
+  implied_by_ = nullptr;
+#ifdef DEBUG
+  implied_by_ptr_ = nullptr;
+#endif
+  if (IsReadOnly()) return;
   switch (type_) {
     case TYPE_BOOL:
-      set_bool_variable(bool_default(), SetBy::kDefault);
+      *reinterpret_cast<FlagValue<bool>*>(valptr_) = bool_default();
       break;
     case TYPE_MAYBE_BOOL:
-      set_maybe_bool_variable(std::nullopt, SetBy::kDefault);
+      *reinterpret_cast<FlagValue<std::optional<bool>>*>(valptr_) =
+          std::nullopt;
       break;
     case TYPE_INT:
-      set_int_variable(int_default(), SetBy::kDefault);
+      *reinterpret_cast<FlagValue<int>*>(valptr_) = int_default();
       break;
     case TYPE_UINT:
-      set_uint_variable(uint_default(), SetBy::kDefault);
+      *reinterpret_cast<FlagValue<unsigned int>*>(valptr_) = uint_default();
       break;
     case TYPE_UINT64:
-      set_uint64_variable(uint64_default(), SetBy::kDefault);
+      *reinterpret_cast<FlagValue<uint64_t>*>(valptr_) = uint64_default();
       break;
     case TYPE_FLOAT:
-      set_float_variable(float_default(), SetBy::kDefault);
+      *reinterpret_cast<FlagValue<double>*>(valptr_) = float_default();
       break;
     case TYPE_SIZE_T:
-      set_size_t_variable(size_t_default(), SetBy::kDefault);
+      *reinterpret_cast<FlagValue<size_t>*>(valptr_) = size_t_default();
       break;
     case TYPE_STRING:
-      set_string_value(string_default(), false, SetBy::kDefault);
+      ReleaseDynamicAllocations();
+      *reinterpret_cast<FlagValue<const char*>*>(valptr_) = string_default();
       break;
   }
 }
@@ -302,78 +337,199 @@ constexpr size_t kNumFlags = arraysize(flags);
 
 base::Vector<Flag> Flags() { return base::ArrayVector(flags); }
 
-struct FlagLess {
-  bool operator()(const Flag* a, const Flag* b) const {
-    return FlagHelpers::FlagNamesCmp(a->name(), b->name()) < 0;
-  }
+namespace {
+
+// Metadata for every flag (including aliases).
+struct FlagMetadata {
+  // The name of the flag (primary or alias).
+  const char* name;
+  // The description of the flag.
+  const char* comment;
+  // Index of the primary flag in the global 'flags' array (skipping aliases).
+  int flag_index;
+  // Index of the primary flag in this 'kFlagsMetadata' array.
+  int canonical_index;
 };
 
-struct FlagNameGreater {
-  bool operator()(const Flag* a, const char* b) const {
-    return FlagHelpers::FlagNamesCmp(a->name(), b) > 0;
-  }
-};
+constexpr auto kFlagsMetadata = []() {
+  struct RawMetadata {
+    const char* name;
+    const char* primary;
+    const char* comment;
+  };
+  constexpr RawMetadata raw[] = {
+#define FLAG_MODE_APPLY(ctype, nam, primary, cmt)    \
+  [] {                                               \
+    static_assert(#nam[0] != 'n' || #nam[1] != 'o',  \
+                  "Flags must not start with 'no'"); \
+    return RawMetadata{#nam, #primary, cmt};         \
+  }(),
+#define FLAG_MODE_INCLUDE_READONLY
+#define FLAG_MODE_INCLUDE_ALIASES
+#include "src/flags/flag-definitions.h"  // NOLINT(build/include)
+#undef FLAG_MODE_INCLUDE_ALIASES
+#undef FLAG_MODE_INCLUDE_READONLY
+#undef FLAG_MODE_APPLY
+  };
 
-// Optimized look-up of flags by name using binary search. Works only for flags
-// that can be found. If the looked-up flag might not exit in the list, an
-// additional name check of the returned flag is required.
-class FlagMapByName {
- public:
-  FlagMapByName() {
-    for (size_t i = 0; i < kNumFlags; ++i) {
-      flags_[i] = &flags[i];
+  constexpr size_t kNumFlagsPlusAliases = arraysize(raw);
+  std::array<FlagMetadata, kNumFlagsPlusAliases> metadata{};
+
+  // First pass: identify and initialize primary flags.
+  int next_flag_index = 0;
+  for (size_t i = 0; i < kNumFlagsPlusAliases; ++i) {
+    if (raw[i].primary[0] != '\0') continue;  // Skip aliases.
+    metadata[i] = {raw[i].name, raw[i].comment, next_flag_index++,
+                   static_cast<int>(i)};
+  }
+
+  // Second pass: initialize aliases by finding their primary flag.
+  for (size_t i = 0; i < kNumFlagsPlusAliases; ++i) {
+    if (raw[i].primary[0] == '\0') continue;  // Skip primary flags.
+    int primary_index = -1;
+    for (size_t j = 0; j < kNumFlagsPlusAliases; ++j) {
+      if (raw[j].primary[0] != '\0') continue;  // Skip aliases.
+      if (FlagHelpers::FlagNamesCmp(raw[j].name, raw[i].primary) == 0) {
+        primary_index = static_cast<int>(j);
+        break;
+      }
     }
-    std::sort(flags_.begin(), flags_.end(), FlagLess());
+    DCHECK_NE(-1, primary_index);
+    metadata[i] = {raw[i].name, raw[i].comment,
+                   metadata[primary_index].flag_index,
+                   static_cast<int>(primary_index)};
   }
 
-  // Returns the greatest flag whose name is less than or equal to the given
-  // name (lexicographically). This allows for finding the right flag even if
-  // there is a suffix, as in the case of implications, e.g. "max_opt < 3".
-  Flag* GetFlag(const char* name) {
-    auto it = std::lower_bound(flags_.rbegin(), flags_.rend(), name,
-                               FlagNameGreater());
-    if (it == flags_.rend()) return nullptr;
-    return *it;
+  return metadata;
+}();
+
+// Number of flags plus aliases.
+constexpr size_t kNumAllFlags = kFlagsMetadata.size();
+
+// Pre-computed tables for efficient flag management.
+constexpr std::array<int, kNumAllFlags> kSortedFlagIndices = []() {
+  std::array<int, kNumAllFlags> indices{};
+  for (size_t i = 0; i < kNumAllFlags; ++i) {
+    indices[i] = static_cast<int>(i);
   }
+  std::sort(indices.begin(), indices.end(), [](int i, int j) {
+    return FlagHelpers::FlagNamesCmp(kFlagsMetadata[i].name,
+                                     kFlagsMetadata[j].name) < 0;
+  });
+  return indices;
+}();
 
- private:
-  std::array<Flag*, kNumFlags> flags_;
-};
+// Maps a primary flag's index in the 'flags' array to its index in the
+// 'kFlagsMetadata' array.
+constexpr std::array<int, kNumFlags> kPrimaryToAllIndices = []() {
+  std::array<int, kNumFlags> indices{};
+  for (size_t i = 0; i < kNumAllFlags; ++i) {
+    if (static_cast<int>(i) == kFlagsMetadata[i].canonical_index) {
+      indices[kFlagsMetadata[i].flag_index] = static_cast<int>(i);
+    }
+  }
+  return indices;
+}();
 
-DEFINE_LAZY_LEAKY_OBJECT_GETTER(FlagMapByName, GetFlagMap)
+// Crashes for not existing names.
+constexpr int FindFlagIndexByName(const char* name) {
+  for (size_t i = 0; i < kNumAllFlags; ++i) {
+    if (FlagHelpers::EqualNames(kFlagsMetadata[i].name, name)) {
+      return kFlagsMetadata[i].flag_index;
+    }
+  }
+  UNREACHABLE();
+}
+
+}  // namespace
+
+const char* Flag::name() const {
+  size_t index = this - flags;
+  DCHECK_LT(index, kNumFlags);
+  return kFlagsMetadata[kPrimaryToAllIndices[index]].name;
+}
+
+const char* Flag::comment() const {
+  size_t index = this - flags;
+  DCHECK_LT(index, kNumFlags);
+  return kFlagsMetadata[kPrimaryToAllIndices[index]].comment;
+}
+
+// Optimized look-up of flags by name using binary search. Returns the canonical
+// flag for a given name, or nullptr if no flag matches. If 'allow_suffix' is
+// true, it allows for suffixes as used in implications, e.g. "max_opt < 3".
+Flag* GetFlagByName(const char* name, bool allow_suffix) {
+  auto it = std::upper_bound(
+      kSortedFlagIndices.begin(), kSortedFlagIndices.end(), name,
+      [](const char* name, int idx) {
+        return FlagHelpers::FlagNamesCmp(name, kFlagsMetadata[idx].name) < 0;
+      });
+  if (it == kSortedFlagIndices.begin()) return nullptr;
+  int idx = *(--it);
+  const char* found_name = kFlagsMetadata[idx].name;
+  if (allow_suffix) {
+    if (!FlagHelpers::EqualNameWithSuffix(found_name, name)) return nullptr;
+  } else {
+    if (!FlagHelpers::EqualNames(found_name, name)) return nullptr;
+  }
+  return &flags[kFlagsMetadata[idx].flag_index];
+}
 
 // This should be used to look up flags that we know were defined.
 // It allows for suffixes used in implications, e.g. "max_opt < 3",
 Flag* FindImplicationFlagByName(const char* name) {
-  Flag* flag = GetFlagMap()->GetFlag(name);
-  CHECK(flag != nullptr);
-  DCHECK(FlagHelpers::EqualNameWithSuffix(flag->name(), name));
+  Flag* flag = GetFlagByName(name, true);
+  CHECK_NOT_NULL(flag);
   return flag;
 }
 
 // This can be used to look up flags that might not exist (e.g. invalid command
 // line flags).
-Flag* FindFlagByName(const char* name) {
-  Flag* flag = GetFlagMap()->GetFlag(name);
-  // GetFlag returns an invalid lower bound for flags not in the list. So
-  // we need to verify the name again.
-  if (flag != nullptr && FlagHelpers::EqualNames(flag->name(), name)) {
-    return flag;
-  }
-#ifdef DEBUG
-  // Ensure the flag is not in the global list.
-  for (size_t i = 0; i < kNumFlags; ++i) {
-    DCHECK(!FlagHelpers::EqualNames(name, flags[i].name()));
-  }
-#endif
-  return nullptr;
+Flag* FindFlagByName(const char* name) { return GetFlagByName(name, false); }
+
+// Optimized look-up of flags by pointer using binary search. The mutable
+// entries in 'flags' are in the exact declaration order of 'FlagValues'
+// ('v8_flags'), so their 'valptr_' addresses are strictly increasing.
+Flag* FindFlagByPointer(const void* ptr) {
+  DCHECK_LE(&v8_flags, ptr);
+  DCHECK_LT(ptr, &v8_flags + 1);
+  Flag* flag = std::lower_bound(std::begin(flags), std::end(flags), ptr,
+                                [](const Flag& flag, const void* ptr) {
+                                  // Read-only flags have a null 'valptr_'; scan
+                                  // back to the preceding mutable flag to
+                                  // preserve the monotonic pointer order.
+                                  const Flag* f = &flag;
+                                  while (f->IsReadOnly()) {
+                                    if (f == std::begin(flags)) return true;
+                                    --f;
+                                  }
+                                  return f->valptr_ < ptr;
+                                });
+  DCHECK_NE(flag, std::end(flags));
+  DCHECK(flag->PointsTo(ptr));
+  return flag;
 }
 
-Flag* FindFlagByPointer(const void* ptr) {
-  for (size_t i = 0; i < kNumFlags; ++i) {
-    if (flags[i].PointsTo(ptr)) return &flags[i];
-  }
-  return nullptr;
+template <>
+EXPORT_TEMPLATE_DEFINE(V8_EXPORT_PRIVATE)
+void FlagValue<bool>::Set(bool new_value) {
+  FindFlagByPointer(this)->set_bool_variable(new_value,
+                                             Flag::SetBy::kCommandLine);
+}
+
+template <>
+EXPORT_TEMPLATE_DEFINE(V8_EXPORT_PRIVATE)
+void FlagValue<int>::Set(int new_value) {
+  FindFlagByPointer(this)->set_int_variable(new_value,
+                                            Flag::SetBy::kCommandLine);
+}
+
+template <>
+EXPORT_TEMPLATE_DEFINE(V8_EXPORT_PRIVATE)
+void FlagValue<const char*>::Set(const char* new_value) {
+  FindFlagByPointer(this)->set_string_value(
+      new_value ? StrDup(new_value) : nullptr, new_value != nullptr,
+      Flag::SetBy::kCommandLine);
 }
 
 static const char* Type2String(Flag::FlagType type) {
@@ -395,6 +551,7 @@ static const char* Type2String(Flag::FlagType type) {
     case Flag::TYPE_STRING:
       return "string";
   }
+  UNREACHABLE();
 }
 
 // Helper for printing flag values.
@@ -453,8 +610,8 @@ uint32_t ComputeFlagListHash() {
   std::ostringstream modified_args_as_string;
   if (COMPRESS_POINTERS_BOOL) modified_args_as_string << "ptr-compr";
   if (DEBUG_BOOL) modified_args_as_string << "debug";
-  if (base::FPU::GetFlushDenormals()) {
-    modified_args_as_string << "flush-denormals";
+  if (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) {
+    modified_args_as_string << "x64-stack-16";
   }
 
 #ifdef DEBUG
@@ -467,7 +624,10 @@ uint32_t ComputeFlagListHash() {
   for (const Flag& flag : flags) {
     if (flag.IsDefault()) continue;
 #ifdef DEBUG
-    if (flag.ImpliedBy(&v8_flags.predictable)) {
+    if (flag.ImpliedBy(&v8_flags.predictable) &&
+        // Ignore --random-seed, which is implied by predictable but also just
+        // its own thing.
+        !flag.PointsTo(&v8_flags.random_seed)) {
       flags_implied_by_predictable.insert(flag.name());
     }
 #endif
@@ -491,10 +651,16 @@ uint32_t ComputeFlagListHash() {
     // The following flags are implied by --predictable (some negated).
     if (flag.PointsTo(&v8_flags.concurrent_sparkplug) ||
         flag.PointsTo(&v8_flags.concurrent_recompilation) ||
+        flag.PointsTo(&v8_flags.concurrent_cache_deserialization) ||
         flag.PointsTo(&v8_flags.lazy_feedback_allocation) ||
 #ifdef V8_ENABLE_MAGLEV
         flag.PointsTo(&v8_flags.maglev_deopt_data_on_background) ||
         flag.PointsTo(&v8_flags.maglev_build_code_on_background) ||
+        flag.PointsTo(&v8_flags.maglev_destroy_on_background) ||
+#endif
+#if V8_ENABLE_WEBASSEMBLY
+        flag.PointsTo(&v8_flags.wasm_sync_tier_up) ||
+        flag.PointsTo(&v8_flags.wasm_test_streaming) ||
 #endif
         flag.PointsTo(&v8_flags.parallel_scavenge) ||
         flag.PointsTo(&v8_flags.concurrent_marking) ||
@@ -504,13 +670,12 @@ uint32_t ComputeFlagListHash() {
         flag.PointsTo(&v8_flags.concurrent_sweeping) ||
         flag.PointsTo(&v8_flags.parallel_compaction) ||
         flag.PointsTo(&v8_flags.parallel_pointer_update) ||
-        flag.PointsTo(&v8_flags.parallel_weak_ref_clearing) ||
+        flag.PointsTo(&v8_flags.parallel_gc_clearing) ||
         flag.PointsTo(&v8_flags.memory_reducer) ||
         flag.PointsTo(&v8_flags.cppheap_concurrent_marking) ||
         flag.PointsTo(&v8_flags.cppheap_incremental_marking) ||
         flag.PointsTo(&v8_flags.single_threaded_gc) ||
-        flag.PointsTo(&v8_flags.fuzzing_and_concurrent_recompilation) ||
-        flag.PointsTo(&v8_flags.predictable_and_random_seed_is_0)) {
+        flag.PointsTo(&v8_flags.fuzzing_and_concurrent_recompilation)) {
 #ifdef DEBUG
       if (flag.ImpliedBy(&v8_flags.predictable)) {
         flags_ignored_because_of_predictable.insert(flag.name());
@@ -556,6 +721,7 @@ uint32_t ComputeFlagListHash() {
 static void SplitArgument(const char* arg, char* buffer, int buffer_size,
                           const char** name, const char** value,
                           bool* negated) {
+  const char* orig_arg = arg;
   *name = nullptr;
   *value = nullptr;
   *negated = false;
@@ -584,7 +750,9 @@ static void SplitArgument(const char* arg, char* buffer, int buffer_size,
   if (*arg == '=') {
     // Make a copy so we can NUL-terminate the flag name.
     size_t n = arg - *name;
-    CHECK(n < static_cast<size_t>(buffer_size));  // buffer is too small
+    if (n >= static_cast<size_t>(buffer_size)) {
+      FlagError{} << "Flag name is too long: " << orig_arg;
+    }
     MemCopy(buffer, *name, n);
     buffer[n] = '\0';
     *name = buffer;
@@ -814,7 +982,7 @@ int FlagList::SetFlagsFromString(const char* str, size_t len) {
   }
 
   // Allocate argument array.
-  base::ScopedVector<char*> argv(argc);
+  auto argv = base::UniqueArray<char*>::NewForOverwrite(argc);
 
   // Split the flags string into arguments.
   argc = 1;  // be compatible with SetFlagsFromCommandLine()
@@ -855,9 +1023,7 @@ void FlagList::ReleaseDynamicAllocations() {
 
 // static
 void FlagList::PrintHelp() {
-  CpuFeatures::Probe(false);
-  CpuFeatures::PrintTarget();
-  CpuFeatures::PrintFeatures();
+  CpuFeatures::PrintInformation();
 
   StdoutStream os;
   os << "The following syntax for options is accepted (both '-' and '--' are "
@@ -869,11 +1035,25 @@ void FlagList::PrintHelp() {
         "  --            (captures all remaining args in JavaScript)\n\n";
   os << "Options:\n";
 
-  for (const Flag& f : flags) {
-    os << "  " << FlagName{f.name()} << " (" << f.comment() << ")\n"
-       << "        type: " << Type2String(f.type()) << "  default: " << f
-       << "\n";
+  for (const FlagMetadata& entry : kFlagsMetadata) {
+    Flag* f = &flags[entry.flag_index];
+    os << "  " << FlagName{entry.name};
+    const FlagMetadata& canonical_entry = kFlagsMetadata[entry.canonical_index];
+    if (&entry != &canonical_entry) {
+      os << " (alias for " << FlagName{canonical_entry.name};
+      if (entry.comment && entry.comment[0] != '\0') {
+        os << ", " << entry.comment;
+      }
+      os << ")\n";
+    } else {
+      if (entry.comment && entry.comment[0] != '\0') {
+        os << " (" << entry.comment << ")";
+      }
+      os << "\n        type: " << Type2String(f->type()) << "  default: " << *f
+         << "\n";
+    }
   }
+  os.flush();
 }
 
 // static
@@ -882,6 +1062,7 @@ void FlagList::PrintValues() {
   for (const Flag& f : flags) {
     os << f << "\n";
   }
+  os.flush();
 }
 
 namespace {
@@ -933,35 +1114,50 @@ void FlagList::PrintFeatureFlagsJSON() {
 
   {
     std::vector<const char*> inprogress_flags;
+    std::vector<const char*> inprogress_harmony_flags;
     std::vector<const char*> staged_flags;
+    std::vector<const char*> staged_harmony_flags;
     std::vector<const char*> shipping_flags;
+    std::vector<const char*> shipping_harmony_flags;
 
-#define ADD_JS_INPROGRESS_FLAG(name, desc) inprogress_flags.push_back(#name);
-#define ADD_JS_STAGED_FLAG(name, desc) staged_flags.push_back(#name);
-#define ADD_JS_SHIPPING_FLAG(name, desc) shipping_flags.push_back(#name);
+#define IGNORE_FEATURE(name, desc)
 
-    JAVASCRIPT_INPROGRESS_FEATURES(ADD_JS_INPROGRESS_FLAG)
-    JAVASCRIPT_STAGED_FEATURES(ADD_JS_STAGED_FLAG)
-    JAVASCRIPT_SHIPPING_FEATURES(ADD_JS_SHIPPING_FLAG)
+#define ADD_JS_INPROGRESS_FLAG(name, desc)     \
+  if (strncmp("harmony_", #name, 8) == 0) {    \
+    inprogress_harmony_flags.push_back(#name); \
+  } else {                                     \
+    inprogress_flags.push_back(#name);         \
+  }
+#define ADD_JS_STAGED_FLAG(name, desc)      \
+  if (strncmp("harmony_", #name, 8) == 0) { \
+    staged_harmony_flags.push_back(#name);  \
+  } else {                                  \
+    staged_flags.push_back(#name);          \
+  }
+#define ADD_JS_SHIPPING_FLAG(name, desc)     \
+  if (strncmp("harmony_", #name, 8) == 0) {  \
+    shipping_harmony_flags.push_back(#name); \
+  } else {                                   \
+    shipping_flags.push_back(#name);         \
+  }
+
+    FOREACH_EXPERIMENTAL_FEATURE_FLAG(ADD_JS_INPROGRESS_FLAG, IGNORE_FEATURE,
+                                      IGNORE_FEATURE)
+    FOREACH_PRE_STAGED_FEATURE_FLAG(ADD_JS_INPROGRESS_FLAG, IGNORE_FEATURE,
+                                    IGNORE_FEATURE)
+    FOREACH_STAGED_FEATURE_FLAG(ADD_JS_STAGED_FLAG, IGNORE_FEATURE,
+                                IGNORE_FEATURE)
+    FOREACH_SHIPPED_FEATURE_FLAG(ADD_JS_SHIPPING_FLAG, IGNORE_FEATURE,
+                                 IGNORE_FEATURE)
 
     os << "  \"js\": ";
     PrintFeatureFlagsJSONObject(os, inprogress_flags, staged_flags,
                                 shipping_flags);
     os << ",\n";
-  }
-
-  {
-    std::vector<const char*> inprogress_flags;
-    std::vector<const char*> staged_flags;
-    std::vector<const char*> shipping_flags;
-
-    HARMONY_INPROGRESS(ADD_JS_INPROGRESS_FLAG)
-    HARMONY_STAGED(ADD_JS_STAGED_FLAG)
-    HARMONY_SHIPPING(ADD_JS_SHIPPING_FLAG)
 
     os << "  \"harmony\": ";
-    PrintFeatureFlagsJSONObject(os, inprogress_flags, staged_flags,
-                                shipping_flags);
+    PrintFeatureFlagsJSONObject(os, inprogress_harmony_flags,
+                                staged_harmony_flags, shipping_harmony_flags);
     os << ",\n";
   }
 
@@ -971,16 +1167,20 @@ void FlagList::PrintFeatureFlagsJSON() {
     std::vector<const char*> staged_flags;
     std::vector<const char*> shipping_flags;
 
-#define ADD_WASM_INPROGRESS_FLAG(name, desc, val) \
-  inprogress_flags.push_back("experimental_wasm_" #name);
-#define ADD_WASM_STAGED_FLAG(name, desc, val) \
-  staged_flags.push_back("experimental_wasm_" #name);
-#define ADD_WASM_SHIPPED_FLAG(name, desc, val) \
-  shipping_flags.push_back("experimental_wasm_" #name);
+#define ADD_WASM_INPROGRESS_FLAG(name, desc) \
+  inprogress_flags.push_back("wasm_" #name);
+#define ADD_WASM_STAGED_FLAG(name, desc) staged_flags.push_back("wasm_" #name);
+#define ADD_WASM_SHIPPED_FLAG(name, desc) \
+  shipping_flags.push_back("wasm_" #name);
 
-    FOREACH_WASM_EXPERIMENTAL_FEATURE_FLAG(ADD_WASM_INPROGRESS_FLAG)
-    FOREACH_WASM_STAGING_FEATURE_FLAG(ADD_WASM_STAGED_FLAG)
-    FOREACH_WASM_SHIPPED_FEATURE_FLAG(ADD_WASM_SHIPPED_FLAG)
+    FOREACH_EXPERIMENTAL_FEATURE_FLAG(IGNORE_FEATURE, ADD_WASM_INPROGRESS_FLAG,
+                                      IGNORE_FEATURE)
+    FOREACH_PRE_STAGED_FEATURE_FLAG(IGNORE_FEATURE, ADD_WASM_INPROGRESS_FLAG,
+                                    IGNORE_FEATURE)
+    FOREACH_STAGED_FEATURE_FLAG(IGNORE_FEATURE, ADD_WASM_STAGED_FLAG,
+                                IGNORE_FEATURE)
+    FOREACH_SHIPPED_FEATURE_FLAG(IGNORE_FEATURE, ADD_WASM_SHIPPED_FLAG,
+                                 IGNORE_FEATURE)
 
     os << "  \"wasm\": ";
     PrintFeatureFlagsJSONObject(os, inprogress_flags, staged_flags,
@@ -990,6 +1190,7 @@ void FlagList::PrintFeatureFlagsJSON() {
 #endif  // V8_ENABLE_WEBASSEMBLY
 
   os << "}\n";
+  os.flush();
 
 #undef ADD_JS_INPROGRESS_FLAG
 #undef ADD_JS_STAGED_FLAG
@@ -997,15 +1198,46 @@ void FlagList::PrintFeatureFlagsJSON() {
 #undef ADD_WASM_INPROGRESS_FLAG
 #undef ADD_WASM_STAGED_FLAG
 #undef ADD_WASM_SHIPPED_FLAG
+#undef IGNORE_FEATURE
 }
 
 namespace {
+
+template <typename T>
+bool FlagValueEquals(T a, T b) {
+  return a == b;
+}
+bool FlagValueEquals(const char* a, const char* b) {
+  if (a == b) return true;
+  if (a == nullptr || b == nullptr) return false;
+  return std::strcmp(a, b) == 0;
+}
+
+template <typename T>
+constexpr const char* NegValuePremiseName(T when_val, const char* name,
+                                          const char* neg_name) {
+  if constexpr (std::is_same_v<T, bool>) {
+    return when_val ? neg_name : name;
+  } else {
+    return name;
+  }
+}
 
 class ImplicationProcessor {
  public:
   // Returns {true} if any flag value was changed.
   bool EnforceImplications() {
     bool changed = false;
+
+    // For each flag, alias with a mutable reference so that implications don't
+    // need the v8_flags prefix.
+#define FLAG_MODE_APPLY(ctype, nam, primary, cmt) \
+  auto& nam = v8_flags.nam;                       \
+  USE(nam);
+#define FLAG_MODE_INCLUDE_READONLY
+#include "src/flags/flag-definitions.h"  // NOLINT(build/include)
+#undef FLAG_MODE_INCLUDE_READONLY
+#undef FLAG_MODE_APPLY
 #define FLAG_MODE_DEFINE_IMPLICATIONS
 #include "src/flags/flag-definitions.h"  // NOLINT(build/include)
 #undef FLAG_MODE_DEFINE_IMPLICATIONS
@@ -1014,18 +1246,34 @@ class ImplicationProcessor {
   }
 
  private:
+  void ResetFlagsImpliedBy(const Flag* implier_flag) {
+    const char* implier_flag_name = FlagName{implier_flag->name()}.name;
+    for (Flag* flag : implied_by_map_[implier_flag_name]) {
+      if (flag->IsDefault()) {
+        continue;
+      }
+      flag->Reset();
+      ResetFlagsImpliedBy(flag);
+    }
+    implied_by_map_.erase(implier_flag_name);
+  }
+
+  enum ImplicationStrength { kStrongImplication, kWeakImplication };
+
   // Called from {DEFINE_*_IMPLICATION} in flag-definitions.h.
   template <class T>
   bool TriggerImplication(bool premise, const char* premise_name,
                           FlagValue<T>* conclusion_value,
                           const char* conclusion_name, T value,
-                          bool weak_implication) {
+                          ImplicationStrength strength) {
     if (!premise) return false;
     Flag* conclusion_flag = FindImplicationFlagByName(conclusion_name);
+    const bool is_conclusion_value_change =
+        !FlagValueEquals(conclusion_value->value(), value);
     if (!conclusion_flag->CheckFlagChange(
-            weak_implication ? Flag::SetBy::kWeakImplication
-                             : Flag::SetBy::kImplication,
-            conclusion_value->value() != value, premise_name)) {
+            strength == kWeakImplication ? Flag::SetBy::kWeakImplication
+                                         : Flag::SetBy::kImplication,
+            is_conclusion_value_change, premise_name)) {
       return false;
     }
     if (V8_UNLIKELY(num_iterations_ >= kMaxNumIterations)) {
@@ -1036,7 +1284,21 @@ class ImplicationProcessor {
         cycle_ << FlagName{conclusion_flag->name()} << " = " << value;
       }
     }
-    *conclusion_value = value;
+    if (is_conclusion_value_change) {
+      if constexpr (std::is_same_v<T, const char*>) {
+        if (conclusion_flag->owns_ptr_) {
+          DeleteArray(conclusion_value->value());
+          conclusion_flag->owns_ptr_ = false;
+        }
+      }
+      *conclusion_value = value;
+      // Any implications by the conclusion flag are now invalid. Reset the
+      // flags previously implied by the conclusion flag. If they were also
+      // implied by some other flag, they will be reimplied in the next
+      // implication iteration.
+      ResetFlagsImpliedBy(conclusion_flag);
+      implied_by_map_[FlagName{premise_name}.name].push_back(conclusion_flag);
+    }
     return true;
   }
 
@@ -1047,20 +1309,20 @@ class ImplicationProcessor {
   bool TriggerImplication(bool premise, const char* premise_name,
                           const FlagValue<T>* conclusion_value,
                           const char* conclusion_name, T value,
-                          bool weak_implication) {
+                          ImplicationStrength strength) {
     if (!premise) return false;
     Flag* conclusion_flag = FindImplicationFlagByName(conclusion_name);
     // Because this is the `const FlagValue*` overload:
     DCHECK(conclusion_flag->IsReadOnly());
     if (!conclusion_flag->CheckFlagChange(
-            weak_implication ? Flag::SetBy::kWeakImplication
-                             : Flag::SetBy::kImplication,
-            conclusion_value->value() != value, premise_name)) {
+            strength == kWeakImplication ? Flag::SetBy::kWeakImplication
+                                         : Flag::SetBy::kImplication,
+            !FlagValueEquals(conclusion_value->value(), value), premise_name)) {
       return false;
     }
     // Must equal the default value, otherwise CheckFlagChange should've
     // returned false.
-    DCHECK_EQ(value, conclusion_flag->GetDefaultValue<T>());
+    DCHECK(FlagValueEquals(value, conclusion_flag->GetDefaultValue<T>()));
     return true;
   }
 
@@ -1082,7 +1344,8 @@ class ImplicationProcessor {
     if (ComputeFlagListHash() == cycle_start_hash_) {
       DCHECK(!cycle_.str().empty());
       // {cycle_} starts with a newline.
-      FATAL("Cycle in flag implications:%s", cycle_.str().c_str());
+      base::FatalNoSecurityImpact("Cycle in flag implications:%s",
+                                  cycle_.str().c_str());
     }
     // We must have found a cycle within another {kMaxNumIterations}.
     DCHECK_GE(2 * kMaxNumIterations, num_iterations_);
@@ -1094,18 +1357,21 @@ class ImplicationProcessor {
   // cycles in flags.
   uint32_t cycle_start_hash_;
   std::ostringstream cycle_;
+
+  std::unordered_map<std::string, std::vector<Flag*>> implied_by_map_;
 };
 
 }  // namespace
 
-// Defines a contradicion if at least one of the two flags is set. We currently
-// don't handle contradictions when two default-on flags are turned off, because
-// there are none.
-#define CONTRADICTION(flag1, flag2)                         \
-  (v8_flags.flag1 || v8_flags.flag2)                        \
-      ? std::make_tuple(FindFlagByPointer(&v8_flags.flag1), \
-                        FindFlagByPointer(&v8_flags.flag2)) \
-      : std::make_tuple(nullptr, nullptr)
+// Defines a contradiction and adds it to the 'contradictions' vector if at
+// least one of the two flags is set. We currently don't handle contradictions
+// when two default-on flags are turned off, because there are none.
+#define CONTRADICTION(flag1, flag2)                              \
+  if (v8_flags.flag1 || v8_flags.flag2) {                        \
+    static constexpr int index1 = FindFlagIndexByName(#flag1);   \
+    static constexpr int index2 = FindFlagIndexByName(#flag2);   \
+    contradictions.emplace_back(&flags[index1], &flags[index2]); \
+  }
 
 #define RESET_WHEN_FUZZING(flag) CONTRADICTION(flag, fuzzing)
 #define RESET_WHEN_CORRECTNESS_FUZZING(flag) \
@@ -1115,97 +1381,170 @@ class ImplicationProcessor {
 void FlagList::ResolveContradictionsWhenFuzzing() {
   if (!i::v8_flags.fuzzing) return;
 
-  std::tuple<Flag*, Flag*> contradictions[] = {
-      // List of flags that lead to known contradictory cycles when both
-      // deviate from their defaults. One of them will be reset with precedence
-      // left to right.
-      CONTRADICTION(always_osr_from_maglev, disable_optimizing_compilers),
-      CONTRADICTION(always_osr_from_maglev, jitless),
-      CONTRADICTION(always_osr_from_maglev, lite_mode),
-      CONTRADICTION(always_osr_from_maglev, turbofan),
-      CONTRADICTION(always_osr_from_maglev, turboshaft),
-      CONTRADICTION(assert_types, stress_concurrent_inlining),
-      CONTRADICTION(assert_types, stress_concurrent_inlining_attach_code),
-      CONTRADICTION(disable_optimizing_compilers, maglev_future),
-      CONTRADICTION(disable_optimizing_compilers, stress_concurrent_inlining),
-      CONTRADICTION(disable_optimizing_compilers,
-                    stress_concurrent_inlining_attach_code),
-      CONTRADICTION(disable_optimizing_compilers, stress_maglev),
-      CONTRADICTION(disable_optimizing_compilers,
-                    turboshaft_wasm_in_js_inlining),
-      CONTRADICTION(jit_fuzzing, max_lazy),
-      CONTRADICTION(jitless, maglev_future),
-      CONTRADICTION(jitless, turbolev_future),
-      CONTRADICTION(jitless, stress_concurrent_inlining),
-      CONTRADICTION(jitless, stress_concurrent_inlining_attach_code),
-      CONTRADICTION(jitless, stress_maglev),
-      CONTRADICTION(lite_mode, maglev_future),
-      CONTRADICTION(lite_mode, predictable_gc_schedule),
-      CONTRADICTION(lite_mode, stress_concurrent_inlining),
-      CONTRADICTION(lite_mode, stress_concurrent_inlining_attach_code),
-      CONTRADICTION(lite_mode, stress_maglev),
-      CONTRADICTION(optimize_for_size, predictable_gc_schedule),
-      CONTRADICTION(predictable, stress_concurrent_inlining_attach_code),
-      CONTRADICTION(predictable_gc_schedule, stress_compaction),
-      CONTRADICTION(single_threaded, stress_concurrent_inlining_attach_code),
-      CONTRADICTION(stress_concurrent_inlining, turboshaft_assert_types),
-      CONTRADICTION(stress_concurrent_inlining_attach_code,
-                    turboshaft_assert_types),
-      CONTRADICTION(turboshaft, stress_concurrent_inlining),
-      CONTRADICTION(turboshaft, stress_concurrent_inlining_attach_code),
-      CONTRADICTION(minor_ms, handle_weak_ref_weakly_in_minor_gc),
+  std::vector<std::tuple<Flag*, Flag*>> contradictions;
 
-      // List of flags that shouldn't be used when --fuzzing or
-      // --correctness-fuzzer-suppressions is passed. These flags will be reset
-      // to their defaults.
+  // List of flags that lead to known contradictory cycles when both
+  // deviate from their defaults. One of them will be reset with precedence
+  // left to right.
+  CONTRADICTION(always_osr_from_maglev, disable_optimizing_compilers);
+  CONTRADICTION(always_osr_from_maglev, jitless);
+  CONTRADICTION(always_osr_from_maglev, lite_mode);
+  CONTRADICTION(always_osr_from_maglev, turbofan);
+  CONTRADICTION(always_osr_from_maglev, turboshaft);
+  CONTRADICTION(osr_from_maglev, disable_optimizing_compilers);
+  CONTRADICTION(osr_from_maglev, jitless);
+  CONTRADICTION(osr_from_maglev, lite_mode);
+  CONTRADICTION(osr_from_maglev, turbofan);
+  CONTRADICTION(osr_from_maglev, turboshaft);
+  CONTRADICTION(assert_types, stress_concurrent_inlining);
+  CONTRADICTION(assert_types, stress_concurrent_inlining_attach_code);
+  CONTRADICTION(disable_optimizing_compilers, maglev_future);
+  CONTRADICTION(disable_optimizing_compilers, stress_concurrent_inlining);
+  CONTRADICTION(disable_optimizing_compilers,
+                stress_concurrent_inlining_attach_code);
+  CONTRADICTION(disable_optimizing_compilers, stress_maglev);
+  CONTRADICTION(disable_optimizing_compilers, wasm_in_js_inlining_body);
+  CONTRADICTION(disable_optimizing_compilers, turbolev_future);
+  CONTRADICTION(disable_optimizing_compilers, wasm_in_js_inlining_wrapper);
+  CONTRADICTION(empty_shared_heap, harmony_struct)
+  CONTRADICTION(empty_shared_heap, shared_strings)
+  CONTRADICTION(empty_shared_heap, shared_string_table)
+#if V8_ENABLE_WEBASSEMBLY
+  CONTRADICTION(empty_shared_heap, wasm_shared)
+#endif
+  CONTRADICTION(jit_fuzzing, max_lazy);
+  CONTRADICTION(jitless, maglev_as_top_tier);
+  CONTRADICTION(jitless, maglev_future);
+  CONTRADICTION(jitless, stress_concurrent_inlining);
+  CONTRADICTION(jitless, stress_concurrent_inlining_attach_code);
+  CONTRADICTION(jitless, stress_maglev);
+  CONTRADICTION(jitless, turbolev_future);
+  CONTRADICTION(jitless, wasm_in_js_inlining_wrapper);
+  CONTRADICTION(jitless, wasm_in_js_inlining_body);
+  CONTRADICTION(jitless, verify_turboshaft);
+#if V8_ENABLE_WEBASSEMBLY
+  CONTRADICTION(wasm_jitless_if_available_for_testing, turbolev);
+  CONTRADICTION(wasm_jitless_if_available_for_testing, turbolev_future);
+  CONTRADICTION(wasm_jitless_if_available_for_testing,
+                wasm_in_js_inlining_wrapper);
+#endif  // V8_ENABLE_WEBASSEMBLY
+  CONTRADICTION(lite_mode, maglev_as_top_tier);
+  CONTRADICTION(lite_mode, maglev_future);
+  CONTRADICTION(lite_mode, predictable_gc_schedule);
+  CONTRADICTION(lite_mode, stress_concurrent_inlining);
+  CONTRADICTION(lite_mode, stress_concurrent_inlining_attach_code);
+  CONTRADICTION(lite_mode, stress_maglev);
+  CONTRADICTION(lite_mode, turbolev_future);
+  CONTRADICTION(lite_mode, wasm_in_js_inlining_body);
+  CONTRADICTION(lite_mode, verify_turboshaft);
+  CONTRADICTION(maglev_as_top_tier, stress_concurrent_inlining);
+  CONTRADICTION(maglev_as_top_tier, stress_concurrent_inlining_attach_code);
+  CONTRADICTION(maglev_as_top_tier, turbolev_future);
+  CONTRADICTION(optimize_for_size, predictable_gc_schedule);
+  CONTRADICTION(predictable, stress_concurrent_inlining_attach_code);
+  CONTRADICTION(predictable_gc_schedule, stress_compaction);
+  CONTRADICTION(single_threaded, stress_concurrent_inlining_attach_code);
+#if V8_ENABLE_WEBASSEMBLY
+  CONTRADICTION(wasm_test_streaming, predictable);
+#endif  // V8_ENABLE_WEBASSEMBLY
+  CONTRADICTION(stress_concurrent_inlining, turboshaft_assert_types);
+  CONTRADICTION(stress_concurrent_inlining_attach_code,
+                turboshaft_assert_types);
+  CONTRADICTION(turboshaft, stress_concurrent_inlining);
+  CONTRADICTION(turboshaft, stress_concurrent_inlining_attach_code);
+  CONTRADICTION(minor_ms, handle_weak_ref_weakly_in_minor_gc);
 
-      // https://crbug.com/419424082
-      RESET_WHEN_CORRECTNESS_FUZZING(default_to_experimental_regexp_engine),
-      RESET_WHEN_CORRECTNESS_FUZZING(enable_experimental_regexp_engine),
-      RESET_WHEN_CORRECTNESS_FUZZING(
-          experimental_regexp_engine_capture_group_opt),
+  // These stresses enable additional CHECKs that are classified as
+  // non-issues by the sandbox fuzzer crash filters, and hence may result in
+  // masking real issues from the fuzzer.
+  CONTRADICTION(stress_lazy_source_positions, sandbox_fuzzing);
+  CONTRADICTION(stress_lazy_source_positions, sandbox_testing);
+  CONTRADICTION(stress_lazy, sandbox_fuzzing);
+  CONTRADICTION(stress_lazy, sandbox_testing);
 
-      // https://crbug.com/369652671
-      RESET_WHEN_CORRECTNESS_FUZZING(stress_lazy_compilation),
+  // List of flags that shouldn't be used when --fuzzing or
+  // --correctness-fuzzer-suppressions is passed. These flags will be reset
+  // to their defaults.
 
-      // https://crbug.com/380327159
-      RESET_WHEN_CORRECTNESS_FUZZING(turbo_stats),
-      RESET_WHEN_CORRECTNESS_FUZZING(turbo_stats_nvp),
-      RESET_WHEN_CORRECTNESS_FUZZING(turbo_stats_wasm),
+  // https://crbug.com/419424082
+  RESET_WHEN_CORRECTNESS_FUZZING(default_to_experimental_regexp_engine);
+  RESET_WHEN_CORRECTNESS_FUZZING(enable_experimental_regexp_engine);
+  RESET_WHEN_CORRECTNESS_FUZZING(experimental_regexp_engine_capture_group_opt);
 
-      // https://crbug.com/369974230
-      RESET_WHEN_FUZZING(expose_async_hooks),
+  // https://crbug.com/369652671
+  RESET_WHEN_CORRECTNESS_FUZZING(stress_lazy_compilation);
 
-      // https://crbug.com/371061101
-      RESET_WHEN_FUZZING(parallel_compile_tasks_for_lazy),
+  // https://crbug.com/380327159
+  RESET_WHEN_CORRECTNESS_FUZZING(turbo_stats);
+  RESET_WHEN_CORRECTNESS_FUZZING(turbo_stats_nvp);
+  RESET_WHEN_CORRECTNESS_FUZZING(turbo_stats_wasm);
 
-      // https://crbug.com/366671002
-      RESET_WHEN_FUZZING(stress_snapshot),
+  // Don't use any asserting modes with differential fuzzing as it ignores
+  // crashes anyways and sometimes can't digest the output from these
+  // flags.
+  RESET_WHEN_CORRECTNESS_FUZZING(assert_types);
+  RESET_WHEN_CORRECTNESS_FUZZING(maglev_assert_types);
+  RESET_WHEN_CORRECTNESS_FUZZING(turboshaft_assert_types);
+  RESET_WHEN_CORRECTNESS_FUZZING(verify_bytecode_full);
+  RESET_WHEN_CORRECTNESS_FUZZING(verify_bytecode_light);
+#if V8_ENABLE_WEBASSEMBLY
+  RESET_WHEN_CORRECTNESS_FUZZING(wasm_assert_types);
+#endif  // V8_ENABLE_WEBASSEMBLY
 
-      // https://crbug.com/393401455
-      RESET_WHEN_FUZZING(turboshaft),
+  // Not useful for differential fuzzing: https://crbug.com/496356383
+  RESET_WHEN_CORRECTNESS_FUZZING(heap_snapshot_on_gc);
 
-      // OOBs are expected when using --mock-arraybuffer-allocator.
-      RESET_WHEN_FUZZING(mock_arraybuffer_allocator),
+  // https://crbug.com/369974230
+  RESET_WHEN_FUZZING(expose_async_hooks);
+
+  // https://crbug.com/371061101
+  RESET_WHEN_FUZZING(parallel_compile_tasks_for_lazy);
+
+  // https://crbug.com/366671002
+  RESET_WHEN_FUZZING(stress_snapshot);
+
+  // https://crbug.com/393401455
+  RESET_WHEN_FUZZING(turboshaft);
 
 #if V8_ENABLE_WEBASSEMBLY
-      // https://crbug.com/448681081
-      // Lazy validation does change whether or when exceptions are thrown for
-      // invalid function bodies.
-      RESET_WHEN_CORRECTNESS_FUZZING(wasm_lazy_validation),
-#endif  // V8_ENABLE_WEBASSEMBLY
-  };
+  if (v8_flags.wasm_max_code_space_size_mb > kDefaultMaxWasmCodeSpaceSizeMb) {
+    // Skip the warning on correctness (differential) fuzzing to prevent false
+    // positives.
+    if (!v8_flags.correctness_fuzzer_suppressions) {
+      std::cerr << "Warning: lowering flag --wasm-max-code-space-size-mb="
+                << v8_flags.wasm_max_code_space_size_mb
+                << " to --wasm-max-code-space-size-mb="
+                << kDefaultMaxWasmCodeSpaceSizeMb
+                << ", larger values are unsupported";
+    }
+    v8_flags.wasm_max_code_space_size_mb = kDefaultMaxWasmCodeSpaceSizeMb;
+  }
+#endif
+
   for (auto [flag1, flag2] : contradictions) {
     if (!flag1 || !flag2) continue;
     if (flag1->IsDefault() || flag2->IsDefault()) continue;
 
-    // Ensure we never reset the fuzzing flags.
+    // Ensure we never reset the fuzzing or POC verification flags.
     CHECK(!flag1->PointsTo(&v8_flags.fuzzing));
     CHECK(!flag1->PointsTo(&v8_flags.correctness_fuzzer_suppressions));
+    CHECK(
+        !flag1->PointsTo(&v8_flags.correctness_fuzzer_cross_arch_suppressions));
+    CHECK(!flag1->PointsTo(&v8_flags.sandbox_fuzzing));
+    CHECK(!flag1->PointsTo(&v8_flags.sandbox_testing));
+    CHECK(!flag1->PointsTo(&v8_flags.run_as_security_poc));
+    CHECK(!flag1->PointsTo(&v8_flags.run_as_sandbox_security_poc));
 
     std::cerr << "Warning: resetting flag --" << flag1->name()
               << " due to conflicting flags" << std::endl;
     flag1->Reset();
+  }
+  if (!base::bits::IsPowerOfTwo(v8_flags.homomorphic_ic_count.value())) {
+    static constexpr int homomorphic_ic_count_index =
+        FindFlagIndexByName("homomorphic-ic-count");
+    std::cerr << "Warning: resetting flag --homomorphic-ic-count due to "
+                 "invalid value\n";
+    flags[homomorphic_ic_count_index].Reset();
   }
   if ((v8_flags.trace_turbo || v8_flags.trace_turbo_graph) &&
       v8_flags.fuzzing_and_concurrent_recompilation) {

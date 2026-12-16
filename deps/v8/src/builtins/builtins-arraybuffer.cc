@@ -7,17 +7,17 @@
 #include "src/execution/protectors-inl.h"
 #include "src/execution/protectors.h"
 #include "src/handles/maybe-handles-inl.h"
-#include "src/heap/heap-inl.h"  // For ToBoolean. TODO(jkummerow): Drop.
 #include "src/logging/counters.h"
 #include "src/numbers/conversions.h"
 #include "src/objects/js-array-buffer-inl.h"
+#include "src/objects/object-conversions-inl.h"
 #include "src/objects/objects-inl.h"
 
 namespace v8 {
 namespace internal {
 
 #define CHECK_SHARED(expected, name, method)                                \
-  if (name->is_shared() != expected) {                                      \
+  if (name->is_shared().value() != expected) {                              \
     THROW_NEW_ERROR_RETURN_FAILURE(                                         \
         isolate,                                                            \
         NewTypeError(MessageTemplate::kIncompatibleMethodReceiver,          \
@@ -26,7 +26,7 @@ namespace internal {
   }
 
 #define CHECK_RESIZABLE(expected, name, method)                             \
-  if (name->is_resizable_by_js() != expected) {                             \
+  if (name->is_resizable_by_js().value() != expected) {                     \
     THROW_NEW_ERROR_RETURN_FAILURE(                                         \
         isolate,                                                            \
         NewTypeError(MessageTemplate::kIncompatibleMethodReceiver,          \
@@ -35,7 +35,7 @@ namespace internal {
   }
 
 // -----------------------------------------------------------------------------
-// ES#sec-arraybuffer-objects
+// https://tc39.es/ecma262/#sec-arraybuffer-objects
 
 namespace {
 
@@ -62,32 +62,29 @@ TryAllocateBackingStore(Isolate* isolate, SharedFlag shared,
     return {nullptr, MessageTemplate::kInvalidArrayBufferLength};
   }
 
-  switch (resizable) {
-    case ResizableFlag::kNotResizable:
-      backing_store =
-          BackingStore::Allocate(isolate, byte_length, shared, initialized);
-      break;
-    case ResizableFlag::kResizable:
-      if (!TryNumberToSize(*max_length, &max_byte_length) ||
-          max_byte_length > max_allocatable) {
-        return {nullptr, MessageTemplate::kInvalidArrayBufferMaxLength};
-      }
-      if (byte_length > max_byte_length) {
-        return {nullptr, MessageTemplate::kInvalidArrayBufferMaxLength};
-      }
+  if (!resizable) {
+    backing_store =
+        BackingStore::Allocate(isolate, byte_length, shared, initialized);
+  } else {
+    if (!TryNumberToSize(*max_length, &max_byte_length) ||
+        max_byte_length > max_allocatable) {
+      return {nullptr, MessageTemplate::kInvalidArrayBufferMaxLength};
+    }
+    if (byte_length > max_byte_length) {
+      return {nullptr, MessageTemplate::kInvalidArrayBufferMaxLength};
+    }
 
-      size_t page_size, initial_pages, max_pages;
-      const auto maybe_range_error =
-          JSArrayBuffer::GetResizableBackingStorePageConfigurationImpl(
-              isolate, byte_length, max_byte_length, &page_size, &initial_pages,
-              &max_pages);
-      if (maybe_range_error.has_value()) {
-        return {nullptr, maybe_range_error.value()};
-      }
-      backing_store = BackingStore::TryAllocateAndPartiallyCommitMemory(
-          isolate, byte_length, max_byte_length, page_size, initial_pages,
-          max_pages, WasmMemoryFlag::kNotWasm, shared);
-      break;
+    size_t page_size, initial_pages, max_pages;
+    const auto maybe_range_error =
+        JSArrayBuffer::GetResizableBackingStorePageConfigurationImpl(
+            isolate, byte_length, max_byte_length, &page_size, &initial_pages,
+            &max_pages);
+    if (maybe_range_error.has_value()) {
+      return {nullptr, maybe_range_error.value()};
+    }
+    backing_store = BackingStore::TryAllocateAndPartiallyCommitMemory(
+        isolate, byte_length, max_byte_length, page_size, initial_pages,
+        max_pages, WasmMemoryFlag::kNotWasm, shared);
   }
 
   // Range errors bailed out earlier; only the failing allocation needs to be
@@ -109,12 +106,9 @@ Tagged<Object> ConstructBuffer(Isolate* isolate,
   // JSArrayBuffer to avoid a complex dance during setup. We then always create
   // the AB before throwing a possible error as the creation is observable.
   const SharedFlag shared =
-      *target != target->native_context()->array_buffer_fun()
-          ? SharedFlag::kShared
-          : SharedFlag::kNotShared;
-  const ResizableFlag resizable = max_length.is_null()
-                                      ? ResizableFlag::kNotResizable
-                                      : ResizableFlag::kResizable;
+      SharedFlag(*target != target->native_context()->array_buffer_fun());
+  const ResizableFlag resizable =
+      max_length.is_null() ? ResizableFlag{false} : ResizableFlag{true};
   // BackingStore allocation may GC which is not observable itself.
   auto [backing_store, range_error] = TryAllocateBackingStore(
       isolate, shared, resizable, length, max_length, initialized);
@@ -125,7 +119,9 @@ Tagged<Object> ConstructBuffer(Isolate* isolate,
                     NewJSObjectType::kMaybeEmbedderFieldsAndApiWrapper));
   auto array_buffer = Cast<JSArrayBuffer>(result);
   const bool backing_store_creation_failed = !backing_store;
-  array_buffer->Setup(shared, resizable, std::move(backing_store), isolate);
+  array_buffer->Setup(
+      shared, backing_store_creation_failed ? ResizableFlag{false} : resizable,
+      std::move(backing_store), isolate);
   if (backing_store_creation_failed) {
     CHECK(range_error.has_value());
     THROW_NEW_ERROR_RETURN_FAILURE(isolate, NewRangeError(range_error.value()));
@@ -135,13 +131,13 @@ Tagged<Object> ConstructBuffer(Isolate* isolate,
 
 }  // namespace
 
-// ES #sec-arraybuffer-constructor
+// https://tc39.es/ecma262/#sec-arraybuffer-constructor
 BUILTIN(ArrayBufferConstructor) {
   HandleScope scope(isolate);
   DirectHandle<JSFunction> target = args.target();
   DCHECK(*target == target->native_context()->array_buffer_fun() ||
          *target == target->native_context()->shared_array_buffer_fun());
-  if (IsUndefined(*args.new_target(), isolate)) {  // [[Call]]
+  if (IsUndefined(*args.new_target())) {  // [[Call]]
     THROW_NEW_ERROR_RETURN_FAILURE(
         isolate,
         NewTypeError(MessageTemplate::kConstructorNotFunction,
@@ -167,7 +163,7 @@ BUILTIN(ArrayBufferConstructor) {
       JSObject::ReadFromOptionsBag(
           options, isolate->factory()->max_byte_length_string(), isolate));
 
-  if (!IsUndefined(*max_length, isolate)) {
+  if (!IsUndefined(*max_length)) {
     if (*target == target->native_context()->array_buffer_fun()) {
       isolate->CountUsage(
           v8::Isolate::UseCounterFeature::kResizableArrayBuffer);
@@ -185,7 +181,7 @@ BUILTIN(ArrayBufferConstructor) {
     }
   }
   return ConstructBuffer(isolate, target, new_target, number_length,
-                         number_max_length, InitializedFlag::kZeroInitialized);
+                         number_max_length, InitializedFlag{true});
 }
 
 // This is a helper to construct an ArrayBuffer with uinitialized memory.
@@ -197,11 +193,12 @@ BUILTIN(ArrayBufferConstructor_DoNotInitialize) {
                                   isolate);
   DirectHandle<Object> length = args.atOrUndefined(isolate, 1);
   return ConstructBuffer(isolate, target, target, length, {},
-                         InitializedFlag::kUninitialized);
+                         InitializedFlag{false});
 }
 
 static Tagged<Object> SliceHelper(BuiltinArguments args, Isolate* isolate,
-                                  const char* kMethodName, bool is_shared) {
+                                  const char* kMethodName, bool is_shared,
+                                  bool to_immutable) {
   HandleScope scope(isolate);
   DirectHandle<Object> start = args.at(1);
   DirectHandle<Object> end = args.atOrUndefined(isolate, 2);
@@ -217,43 +214,47 @@ static Tagged<Object> SliceHelper(BuiltinArguments args, Isolate* isolate,
   // * [AB] If IsDetachedBuffer(buffer) is true, throw a TypeError exception.
   if (!is_shared && array_buffer->was_detached()) {
     THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kDetachedOperation,
-                              isolate->factory()->NewStringFromAsciiChecked(
-                                  kMethodName)));
+        isolate,
+        NewTypeError(
+            MessageTemplate::kTypedArrayDetachedErrorOperation,
+            isolate->factory()->NewStringFromAsciiChecked(kMethodName)));
   }
 
-  // * [AB] Let len be O.[[ArrayBufferByteLength]].
-  // * [SAB] Let len be O.[[ArrayBufferByteLength]].
-  double const len = array_buffer->GetByteLength();
+  double new_len, final_, first;
+  {
+    // * [AB] Let len be O.[[ArrayBufferByteLength]].
+    // * [SAB] Let len be O.[[ArrayBufferByteLength]].
+    double const len = array_buffer->GetByteLength();
 
-  // * Let relativeStart be ? ToInteger(start).
-  double relative_start;
-  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(isolate, relative_start,
-                                     Object::IntegerValue(isolate, start));
+    // * Let relativeStart be ? ToInteger(start).
+    double relative_start;
+    ASSIGN_RETURN_FAILURE_ON_EXCEPTION(isolate, relative_start,
+                                       Object::IntegerValue(isolate, start));
 
-  // * If relativeStart < 0, let first be max((len + relativeStart), 0); else
-  //   let first be min(relativeStart, len).
-  double const first = (relative_start < 0)
-                           ? std::max(len + relative_start, 0.0)
-                           : std::min(relative_start, len);
+    // * If relativeStart < 0, let first be max((len + relativeStart), 0); else
+    //   let first be min(relativeStart, len).
+    first = (relative_start < 0) ? std::max(len + relative_start, 0.0)
+                                 : std::min(relative_start, len);
 
-  // * If end is undefined, let relativeEnd be len; else let relativeEnd be ?
-  //   ToInteger(end).
-  double relative_end;
-  if (IsUndefined(*end, isolate)) {
-    relative_end = len;
-  } else {
-    ASSIGN_RETURN_FAILURE_ON_EXCEPTION(isolate, relative_end,
-                                       Object::IntegerValue(isolate, end));
+    // * If end is undefined, let relativeEnd be len; else let relativeEnd be ?
+    //   ToInteger(end).
+    double relative_end;
+    if (IsUndefined(*end)) {
+      relative_end = len;
+    } else {
+      ASSIGN_RETURN_FAILURE_ON_EXCEPTION(isolate, relative_end,
+                                         Object::IntegerValue(isolate, end));
+    }
+
+    // * If relativeEnd < 0, let final be max((len + relativeEnd), 0); else let
+    //   final be min(relativeEnd, len).
+    final_ = (relative_end < 0) ? std::max(len + relative_end, 0.0)
+                                : std::min(relative_end, len);
+
+    // * Let newLen be max(final-first, 0).
+    new_len = std::max(final_ - first, 0.0);
   }
 
-  // * If relativeEnd < 0, let final be max((len + relativeEnd), 0); else let
-  //   final be min(relativeEnd, len).
-  double const final_ = (relative_end < 0) ? std::max(len + relative_end, 0.0)
-                                           : std::min(relative_end, len);
-
-  // * Let newLen be max(final-first, 0).
-  double const new_len = std::max(final_ - first, 0.0);
   DirectHandle<Object> new_len_obj = isolate->factory()->NewNumber(new_len);
 
   // * [AB] Let ctor be ? SpeciesConstructor(O, %ArrayBuffer%).
@@ -262,10 +263,18 @@ static Tagged<Object> SliceHelper(BuiltinArguments args, Isolate* isolate,
       is_shared ? isolate->shared_array_buffer_fun()
                 : isolate->array_buffer_fun();
   DirectHandle<Object> ctor;
-  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
-      isolate, ctor,
-      Object::SpeciesConstructor(isolate, Cast<JSReceiver>(args.receiver()),
-                                 constructor_fun));
+  if (to_immutable) {
+    // In the sliceToImmutable case we unconditionally create an immutable
+    // buffer with the default ctr.
+    // * Let newBuffer be ? AllocateImmutableArrayBuffer(%ArrayBuffer%, newLen,
+    // fromBuf, first, newLen).
+    ctor = constructor_fun;
+  } else {
+    ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
+        isolate, ctor,
+        Object::SpeciesConstructor(isolate, Cast<JSReceiver>(args.receiver()),
+                                   constructor_fun));
+  }
 
   // * Let new be ? Construct(ctor, newLen).
   DirectHandle<JSReceiver> new_;
@@ -281,9 +290,13 @@ static Tagged<Object> SliceHelper(BuiltinArguments args, Isolate* isolate,
     new_ = Cast<JSReceiver>(new_obj);
   }
 
+  // * NOTE: Side-effects of the above steps may have detached or resized O.
+
   // * If new does not have an [[ArrayBufferData]] internal slot, throw a
   //   TypeError exception.
-  if (!IsJSArrayBuffer(*new_)) {
+  if (to_immutable) {
+    DCHECK(IsJSArrayBuffer(*new_));
+  } else if (!IsJSArrayBuffer(*new_)) {
     THROW_NEW_ERROR_RETURN_FAILURE(
         isolate,
         NewTypeError(MessageTemplate::kIncompatibleMethodReceiver,
@@ -296,47 +309,80 @@ static Tagged<Object> SliceHelper(BuiltinArguments args, Isolate* isolate,
   DirectHandle<JSArrayBuffer> new_array_buffer = Cast<JSArrayBuffer>(new_);
   CHECK_SHARED(is_shared, new_array_buffer, kMethodName);
 
-  // The created ArrayBuffer might or might not be resizable, since the species
-  // constructor might return a non-resizable or a resizable buffer.
+  if (to_immutable) {
+    new_array_buffer->MakeImmutable(isolate);
 
-  // * [AB] If IsDetachedBuffer(new) is true, throw a TypeError exception.
-  if (!is_shared && new_array_buffer->was_detached()) {
-    THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kDetachedOperation,
-                              isolate->factory()->NewStringFromAsciiChecked(
-                                  kMethodName)));
-  }
+    // * If IsDetachedBuffer(O) is true, throw a TypeError exception.
+    // * Let fromBuf be O.[[ArrayBufferData]].
+    // * Let currentLen be O.[[ArrayBufferByteLength]].
+    // * If currentLen < final, throw a RangeError exception.
+    DCHECK(!is_shared);
+    if (array_buffer->was_detached()) {
+      THROW_NEW_ERROR_RETURN_FAILURE(
+          isolate,
+          NewTypeError(
+              MessageTemplate::kTypedArrayDetachedErrorOperation,
+              isolate->factory()->NewStringFromAsciiChecked(kMethodName)));
+    }
+    size_t current_len = array_buffer->GetByteLength();
+    if (current_len < final_) {
+      THROW_NEW_ERROR_RETURN_FAILURE(
+          isolate, NewRangeError(MessageTemplate::kInvalidArrayBufferLength));
+    }
+  } else {
+    // The created ArrayBuffer might or might not be resizable, since the
+    // species constructor might return a non-resizable or a resizable buffer.
 
-  // * [AB] If SameValue(new, O) is true, throw a TypeError exception.
-  if (!is_shared && Object::SameValue(*new_, *args.receiver())) {
-    THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kArrayBufferSpeciesThis));
-  }
+    // * [AB] If IsDetachedBuffer(new) is true, throw a TypeError exception.
+    if (!is_shared && new_array_buffer->was_detached()) {
+      THROW_NEW_ERROR_RETURN_FAILURE(
+          isolate,
+          NewTypeError(
+              MessageTemplate::kTypedArrayDetachedErrorOperation,
+              isolate->factory()->NewStringFromAsciiChecked(kMethodName)));
+    }
 
-  // * [SAB] If new.[[ArrayBufferData]] and O.[[ArrayBufferData]] are the same
-  //         Shared Data Block values, throw a TypeError exception.
-  if (is_shared &&
-      new_array_buffer->backing_store() == array_buffer->backing_store()) {
-    THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kSharedArrayBufferSpeciesThis));
-  }
+    if (!is_shared && new_array_buffer->is_immutable()) {
+      THROW_NEW_ERROR_RETURN_FAILURE(
+          isolate,
+          NewTypeError(
+              MessageTemplate::kTypedArrayImmutableBufferErrorOperation,
+              isolate->factory()->NewStringFromAsciiChecked(kMethodName)));
+    }
 
-  // * If new.[[ArrayBufferByteLength]] < newLen, throw a TypeError exception.
-  size_t new_array_buffer_byte_length = new_array_buffer->GetByteLength();
-  if (new_array_buffer_byte_length < new_len) {
-    THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate,
-        NewTypeError(is_shared ? MessageTemplate::kSharedArrayBufferTooShort
-                               : MessageTemplate::kArrayBufferTooShort));
-  }
+    // * [AB] If SameValue(new, O) is true, throw a TypeError exception.
+    if (!is_shared && Object::SameValue(*new_, *args.receiver())) {
+      THROW_NEW_ERROR_RETURN_FAILURE(
+          isolate, NewTypeError(MessageTemplate::kArrayBufferSpeciesThis));
+    }
 
-  // * [AB] NOTE: Side-effects of the above steps may have detached O.
-  // * [AB] If IsDetachedBuffer(O) is true, throw a TypeError exception.
-  if (!is_shared && array_buffer->was_detached()) {
-    THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kDetachedOperation,
-                              isolate->factory()->NewStringFromAsciiChecked(
-                                  kMethodName)));
+    // * [SAB] If new.[[ArrayBufferData]] and O.[[ArrayBufferData]] are the same
+    //         Shared Data Block values, throw a TypeError exception.
+    if (is_shared &&
+        new_array_buffer->backing_store() == array_buffer->backing_store()) {
+      THROW_NEW_ERROR_RETURN_FAILURE(
+          isolate,
+          NewTypeError(MessageTemplate::kSharedArrayBufferSpeciesThis));
+    }
+
+    // * If new.[[ArrayBufferByteLength]] < newLen, throw a TypeError exception.
+    size_t new_array_buffer_byte_length = new_array_buffer->GetByteLength();
+    if (new_array_buffer_byte_length < new_len) {
+      THROW_NEW_ERROR_RETURN_FAILURE(
+          isolate,
+          NewTypeError(is_shared ? MessageTemplate::kSharedArrayBufferTooShort
+                                 : MessageTemplate::kArrayBufferTooShort));
+    }
+
+    // * [AB] NOTE: Side-effects of the above steps may have detached O.
+    // * [AB] If IsDetachedBuffer(O) is true, throw a TypeError exception.
+    if (!is_shared && array_buffer->was_detached()) {
+      THROW_NEW_ERROR_RETURN_FAILURE(
+          isolate,
+          NewTypeError(
+              MessageTemplate::kTypedArrayDetachedErrorOperation,
+              isolate->factory()->NewStringFromAsciiChecked(kMethodName)));
+    }
   }
 
   // * Let fromBuf be O.[[ArrayBufferData]].
@@ -344,11 +390,13 @@ static Tagged<Object> SliceHelper(BuiltinArguments args, Isolate* isolate,
   // * Perform CopyDataBlockBytes(toBuf, 0, fromBuf, first, newLen).
   size_t first_size = first;
   size_t new_len_size = new_len;
-  DCHECK(new_array_buffer_byte_length >= new_len_size);
+  DCHECK_GE(new_array_buffer->GetByteLength(), new_len_size);
 
   if (new_len_size != 0) {
     size_t from_byte_length = array_buffer->GetByteLength();
-    if (V8_UNLIKELY(!is_shared && array_buffer->is_resizable_by_js())) {
+    DCHECK_IMPLIES(to_immutable, new_len_size <= from_byte_length - first_size);
+    if (V8_UNLIKELY(!to_immutable && !is_shared &&
+                    array_buffer->is_resizable_by_js())) {
       // The above steps might have resized the underlying buffer. In that case,
       // only copy the still-accessible portion of the underlying data.
       if (first_size > from_byte_length) {
@@ -376,17 +424,17 @@ static Tagged<Object> SliceHelper(BuiltinArguments args, Isolate* isolate,
   return *new_;
 }
 
-// ES #sec-sharedarraybuffer.prototype.slice
+// https://tc39.es/ecma262/#sec-sharedarraybuffer.prototype.slice
 BUILTIN(SharedArrayBufferPrototypeSlice) {
   const char* const kMethodName = "SharedArrayBuffer.prototype.slice";
-  return SliceHelper(args, isolate, kMethodName, true);
+  return SliceHelper(args, isolate, kMethodName, true, false);
 }
 
-// ES #sec-arraybuffer.prototype.slice
+// https://tc39.es/ecma262/#sec-arraybuffer.prototype.slice
 // ArrayBuffer.prototype.slice ( start, end )
 BUILTIN(ArrayBufferPrototypeSlice) {
   const char* const kMethodName = "ArrayBuffer.prototype.slice";
-  return SliceHelper(args, isolate, kMethodName, false);
+  return SliceHelper(args, isolate, kMethodName, false, false);
 }
 
 static Tagged<Object> ResizeHelper(BuiltinArguments args, Isolate* isolate,
@@ -409,11 +457,22 @@ static Tagged<Object> ResizeHelper(BuiltinArguments args, Isolate* isolate,
                                      Object::ToInteger(isolate, new_length));
 
   // [RAB] If IsDetachedBuffer(O) is true, throw a TypeError exception.
-  if (!is_shared && array_buffer->was_detached()) {
-    THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kDetachedOperation,
-                              isolate->factory()->NewStringFromAsciiChecked(
-                                  kMethodName)));
+  if (!is_shared) {
+    if (array_buffer->was_detached()) {
+      THROW_NEW_ERROR_RETURN_FAILURE(
+          isolate,
+          NewTypeError(
+              MessageTemplate::kTypedArrayDetachedErrorOperation,
+              isolate->factory()->NewStringFromAsciiChecked(kMethodName)));
+    }
+
+    if (array_buffer->is_immutable()) {
+      THROW_NEW_ERROR_RETURN_FAILURE(
+          isolate,
+          NewTypeError(
+              MessageTemplate::kTypedArrayImmutableBufferErrorOperation,
+              isolate->factory()->NewStringFromAsciiChecked(kMethodName)));
+    }
   }
 
   // [RAB] If newByteLength < 0 or newByteLength >
@@ -429,7 +488,18 @@ static Tagged<Object> ResizeHelper(BuiltinArguments args, Isolate* isolate,
                                    kMethodName)));
   }
 
-  if (is_shared && new_byte_length < array_buffer->GetByteLength()) {
+  auto* extension = array_buffer->extension();
+  // Only resizable ArrayBuffer should get here.
+  SBXCHECK(extension->is_resizable_by_js());
+  SBXCHECK_EQ(extension->is_shared(), SharedFlag(is_shared));
+
+  auto backing_store = extension->backing_store();
+
+  if (is_shared &&
+      new_byte_length < backing_store->byte_length(std::memory_order_seq_cst)) {
+    // `backing_store->byte_length(std::memory_order_seq_cst)` above is
+    // equivalent to the GSAB path of JSArrayBuffer::GetByteLength.
+
     // GrowableSharedArrayBuffer is only allowed to grow.
     THROW_NEW_ERROR_RETURN_FAILURE(
         isolate, NewRangeError(MessageTemplate::kInvalidArrayBufferResizeLength,
@@ -449,7 +519,6 @@ static Tagged<Object> ResizeHelper(BuiltinArguments args, Isolate* isolate,
   // If hostHandled is handled, return undefined.
 
 #ifdef V8_ENABLE_WEBASSEMBLY
-  auto backing_store = array_buffer->GetBackingStore();
   if (backing_store->is_wasm_memory()) {
     size_t old_byte_length =
         backing_store->byte_length(std::memory_order_seq_cst);
@@ -471,9 +540,8 @@ static Tagged<Object> ResizeHelper(BuiltinArguments args, Isolate* isolate,
     CHECK(IsWasmMemoryObject(*memory));
     // WasmMemoryObject::Grow handles updating byte_length, as it's used by both
     // ArrayBuffer.prototype.resize and WebAssembly.Memory.prototype.grow.
-    uint32_t delta_pages =
-        static_cast<uint32_t>(new_byte_length - old_byte_length) /
-        wasm::kWasmPageSize;
+    uint32_t delta_pages = static_cast<uint32_t>(
+        (new_byte_length - old_byte_length) / wasm::kWasmPageSize);
     if (WasmMemoryObject::Grow(isolate, Cast<WasmMemoryObject>(memory),
                                delta_pages) == -1) {
       THROW_NEW_ERROR_RETURN_FAILURE(
@@ -493,8 +561,7 @@ static Tagged<Object> ResizeHelper(BuiltinArguments args, Isolate* isolate,
     // [RAB] NOTE: Neither creation of the new Data Block nor copying from the
     // old Data Block are observable. Implementations reserve the right to
     // implement this method as in-place growth or shrinkage.
-    if (array_buffer->GetBackingStore()->ResizeInPlace(isolate,
-                                                       new_byte_length) !=
+    if (backing_store->ResizeInPlace(isolate, new_byte_length) !=
         BackingStore::ResizeOrGrowResult::kSuccess) {
       THROW_NEW_ERROR_RETURN_FAILURE(
           isolate, NewRangeError(MessageTemplate::kOutOfMemory,
@@ -505,21 +572,22 @@ static Tagged<Object> ResizeHelper(BuiltinArguments args, Isolate* isolate,
     // TypedsArrays in optimized code may go out of bounds. Trigger deopts
     // through the ArrayBufferDetaching protector.
     if (new_byte_length < array_buffer->byte_length()) {
+      // TODO(olivf, 467645277): Try to resize only the view and avoid firing
+      // the protector.
       if (Protectors::IsArrayBufferDetachingIntact(isolate)) {
         Protectors::InvalidateArrayBufferDetaching(isolate);
       }
     }
 
     isolate->heap()->ResizeArrayBufferExtension(
-        array_buffer->extension(),
+        extension,
         static_cast<int64_t>(new_byte_length) - array_buffer->byte_length());
 
     // [RAB] Set O.[[ArrayBufferByteLength]] to newLength.
     array_buffer->set_byte_length(new_byte_length);
   } else {
     // [GSAB] (Detailed description of the algorithm omitted.)
-    auto result =
-        array_buffer->GetBackingStore()->GrowInPlace(isolate, new_byte_length);
+    auto result = backing_store->GrowInPlace(isolate, new_byte_length);
     if (result == BackingStore::ResizeOrGrowResult::kFailure) {
       THROW_NEW_ERROR_RETURN_FAILURE(
           isolate, NewRangeError(MessageTemplate::kOutOfMemory,
@@ -541,7 +609,7 @@ static Tagged<Object> ResizeHelper(BuiltinArguments args, Isolate* isolate,
   return ReadOnlyRoots(isolate).undefined_value();
 }
 
-// ES #sec-get-sharedarraybuffer.prototype.bytelength
+// https://tc39.es/ecma262/#sec-get-sharedarraybuffer.prototype.bytelength
 // get SharedArrayBuffer.prototype.byteLength
 BUILTIN(SharedArrayBufferPrototypeGetByteLength) {
   const char* const kMethodName = "get SharedArrayBuffer.prototype.byteLength";
@@ -562,7 +630,7 @@ BUILTIN(SharedArrayBufferPrototypeGetByteLength) {
   return *isolate->factory()->NewNumberFromSize(byte_length);
 }
 
-// ES #sec-arraybuffer.prototype.resize
+// https://tc39.es/ecma262/#sec-arraybuffer.prototype.resize
 // ArrayBuffer.prototype.resize(new_size)
 BUILTIN(ArrayBufferPrototypeResize) {
   const char* const kMethodName = "ArrayBuffer.prototype.resize";
@@ -572,7 +640,11 @@ BUILTIN(ArrayBufferPrototypeResize) {
 
 namespace {
 
-enum PreserveResizability { kToFixedLength, kPreserveResizability };
+enum PreserveResizability {
+  kToFixedLength,
+  kPreserveResizability,
+  kToImmutable
+};
 
 Tagged<Object> ArrayBufferTransfer(Isolate* isolate,
                                    DirectHandle<JSArrayBuffer> array_buffer,
@@ -587,7 +659,7 @@ Tagged<Object> ArrayBufferTransfer(Isolate* isolate,
   CHECK_SHARED(false, array_buffer, method_name);
 
   size_t new_byte_length;
-  if (IsUndefined(*new_length, isolate)) {
+  if (IsUndefined(*new_length)) {
     // 3. If newLength is undefined, then
     //   a. Let newByteLength be arrayBuffer.[[ArrayBufferByteLength]].
     new_byte_length = array_buffer->GetByteLength();
@@ -614,9 +686,18 @@ Tagged<Object> ArrayBufferTransfer(Isolate* isolate,
   // 5. If IsDetachedBuffer(arrayBuffer) is true, throw a TypeError exception.
   if (array_buffer->was_detached()) {
     THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kDetachedOperation,
-                              isolate->factory()->NewStringFromAsciiChecked(
-                                  method_name)));
+        isolate,
+        NewTypeError(
+            MessageTemplate::kTypedArrayDetachedErrorOperation,
+            isolate->factory()->NewStringFromAsciiChecked(method_name)));
+  }
+
+  if (array_buffer->is_immutable()) {
+    THROW_NEW_ERROR_RETURN_FAILURE(
+        isolate,
+        NewTypeError(
+            MessageTemplate::kTypedArrayImmutableBufferErrorOperation,
+            isolate->factory()->NewStringFromAsciiChecked(method_name)));
   }
 
   ResizableFlag resizable;
@@ -627,18 +708,18 @@ Tagged<Object> ArrayBufferTransfer(Isolate* isolate,
     //    IsResizableArrayBuffer(arrayBuffer) is true, then
     //   a. Let newMaxByteLength be arrayBuffer.[[ArrayBufferMaxByteLength]].
     new_max_byte_length = array_buffer->max_byte_length();
-    resizable = ResizableFlag::kResizable;
+    resizable = ResizableFlag{true};
   } else {
     // 7. Else,
     //   a. Let newMaxByteLength be empty.
     new_max_byte_length = new_byte_length;
-    resizable = ResizableFlag::kNotResizable;
+    resizable = ResizableFlag{false};
   }
 
   // 8. If arrayBuffer.[[ArrayBufferDetachKey]] is not undefined, throw a
   //     TypeError exception.
-
-  if (!array_buffer->is_detachable()) {
+  if (!IsUndefined(array_buffer->DetachKey(isolate)) ||
+      !array_buffer->is_detachable()) {
     THROW_NEW_ERROR_RETURN_FAILURE(
         isolate,
         NewTypeError(MessageTemplate::kDataCloneErrorNonDetachableArrayBuffer));
@@ -647,8 +728,10 @@ Tagged<Object> ArrayBufferTransfer(Isolate* isolate,
   // After this point the steps are not observable and are performed out of
   // spec order.
 
+  DirectHandle<JSArrayBuffer> result_buffer;
+
   // Case 1: We don't need a BackingStore.
-  if (new_byte_length == 0) {
+  if (new_byte_length == 0 && !resizable) {
     // 15. Perform ! DetachArrayBuffer(arrayBuffer).
     JSArrayBuffer::Detach(array_buffer).Check();
 
@@ -656,87 +739,94 @@ Tagged<Object> ArrayBufferTransfer(Isolate* isolate,
     //    newMaxByteLength).
     //
     // Nothing to do for steps 10-14.
-    //
-    // 16. Return newBuffer.
-    return *isolate->factory()
-                ->NewJSArrayBufferAndBackingStore(
-                    0, new_max_byte_length, InitializedFlag::kUninitialized,
-                    resizable)
-                .ToHandleChecked();
-  }
-
-  // Case 2: We can reuse the same BackingStore.
-  auto from_backing_store = array_buffer->GetBackingStore();
-  if (from_backing_store && !from_backing_store->is_resizable_by_js() &&
-      resizable == ResizableFlag::kNotResizable &&
-      new_byte_length == array_buffer->GetByteLength()) {
-    // TODO(syg): Consider realloc when the default ArrayBuffer allocator's
-    // Reallocate does better than copy.
-    //
-    // See https://crbug.com/330575496#comment27
-
-    // 15. Perform ! DetachArrayBuffer(arrayBuffer).
-    JSArrayBuffer::Detach(array_buffer).Check();
-
-    // 9. Let newBuffer be ? AllocateArrayBuffer(%ArrayBuffer%, newByteLength,
-    //    newMaxByteLength).
-    // 16. Return newBuffer.
-    return *isolate->factory()->NewJSArrayBuffer(std::move(from_backing_store));
-  }
-
-  // Case 3: We can't reuse the same BackingStore. Copy the buffer.
-
-  if (new_byte_length > new_max_byte_length) {
-    THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewRangeError(MessageTemplate::kInvalidArrayBufferLength));
-  }
-
-  // 9. Let newBuffer be ? AllocateArrayBuffer(%ArrayBuffer%, newByteLength,
-  //    newMaxByteLength).
-  DirectHandle<JSArrayBuffer> new_buffer;
-  MaybeDirectHandle<JSArrayBuffer> result =
-      isolate->factory()->NewJSArrayBufferAndBackingStore(
-          new_byte_length, new_max_byte_length, InitializedFlag::kUninitialized,
-          resizable);
-  if (!result.ToHandle(&new_buffer)) {
-    THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewRangeError(MessageTemplate::kArrayBufferAllocationFailed));
-  }
-
-  // 10. Let copyLength be min(newByteLength,
-  //    arrayBuffer.[[ArrayBufferByteLength]]).
-  //
-  // (Size comparison is done manually below instead of using min.)
-
-  // 11. Let fromBlock be arrayBuffer.[[ArrayBufferData]].
-  uint8_t* from_data =
-      reinterpret_cast<uint8_t*>(array_buffer->backing_store());
-
-  // 12. Let toBlock be newBuffer.[[ArrayBufferData]].
-  uint8_t* to_data = reinterpret_cast<uint8_t*>(new_buffer->backing_store());
-
-  // 13. Perform CopyDataBlockBytes(toBlock, 0, fromBlock, 0, copyLength).
-  // 14. NOTE: Neither creation of the new Data Block nor copying from the old
-  //     Data Block are observable. Implementations reserve the right to
-  //     implement this method as a zero-copy move or a realloc.
-  size_t from_byte_length = array_buffer->GetByteLength();
-  if (new_byte_length <= from_byte_length) {
-    CopyBytes(to_data, from_data, new_byte_length);
+    result_buffer =
+        isolate->factory()
+            ->NewJSArrayBufferAndBackingStore(0, new_max_byte_length,
+                                              InitializedFlag{false}, resizable)
+            .ToHandleChecked();
   } else {
-    CopyBytes(to_data, from_data, from_byte_length);
-    memset(to_data + from_byte_length, 0, new_byte_length - from_byte_length);
+    // Case 2: We can reuse the same BackingStore.
+    auto from_backing_store = array_buffer->GetBackingStore();
+    if (from_backing_store && !from_backing_store->is_resizable_by_js() &&
+        !resizable && new_byte_length == array_buffer->GetByteLength()) {
+      // TODO(syg): Consider realloc when the default ArrayBuffer allocator's
+      // Reallocate does better than copy.
+      //
+      // See https://crbug.com/330575496#comment27
+
+      // 15. Perform ! DetachArrayBuffer(arrayBuffer).
+      JSArrayBuffer::Detach(array_buffer).Check();
+
+      // 9. Let newBuffer be ? AllocateArrayBuffer(%ArrayBuffer%, newByteLength,
+      //    newMaxByteLength).
+      result_buffer =
+          isolate->factory()->NewJSArrayBuffer(std::move(from_backing_store));
+    } else {
+      // Case 3: We can't reuse the same BackingStore. Copy the buffer.
+
+      if (new_byte_length > new_max_byte_length) {
+        THROW_NEW_ERROR_RETURN_FAILURE(
+            isolate, NewRangeError(MessageTemplate::kInvalidArrayBufferLength));
+      }
+
+      // 9. Let newBuffer be ? AllocateArrayBuffer(%ArrayBuffer%, newByteLength,
+      //    newMaxByteLength).
+      DirectHandle<JSArrayBuffer> new_buffer;
+      MaybeDirectHandle<JSArrayBuffer> result =
+          isolate->factory()->NewJSArrayBufferAndBackingStore(
+              new_byte_length, new_max_byte_length, InitializedFlag{false},
+              resizable);
+      if (!result.ToHandle(&new_buffer)) {
+        THROW_NEW_ERROR_RETURN_FAILURE(
+            isolate,
+            NewRangeError(MessageTemplate::kArrayBufferAllocationFailed));
+      }
+
+      // 10. Let copyLength be min(newByteLength,
+      //    arrayBuffer.[[ArrayBufferByteLength]]).
+      //
+      // (Size comparison is done manually below instead of using min.)
+
+      // 11. Let fromBlock be arrayBuffer.[[ArrayBufferData]].
+      uint8_t* from_data =
+          reinterpret_cast<uint8_t*>(array_buffer->backing_store());
+
+      // 12. Let toBlock be newBuffer.[[ArrayBufferData]].
+      uint8_t* to_data =
+          reinterpret_cast<uint8_t*>(new_buffer->backing_store());
+
+      // 13. Perform CopyDataBlockBytes(toBlock, 0, fromBlock, 0, copyLength).
+      // 14. NOTE: Neither creation of the new Data Block nor copying from the
+      // old
+      //     Data Block are observable. Implementations reserve the right to
+      //     implement this method as a zero-copy move or a realloc.
+      size_t from_byte_length = array_buffer->GetByteLength();
+      if (new_byte_length <= from_byte_length) {
+        CopyBytes(to_data, from_data, new_byte_length);
+      } else {
+        CopyBytes(to_data, from_data, from_byte_length);
+        memset(to_data + from_byte_length, 0,
+               new_byte_length - from_byte_length);
+      }
+
+      // 15. Perform ! DetachArrayBuffer(arrayBuffer).
+      JSArrayBuffer::Detach(array_buffer).Check();
+
+      result_buffer = new_buffer;
+    }
   }
 
-  // 15. Perform ! DetachArrayBuffer(arrayBuffer).
-  JSArrayBuffer::Detach(array_buffer).Check();
+  if (preserve_resizability == kToImmutable) {
+    result_buffer->MakeImmutable(isolate);
+  }
 
   // 16. Return newBuffer.
-  return *new_buffer;
+  return *result_buffer;
 }
 
 }  // namespace
 
-// ES #sec-arraybuffer.prototype.transfer
+// https://tc39.es/ecma262/#sec-arraybuffer.prototype.transfer
 // ArrayBuffer.prototype.transfer([new_length])
 BUILTIN(ArrayBufferPrototypeTransfer) {
   const char kMethodName[] = "ArrayBuffer.prototype.transfer";
@@ -750,7 +840,7 @@ BUILTIN(ArrayBufferPrototypeTransfer) {
                              kPreserveResizability, kMethodName);
 }
 
-// ES #sec-arraybuffer.prototype.transferToFixedLength
+// https://tc39.es/ecma262/#sec-arraybuffer.prototype.transferToFixedLength
 // ArrayBuffer.prototype.transferToFixedLength([new_length])
 BUILTIN(ArrayBufferPrototypeTransferToFixedLength) {
   const char kMethodName[] = "ArrayBuffer.prototype.transferToFixedLength";
@@ -764,12 +854,31 @@ BUILTIN(ArrayBufferPrototypeTransferToFixedLength) {
                              kMethodName);
 }
 
-// ES #sec-sharedarraybuffer.prototype.grow
+// https://tc39.es/ecma262/#sec-sharedarraybuffer.prototype.grow
 // SharedArrayBuffer.prototype.grow(new_size)
 BUILTIN(SharedArrayBufferPrototypeGrow) {
   const char* const kMethodName = "SharedArrayBuffer.prototype.grow";
   constexpr bool kIsShared = true;
   return ResizeHelper(args, isolate, kMethodName, kIsShared);
+}
+
+// https://tc39.es/ecma262/#sec-arraybuffer.prototype.transferToImmutable
+BUILTIN(ArrayBufferPrototypeTransferToImmutable) {
+  const char kMethodName[] = "ArrayBuffer.prototype.transferToImmutable";
+  HandleScope scope(isolate);
+  isolate->CountUsage(v8::Isolate::kArrayBufferTransfer);
+
+  // 1. Perform ? RequireInternalSlot(arrayBuffer, [[ArrayBufferData]]).
+  CHECK_RECEIVER(JSArrayBuffer, array_buffer, kMethodName);
+  DirectHandle<Object> new_length = args.atOrUndefined(isolate, 1);
+  return ArrayBufferTransfer(isolate, array_buffer, new_length, kToImmutable,
+                             kMethodName);
+}
+
+// https://tc39.es/ecma262/#sec-arraybuffer.prototype.sliceToImmutable
+BUILTIN(ArrayBufferPrototypeSliceToImmutable) {
+  const char* const kMethodName = "ArrayBuffer.prototype.sliceToImmutable";
+  return SliceHelper(args, isolate, kMethodName, false, true);
 }
 
 }  // namespace internal

@@ -9,6 +9,8 @@
 #include "env.h"
 #include "memory_tracker.h"
 
+#include <optional>
+
 namespace node {
 namespace crypto {
 static const unsigned int kNoDsaSignature = static_cast<unsigned int>(-1);
@@ -26,7 +28,6 @@ class SignBase : public BaseObject {
     PrivateKey,
     PublicKey,
     MalformedSignature,
-    ContextUnsupported,
   };
 
   SignBase(Environment* env, v8::Local<v8::Object> wrap);
@@ -62,8 +63,6 @@ class Sign final : public SignBase {
                        std::optional<int> saltlen,
                        DSASigEnc dsa_sig_enc);
 
-  static void SignSync(const v8::FunctionCallbackInfo<v8::Value>& args);
-
  protected:
   static void New(const v8::FunctionCallbackInfo<v8::Value>& args);
   static void SignInit(const v8::FunctionCallbackInfo<v8::Value>& args);
@@ -84,8 +83,6 @@ class Verify final : public SignBase {
                     std::optional<int> saltlen,
                     bool* verify_result);
 
-  static void VerifySync(const v8::FunctionCallbackInfo<v8::Value>& args);
-
  protected:
   static void New(const v8::FunctionCallbackInfo<v8::Value>& args);
   static void VerifyInit(const v8::FunctionCallbackInfo<v8::Value>& args);
@@ -97,22 +94,13 @@ class Verify final : public SignBase {
 
 struct SignConfiguration final : public MemoryRetainer {
   enum class Mode { Sign, Verify };
-  enum Flags {
-    kHasNone = 0,
-    kHasSaltLength = 1,
-    kHasPadding = 2,
-    kHasContextString = 4
-  };
-
-  CryptoJobMode job_mode;
   Mode mode;
   KeyObjectData key;
   ByteSource data;
   ByteSource signature;
   ncrypto::Digest digest;
-  int flags = SignConfiguration::kHasNone;
-  int padding = 0;
-  int salt_length = 0;
+  std::optional<int> padding;
+  std::optional<int> salt_length;
   DSASigEnc dsa_encoding = DSASigEnc::DER;
   ByteSource context_string;
 
@@ -143,7 +131,8 @@ struct SignTraits final {
   static bool DeriveBits(Environment* env,
                          const SignConfiguration& params,
                          ByteSource* out,
-                         CryptoJobMode mode);
+                         CryptoJobMode mode,
+                         CryptoErrorStore* errors);
 
   static v8::MaybeLocal<v8::Value> EncodeOutput(Environment* env,
                                                 const SignConfiguration& params,

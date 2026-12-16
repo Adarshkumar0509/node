@@ -5,6 +5,7 @@
 #ifndef V8_COMPILER_TURBOSHAFT_ASSEMBLER_H_
 #define V8_COMPILER_TURBOSHAFT_ASSEMBLER_H_
 
+#include <array>
 #include <cstring>
 #include <iomanip>
 #include <iterator>
@@ -16,10 +17,12 @@
 
 #include "include/v8-primitive.h"
 #include "include/v8-source-location.h"
+#include "src/base/iterator.h"
 #include "src/base/logging.h"
 #include "src/base/macros.h"
 #include "src/base/small-vector.h"
 #include "src/base/string-format.h"
+#include "src/base/template-meta-programming/common.h"
 #include "src/base/template-utils.h"
 #include "src/base/vector.h"
 #include "src/builtins/constants-table-builder.h"
@@ -51,9 +54,12 @@
 #include "src/execution/isolate.h"
 #include "src/flags/flags.h"
 #include "src/logging/runtime-call-stats.h"
+#include "src/maglev/maglev-node-type.h"
 #include "src/objects/dictionary.h"
 #include "src/objects/elements-kind.h"
+#include "src/objects/feedback-vector.h"
 #include "src/objects/fixed-array.h"
+#include "src/objects/fixed-primitive-array.h"
 #include "src/objects/heap-number.h"
 #include "src/objects/oddball.h"
 #include "src/objects/property-cell.h"
@@ -61,6 +67,8 @@
 #include "src/objects/swiss-name-dictionary.h"
 #include "src/objects/tagged.h"
 #include "src/objects/turbofan-types.h"
+#include "src/utils/ostreams.h"
+#include "src/utils/utils.h"
 
 #ifdef V8_ENABLE_WEBASSEMBLY
 #include "src/wasm/wasm-objects.h"
@@ -399,6 +407,12 @@ class LabelBase {
   using const_or_values_t = std::tuple<maybe_const_or_v_t<Ts>...>;
   using recorded_values_t = std::tuple<base::SmallVector<V<Ts>, 2>...>;
 
+  enum Likelyness {
+    kUnknown,
+    kLikely,
+    kUnlikely,
+  };
+
   Block* block() { return data_.block; }
 
   bool has_incoming_jump() const { return has_incoming_jump_; }
@@ -420,6 +434,9 @@ class LabelBase {
     has_incoming_jump_ = true;
     Block* current_block = assembler.current_block();
     DCHECK_NOT_NULL(current_block);
+    // We give the block likelyness a preference here.
+    if (data_.likelyness == Likelyness::kLikely) hint = BranchHint::kTrue;
+    if (data_.likelyness == Likelyness::kUnlikely) hint = BranchHint::kFalse;
     if (assembler.GotoIf(condition, data_.block, hint) &
         ConditionalGotoStatus::kGotoDestination) {
       RecordValues(current_block, data_, values);
@@ -433,6 +450,9 @@ class LabelBase {
     has_incoming_jump_ = true;
     Block* current_block = assembler.current_block();
     DCHECK_NOT_NULL(current_block);
+    // We give the block likelyness a preference here.
+    if (data_.likelyness == Likelyness::kLikely) hint = BranchHint::kFalse;
+    if (data_.likelyness == Likelyness::kUnlikely) hint = BranchHint::kTrue;
     if (assembler.GotoIfNot(condition, data_.block, hint) &
         ConditionalGotoStatus::kGotoDestination) {
       RecordValues(current_block, data_, values);
@@ -465,15 +485,18 @@ class LabelBase {
     Block* block;
     base::SmallVector<Block*, 4> predecessors;
     recorded_values_t recorded_values;
+    Likelyness likelyness;
     SourceLocation def_location;
 
-    explicit BlockData(Block* block, SourceLocation def_location)
-        : block(block), def_location(def_location) {}
+    explicit BlockData(Block* block, Likelyness likelyness,
+                       SourceLocation def_location)
+        : block(block), likelyness(likelyness), def_location(def_location) {}
 #ifdef DEBUG
     BlockData(BlockData&& other) V8_NOEXCEPT
         : block(other.block),
           predecessors(std::move(other.predecessors)),
           recorded_values(std::move(other.recorded_values)),
+          likelyness(other.likelyness),
           def_location(std::move(other.def_location)) {
       other.block = nullptr;
     }
@@ -484,6 +507,7 @@ class LabelBase {
       other.block = nullptr;
       predecessors = std::move(other.predecessors);
       recorded_values = std::move(other.recorded_values);
+      likelyness = other.likelyness;
       def_location = std::move(other.def_location);
       return *this;
     }
@@ -512,8 +536,9 @@ class LabelBase {
 #endif  // DEBUG
   };
 
-  explicit LabelBase(Block* block, SourceLocation def_location)
-      : data_(block, def_location) {
+  explicit LabelBase(Block* block, Likelyness likelyness,
+                     SourceLocation def_location)
+      : data_(block, likelyness, def_location) {
     DCHECK_NOT_NULL(data_.block);
   }
 
@@ -594,10 +619,11 @@ class Label : public LabelBase<false, Ts...> {
   Label& operator=(const Label&) = delete;
 
  public:
+  using Likelyness = super::Likelyness;
   template <typename Reducer>
-  explicit Label(Reducer* reducer,
+  explicit Label(Reducer* reducer, Likelyness likelyness = Likelyness::kUnknown,
                  SourceLocation l = SourceLocation::CurrentIfDebug())
-      : super(reducer->Asm().NewBlock(), l) {}
+      : super(reducer->Asm().NewBlock(), likelyness, l) {}
 
   Label(Label&& other) V8_NOEXCEPT : super(std::move(other)) {}
 };
@@ -616,8 +642,10 @@ class LoopLabel : public LabelBase<true, Ts...> {
   template <typename Reducer>
   explicit LoopLabel(Reducer* reducer, SourceLocation def_location =
                                            SourceLocation::CurrentIfDebug())
-      : super(reducer->Asm().NewBlock(), def_location),
-        loop_header_data_{reducer->Asm().NewLoopHeader(), def_location} {}
+      : super(reducer->Asm().NewBlock(), super::Likelyness::kUnknown,
+              def_location),
+        loop_header_data_{reducer->Asm().NewLoopHeader(),
+                          super::Likelyness::kUnknown, def_location} {}
 
   LoopLabel(LoopLabel&& other) V8_NOEXCEPT
       : super(std::move(other)),
@@ -698,11 +726,12 @@ class LoopLabel : public LabelBase<true, Ts...> {
       SourceLocation bind_location = SourceLocation::CurrentIfDebug()) {
 #ifdef DEBUG
     if (loop_header_data_.block->IsBound()) {
-      V8_Fatal(bind_location.FileName(), static_cast<int>(bind_location.Line()),
-               "TSA: Trying to BIND a Label that is already bound. The Label "
-               "is defined here: %s, line %d",
-               loop_header_data_.def_location.FileName(),
-               static_cast<int>(loop_header_data_.def_location.Line()));
+      FATAL_WITH_LOC(
+          bind_location,
+          "TSA: Trying to BIND a Label that is already bound. The Label "
+          "is defined here: %s, line %d",
+          loop_header_data_.def_location.FileName(),
+          static_cast<int>(loop_header_data_.def_location.Line()));
     }
 #endif
     if (!assembler.Bind(loop_header_data_.block, bind_location)) {
@@ -810,7 +839,7 @@ V8_EXPORT_PRIVATE void CanonicalizeEmbeddedBuiltinsConstantIfNeededImpl(
     Isolate* isolate, Handle<HeapObject> object);
 
 template <typename Next>
-class TurboshaftAssemblerOpInterface;
+class AssemblerOpInterface;
 
 template <typename T>
 class Uninitialized {
@@ -821,7 +850,7 @@ class Uninitialized {
 
  private:
   template <typename Next>
-  friend class TurboshaftAssemblerOpInterface;
+  friend class AssemblerOpInterface;
 
   V<T> object() const {
     DCHECK(object_.has_value());
@@ -838,6 +867,43 @@ class Uninitialized {
   std::optional<V<T>> object_;
 };
 
+namespace detail {
+template <typename T>
+struct MemoryRepresentationFor {
+  static_assert(is_subtype_v<T, HeapObject>);
+  static constexpr MemoryRepresentation value =
+      MemoryRepresentation::TaggedPointer();
+};
+template <>
+struct MemoryRepresentationFor<Smi> {
+  static constexpr MemoryRepresentation value =
+      MemoryRepresentation::TaggedSigned();
+};
+template <typename... Ts>
+struct MemoryRepresentationFor<Union<Ts...>> {
+  static constexpr MemoryRepresentation value =
+      (std::is_same_v<Ts, Smi> || ...) ? MemoryRepresentation::AnyTagged()
+                                       : MemoryRepresentation::TaggedPointer();
+};
+}  // namespace detail
+
+template <typename C, typename F>
+struct HeapObjectField;
+
+template <typename C, typename F>
+struct HeapObjectField<C, TaggedMember<F>> {
+  using class_type = C;
+  using field_type = F;
+  static constexpr MemoryRepresentation rep =
+      detail::MemoryRepresentationFor<F>::value;
+
+  size_t offset;
+  const char* name;
+
+  constexpr HeapObjectField(size_t offset, const char* name)
+      : offset(offset), name(name) {}
+};
+
 // FrameStateForCall is mostly just a wrapper around V<FrameState>, but when
 // compiling a builtin, we cannot lazy deopt and we can pass NoFrameState()
 // instead.
@@ -848,8 +914,7 @@ class Uninitialized {
 // of the callee, but also depends on the caller.
 class FrameStateForCall {
  public:
-  FrameStateForCall(
-      V<turboshaft::FrameState> framestate)  // NOLINT(runtime/explicit)
+  FrameStateForCall(V<LazyFrameState> framestate)  // NOLINT(runtime/explicit)
       : framestate_(framestate) {
     DCHECK(framestate_.valid());
   }
@@ -862,66 +927,88 @@ class FrameStateForCall {
     return FrameStateForCall{};
   }
 
-  OptionalV<turboshaft::FrameState> get() const { return framestate_; }
+  OptionalV<LazyFrameState> get() const { return framestate_; }
   bool valid() const { return framestate_.valid(); }
 
  private:
   FrameStateForCall() : framestate_() {}
 
-  OptionalV<turboshaft::FrameState> framestate_;
+  OptionalV<LazyFrameState> framestate_;
 };
+
+// Meta-class to map a root index to the corresponding C++-type.
+template <RootIndex>
+struct RootType;
+
+#define DEFINE_ROOT_TYPE(ctype, name, CamelName) \
+  template <>                                    \
+  struct RootType<RootIndex::k##CamelName> {     \
+    using type = ctype;                          \
+  };
+ROOT_LIST(DEFINE_ROOT_TYPE)
+#undef DEFINE_ROOT_TYPE
+
+template <RootIndex index>
+using root_type_t = RootType<index>::type;
 
 // Forward declarations
-template <class Assembler>
-class GraphVisitor;
-template <class Next>
-class ValueNumberingReducer;
-template <class Next>
-class EmitProjectionReducer;
-
-template <typename Reducers>
-struct StackBottom {
-  using AssemblerType = Assembler<Reducers>;
-  using ReducerList = Reducers;
-  Assembler<ReducerList>& Asm() {
-    return *static_cast<Assembler<ReducerList>*>(this);
-  }
-};
-
-template <typename ReducerList>
-struct ReducerStack {
-  static constexpr size_t length = reducer_list_length<ReducerList>::value;
-  // We assume a TSReducerBase is at the end of the list.
-  static constexpr size_t base_index =
-      reducer_list_index_of<ReducerList, TSReducerBase>::value;
-  static_assert(base_index == length - 1);
-  // Insert a GenericReducerBase before that.
-  using WithGeneric =
-      reducer_list_insert_at<ReducerList, base_index, GenericReducerBase>::type;
-  // If we have a ValueNumberingReducer in the list, we insert at that index,
-  // otherwise before the reducer_base.
-  static constexpr size_t ep_index =
-      reducer_list_index_of<WithGeneric, ValueNumberingReducer,
-                            base_index>::value;
-  using WithGenericAndEmitProjection =
-      reducer_list_insert_at<WithGeneric, ep_index,
-                             EmitProjectionReducer>::type;
-  static_assert(reducer_list_length<WithGenericAndEmitProjection>::value ==
-                length + 2);
-
-  using type = reducer_list_to_stack<WithGenericAndEmitProjection,
-                                     StackBottom<ReducerList>>::type;
-};
-
 template <typename Next>
-class GenericReducerBase;
+class GraphVisitor;
+template <typename Next>
+class ValueNumberingReducer;
+template <typename Next>
+class EmitProjectionReducer;
+template <typename Next>
+class ReducerBase;
+template <typename Next>
+class GraphEmitter;
+
+template <typename Assembler, typename Reducers>
+struct StackBottom {
+  using assembler_t = Assembler;
+  using ReducerList = Reducers;
+  assembler_t& Asm() { return *static_cast<assembler_t*>(this); }
+};
+
+namespace detail {
+template <typename Assembler, template <typename> typename... Reducers>
+struct BuildReducerStack {
+  using ReducerList = reducer_list<Reducers...>;
+  static constexpr size_t length = reducer_list_length_v<ReducerList>;
+
+  static_assert(!reducer_list_contains_v<ReducerList, EmitProjectionReducer>);
+  // We need to insert an EmitProjectionReducer. If we have a
+  // ValueNumberingReducer in the stack, then we put it before that. Otherwise
+  // it goes to the bottom of the stack.
+  static constexpr size_t vnr_index =
+      reducer_list_index_of_v<ReducerList, ValueNumberingReducer, length>;
+  using WithEmitProjection =
+      reducer_list_insert_at_t<ReducerList, vnr_index, EmitProjectionReducer>;
+
+  // Next, we need to insert these reducers at the bottom of the stack:
+  //  AssemblerOpInterface, ReducerBase, GraphEmitter.
+  using WithEmitProjectionAndRequiredReducers =
+      reducer_list_append_t<WithEmitProjection, AssemblerOpInterface,
+                            ReducerBase, GraphEmitter>;
+
+  using type = reducer_list_to_stack_t<
+      WithEmitProjectionAndRequiredReducers,
+      StackBottom<Assembler, WithEmitProjectionAndRequiredReducers>>;
+
+  static_assert(reducer_list_length_v<typename type::ReducerList> ==
+                length + 4);
+};
+}  // namespace detail
+
+template <typename Assembler, template <typename> typename... Reducers>
+using ReducerStack = detail::BuildReducerStack<Assembler, Reducers...>::type;
 
 // TURBOSHAFT_REDUCER_GENERIC_BOILERPLATE should almost never be needed: it
 // should only be used by the IR-specific base class, while other reducers
 // should simply use `TURBOSHAFT_REDUCER_BOILERPLATE`.
 #define TURBOSHAFT_REDUCER_GENERIC_BOILERPLATE(Name)                    \
   using ReducerList = typename Next::ReducerList;                       \
-  using assembler_t = compiler::turboshaft::Assembler<ReducerList>;     \
+  using assembler_t = typename Next::assembler_t;                       \
   assembler_t& Asm() { return *static_cast<assembler_t*>(this); }       \
   template <class T>                                                    \
   using ScopedVar = compiler::turboshaft::ScopedVar<T, assembler_t>;    \
@@ -1071,20 +1158,51 @@ class EmitProjectionReducer
   }
 };
 
+namespace detail {
+template <typename T>
+inline T&& MakeShadowy(T&& value) {
+  static_assert(!std::is_same_v<std::remove_reference_t<T>, OpIndex>);
+  return std::forward<T>(value);
+}
+inline ShadowyOpIndex MakeShadowy(OpIndex value) {
+  return ShadowyOpIndex{value};
+}
+template <typename T>
+inline ShadowyOpIndex MakeShadowy(V<T> value) {
+  return ShadowyOpIndex{value};
+}
+inline ShadowyOpIndexVectorWrapper MakeShadowy(
+    base::Vector<const OpIndex> value) {
+  return ShadowyOpIndexVectorWrapper{value};
+}
+template <typename T>
+inline ShadowyOpIndexVectorWrapper MakeShadowy(base::Vector<const V<T>> value) {
+  return ShadowyOpIndexVectorWrapper{value};
+}
+}  // namespace detail
+
 // This reducer takes care of emitting Turboshaft operations. Ideally, the rest
 // of the Assembler stack would be generic, and only TSReducerBase (and
-// TurboshaftAssemblerOpInterface) would be Turboshaft-specific.
+// AssemblerOpInterface) would be Turboshaft-specific.
 // TODO(dmercadier): this is currently not quite at the very bottom of the stack
 // but actually before ReducerBase and ReducerBaseForwarder. This doesn't
 // matter, because Emit should be unique on the reducer stack, but still, it
 // would be nice to have the TSReducerBase at the very bottom of the stack.
 template <class Next>
-class TSReducerBase : public Next {
+class GraphEmitter : public Next {
  public:
-  static constexpr bool kIsBottomOfStack = true;
-  TURBOSHAFT_REDUCER_GENERIC_BOILERPLATE(TSReducerBase)
+  TURBOSHAFT_REDUCER_GENERIC_BOILERPLATE(GraphEmitter)
   using node_t = OpIndex;
   using block_t = Block;
+
+  // By default, source positions are copied from the origin operation, but
+  // reducers can override this method to provide custom source position
+  // mapping.
+  SourcePosition GetSourcePositionFor(OpIndex index) {
+    OpIndex origin = Asm().output_graph().operation_origins()[index];
+    return origin.valid() ? Asm().input_graph().source_positions()[origin]
+                          : SourcePosition::Unknown();
+  }
 
   template <class Op, class... Args>
   OpIndex Emit(Args... args) {
@@ -1095,10 +1213,17 @@ class TSReducerBase : public Next {
     Op& op = Asm().output_graph().template Add<Op>(args...);
     Asm().output_graph().operation_origins()[result] =
         Asm().current_operation_origin();
+    // During graph building, the input graph's source positions are empty
+    // and the origin might not be a valid OpIndex. So we only track source
+    // positions if the input graph already has them.
+    if (!Asm().input_graph().source_positions().empty()) {
+      Asm().output_graph().source_positions()[result] =
+          Asm().GetSourcePositionFor(result);
+    }
 #ifdef DEBUG
     if (v8_flags.turboshaft_trace_intermediate_reductions) {
-      std::cout << std::setw(Asm().intermediate_tracing_depth()) << ' ' << "["
-                << ReducerName() << "]: emitted " << op << "\n";
+      StdoutStream{} << std::setw(Asm().intermediate_tracing_depth()) << ' '
+                     << "[" << ReducerName() << "]: emitted " << op << "\n";
     }
     op_to_block_[result] = Asm().current_block();
     DCHECK(ValidInputs(result));
@@ -1106,6 +1231,17 @@ class TSReducerBase : public Next {
     if (op.IsBlockTerminator()) Asm().FinalizeBlock();
     return result;
   }
+
+#define EMIT_OP(Name)                                                    \
+  OpIndex ReduceInputGraph##Name(OpIndex ig_index, const Name##Op& op) { \
+    return this->Asm().AssembleOutputGraph##Name(op);                    \
+  }                                                                      \
+  template <class... Args>                                               \
+  OpIndex Reduce##Name(Args... args) {                                   \
+    return Emit<Name##Op>(detail::MakeShadowy(args)...);                 \
+  }
+  TURBOSHAFT_OPERATION_LIST(EMIT_OP)
+#undef EMIT_OP
 
  private:
 #ifdef DEBUG
@@ -1144,58 +1280,14 @@ class TSReducerBase : public Next {
 #endif  // DEBUG
 };
 
-namespace detail {
-template <typename T>
-inline T&& MakeShadowy(T&& value) {
-  static_assert(!std::is_same_v<std::remove_reference_t<T>, OpIndex>);
-  return std::forward<T>(value);
-}
-inline ShadowyOpIndex MakeShadowy(OpIndex value) {
-  return ShadowyOpIndex{value};
-}
-template <typename T>
-inline ShadowyOpIndex MakeShadowy(V<T> value) {
-  return ShadowyOpIndex{value};
-}
-inline ShadowyOpIndexVectorWrapper MakeShadowy(
-    base::Vector<const OpIndex> value) {
-  return ShadowyOpIndexVectorWrapper{value};
-}
-template <typename T>
-inline ShadowyOpIndexVectorWrapper MakeShadowy(base::Vector<const V<T>> value) {
-  return ShadowyOpIndexVectorWrapper{value};
-}
-}  // namespace detail
-
-// This empty base-class is used to provide default-implementations of plain
-// methods emitting operations.
-template <class Next>
-class ReducerBaseForwarder : public Next {
- public:
-  TURBOSHAFT_REDUCER_BOILERPLATE(ReducerBaseForwarder)
-
-#define EMIT_OP(Name)                                                         \
-  OpIndex ReduceInputGraph##Name(OpIndex ig_index, const Name##Op& op) {      \
-    return this->Asm().AssembleOutputGraph##Name(op);                         \
-  }                                                                           \
-  template <class... Args>                                                    \
-  OpIndex Reduce##Name(Args... args) {                                        \
-    return this->Asm().template Emit<Name##Op>(detail::MakeShadowy(args)...); \
-  }
-  TURBOSHAFT_OPERATION_LIST(EMIT_OP)
-#undef EMIT_OP
-};
-
-// GenericReducerBase provides default implementations of Branch-related
+// ReducerBase provides default implementations of Branch-related
 // Operations (Goto, Branch, Switch, CheckException), and takes care of updating
 // Block predecessors (and calls the Assembler to maintain split-edge form).
 // ReducerBase is always added by Assembler at the bottom of the reducer stack.
-template <class Next>
-class GenericReducerBase : public ReducerBaseForwarder<Next> {
+template <typename Next>
+class ReducerBase : public Next {
  public:
-  TURBOSHAFT_REDUCER_BOILERPLATE(GenericReducerBase)
-
-  using Base = ReducerBaseForwarder<Next>;
+  TURBOSHAFT_REDUCER_BOILERPLATE(ReducerBase)
 
   void Bind(Block* block) {}
 
@@ -1234,13 +1326,13 @@ class GenericReducerBase : public ReducerBaseForwarder<Next> {
     // computed with the VariableReducer Snapshot right before the loop was
     // emitted).
     DCHECK_IMPLIES(
-        pending_phi.first() != Asm().MapToNewGraph(input_phi.input(0)),
+        pending_phi.first() != Asm().MapToNewGraph(input_phi.forward_edge()),
         output_graph_loop->has_peeled_iteration());
 #endif
     Asm().output_graph().template Replace<PhiOp>(
         output_index,
         base::VectorOf<OpIndex>(
-            {pending_phi.first(), Asm().MapToNewGraph(input_phi.input(1))}),
+            {pending_phi.first(), Asm().MapToNewGraph(input_phi.back_edge())}),
         input_phi.rep);
   }
 
@@ -1248,23 +1340,23 @@ class GenericReducerBase : public ReducerBaseForwarder<Next> {
                       RegisterRepresentation rep) {
     DCHECK(Asm().current_block()->IsMerge() &&
            inputs.size() == Asm().current_block()->Predecessors().size());
-    return Base::ReducePhi(inputs, rep);
+    return Next::ReducePhi(inputs, rep);
   }
 
   OpIndex REDUCE(PendingLoopPhi)(OpIndex first, RegisterRepresentation rep) {
     DCHECK(Asm().current_block()->IsLoop());
-    return Base::ReducePendingLoopPhi(first, rep);
+    return Next::ReducePendingLoopPhi(first, rep);
   }
 
   V<None> REDUCE(Goto)(Block* destination, bool is_backedge) {
-    // Calling Base::Goto will call Emit<Goto>, which will call FinalizeBlock,
+    // Calling Next::Goto will call Emit<Goto>, which will call FinalizeBlock,
     // which will reset {current_block_}. We thus save {current_block_} before
-    // calling Base::Goto, as we'll need it for AddPredecessor. Note also that
+    // calling Next::Goto, as we'll need it for AddPredecessor. Note also that
     // AddPredecessor might introduce some new blocks/operations if it needs to
-    // split an edge, which means that it has to run after Base::Goto
+    // split an edge, which means that it has to run after Next::Goto
     // (otherwise, the current Goto could be inserted in the wrong block).
     Block* saved_current_block = Asm().current_block();
-    V<None> new_opindex = Base::ReduceGoto(destination, is_backedge);
+    V<None> new_opindex = Next::ReduceGoto(destination, is_backedge);
     Asm().AddPredecessor(saved_current_block, destination, false);
     return new_opindex;
   }
@@ -1278,7 +1370,7 @@ class GenericReducerBase : public ReducerBaseForwarder<Next> {
     DCHECK_NE(if_true, if_false);
     Block* saved_current_block = Asm().current_block();
     V<None> new_opindex =
-        Base::ReduceBranch(condition, if_true, if_false, hint);
+        Next::ReduceBranch(condition, if_true, if_false, hint);
     Asm().AddPredecessor(saved_current_block, if_true, true);
     Asm().AddPredecessor(saved_current_block, if_false, true);
     return new_opindex;
@@ -1299,7 +1391,7 @@ class GenericReducerBase : public ReducerBaseForwarder<Next> {
                            [current_block](EffectHandler& handler) {
                              return handler.block == current_block;
                            }));
-      return Base::ReduceCatchBlockBegin();
+      return Next::ReduceCatchBlockBegin();
     }
     // We are trying to emit a CatchBlockBegin into a block that used to be the
     // catch_block successor but got edge-splitted into a merge. Therefore, we
@@ -1331,7 +1423,7 @@ class GenericReducerBase : public ReducerBaseForwarder<Next> {
 #endif
     Block* saved_current_block = Asm().current_block();
     V<None> new_opindex =
-        Base::ReduceSwitch(input, cases, default_case, default_hint);
+        Next::ReduceSwitch(input, cases, default_case, default_hint);
     for (SwitchOp::Case c : cases) {
       Asm().AddPredecessor(saved_current_block, c.destination, true);
     }
@@ -1340,13 +1432,13 @@ class GenericReducerBase : public ReducerBaseForwarder<Next> {
   }
 
   V<Any> REDUCE(Call)(V<CallTarget> callee,
-                      OptionalV<turboshaft::FrameState> frame_state,
+                      OptionalV<LazyFrameState> frame_state,
                       base::Vector<const OpIndex> arguments,
                       const TSCallDescriptor* descriptor, OpEffects effects) {
     V<Any> raw_call =
-        Base::ReduceCall(callee, frame_state, arguments, descriptor, effects);
+        Next::ReduceCall(callee, frame_state, arguments, descriptor, effects);
     bool has_catch_block = false;
-    if (descriptor->can_throw == CanThrow::kYes ||
+    if (descriptor->can_throw ||
         !Asm().effect_handlers_for_next_call().empty()) {
       // TODO(nicohartmann@): Unfortunately, we have many descriptors where
       // effects are not set consistently with {can_throw}. We should fix those
@@ -1360,11 +1452,11 @@ class GenericReducerBase : public ReducerBaseForwarder<Next> {
   }
 
   OpIndex REDUCE(FastApiCall)(
-      V<FrameState> frame_state, V<Object> data_argument, V<Context> context,
-      base::Vector<const OpIndex> arguments,
+      V<LazyFrameState> frame_state, V<Object> data_argument,
+      V<Context> context, base::Vector<const OpIndex> arguments,
       const FastApiCallParameters* parameters,
       base::Vector<const RegisterRepresentation> out_reps) {
-    OpIndex raw_call = Base::ReduceFastApiCall(
+    OpIndex raw_call = Next::ReduceFastApiCall(
         frame_state, data_argument, context, arguments, parameters, out_reps);
     bool has_catch_block = CatchIfInCatchScope(raw_call);
     return ReduceDidntThrow(raw_call, has_catch_block,
@@ -1379,7 +1471,7 @@ class GenericReducerBase : public ReducerBaseForwarder<Next> {
 #define REDUCE_THROWING_OP(Name)                                             \
   template <typename... Args>                                                \
   V<Any> Reduce##Name(Args... args) {                                        \
-    OpIndex raw_op_index = Base::Reduce##Name(args...);                      \
+    OpIndex raw_op_index = Next::Reduce##Name(args...);                      \
     bool has_catch_block = CatchIfInCatchScope(raw_op_index);                \
     const Name##Op& raw_op =                                                 \
         Asm().output_graph().Get(raw_op_index).template Cast<Name##Op>();    \
@@ -1393,7 +1485,7 @@ class GenericReducerBase : public ReducerBaseForwarder<Next> {
   // These reduce functions are private, as they should only be emitted
   // automatically by `CatchIfInCatchScope` and `DoNotCatch` defined below and
   // never explicitly.
-  using Base::ReduceDidntThrow;
+  using Next::ReduceDidntThrow;
   V<None> REDUCE(CheckException)(V<Any> throwing_operation, Block* successor,
                                  Block* catch_block,
                                  base::Vector<EffectHandler> effect_handlers) {
@@ -1401,7 +1493,7 @@ class GenericReducerBase : public ReducerBaseForwarder<Next> {
     // and SplitEdge rely on this.
     DCHECK_NE(successor, catch_block);
     Block* saved_current_block = Asm().current_block();
-    V<None> new_opindex = Base::ReduceCheckException(
+    V<None> new_opindex = Next::ReduceCheckException(
         throwing_operation, successor, catch_block, effect_handlers);
     Asm().AddPredecessor(saved_current_block, successor, true);
     DCHECK(catch_block || !effect_handlers.empty());
@@ -1409,7 +1501,9 @@ class GenericReducerBase : public ReducerBaseForwarder<Next> {
       Asm().AddPredecessor(saved_current_block, catch_block, true);
     }
     for (auto& effect_handler : effect_handlers) {
-      Asm().AddPredecessor(saved_current_block, effect_handler.block, true);
+      if (!effect_handler.is_switch()) {
+        Asm().AddPredecessor(saved_current_block, effect_handler.block, true);
+      }
     }
     return new_opindex;
   }
@@ -1467,257 +1561,71 @@ auto BuildResultTuple(bool bound, Iterable&& iterable, LoopLabel&& loop_header,
 
 }  // namespace detail
 
-template <typename Assembler>
-class GenericAssemblerOpInterface {
+template <typename Next>
+class AssemblerOpInterface : public Next {
  public:
-  using assembler_t = Assembler;
-  using block_t = Block;
-  assembler_t& Asm() { return *static_cast<assembler_t*>(this); }
-
-  // These methods are used by the assembler macros (BIND, BIND_LOOP, GOTO,
-  // GOTO_IF).
-  template <typename L>
-  auto ControlFlowHelper_Bind(
-      L& label, SourceLocation bind_location = SourceLocation::CurrentIfDebug())
-      -> base::prepend_tuple_type<bool, typename L::values_t> {
-    // LoopLabels need to be bound with `BIND_LOOP` instead of `BIND`.
-    static_assert(!L::is_loop);
-    return label.Bind(Asm(), bind_location);
-  }
-
-  template <typename L>
-  auto ControlFlowHelper_BindLoop(
-      L& label, SourceLocation bind_location = SourceLocation::CurrentIfDebug())
-      -> base::prepend_tuple_type<bool, typename L::values_t> {
-    // Only LoopLabels can be bound with `BIND_LOOP`. Otherwise use `BIND`.
-    static_assert(L::is_loop);
-    return label.BindLoop(Asm(), bind_location);
-  }
-
-  template <typename L>
-  void ControlFlowHelper_EndLoop(L& label) {
-    static_assert(L::is_loop);
-    label.EndLoop(Asm());
-  }
-
-  template <ForeachIterable<assembler_t> It>
-  auto ControlFlowHelper_Foreach(It iterable) {
-    // We need to take ownership over the `iterable` instance as we need to make
-    // sure that the `ControlFlowHelper_Foreach` and
-    // `ControlFlowHelper_EndForeachLoop` functions operate on the same object.
-    // This can potentially involve copying the `iterable` if it is not moved to
-    // the `FOREACH` macro. `ForeachIterable`s should be cheap to copy and they
-    // MUST NOT emit any code in their constructors/destructors.
-#ifdef DEBUG
-    OpIndex next_index = Asm().output_graph().next_operation_index();
-    {
-      It temp_copy = iterable;
-      USE(temp_copy);
-    }
-    // Make sure we have not emitted any operations.
-    DCHECK_EQ(next_index, Asm().output_graph().next_operation_index());
-#endif
-
-    LoopLabelFor<typename It::iterator_type> loop_header(this);
-    Label<> loop_exit(this);
-
-    typename It::iterator_type begin = iterable.Begin(Asm());
-
-    ControlFlowHelper_Goto(loop_header, {begin});
-
-    auto bound_and_current_iterator = loop_header.BindLoop(Asm());
-    auto [bound] = base::tuple_head<1>(bound_and_current_iterator);
-    auto current_iterator = detail::unwrap_unary_tuple(
-        base::tuple_drop<1>(bound_and_current_iterator));
-    OptionalV<Word32> is_end = iterable.IsEnd(Asm(), current_iterator);
-    if (is_end.has_value()) {
-      ControlFlowHelper_GotoIf(is_end.value(), loop_exit, {});
-    }
-
-    typename It::value_type current_value =
-        iterable.Dereference(Asm(), current_iterator);
-
-    return detail::BuildResultTuple(
-        bound, std::move(iterable), std::move(loop_header),
-        std::move(loop_exit), current_iterator, current_value);
-  }
-
-  template <ForeachIterable<assembler_t> It>
-  void ControlFlowHelper_EndForeachLoop(
-      It iterable, LoopLabelFor<typename It::iterator_type>& header_label,
-      Label<>& exit_label, typename It::iterator_type current_iterator) {
-    typename It::iterator_type next_iterator =
-        iterable.Advance(Asm(), current_iterator);
-    ControlFlowHelper_Goto(header_label, {next_iterator});
-    ControlFlowHelper_EndLoop(header_label);
-    ControlFlowHelper_Bind(exit_label);
-  }
-
-  std::tuple<bool, LoopLabel<>, Label<>> ControlFlowHelper_While(
-      std::function<V<Word32>()> cond_builder) {
-    LoopLabel<> loop_header(this);
-    Label<> loop_exit(this);
-
-    ControlFlowHelper_Goto(loop_header, {});
-
-    auto [bound] = loop_header.BindLoop(Asm());
-    V<Word32> cond = cond_builder();
-    ControlFlowHelper_GotoIfNot(cond, loop_exit, {});
-
-    return std::make_tuple(bound, std::move(loop_header), std::move(loop_exit));
-  }
-
-  template <typename L1, typename L2>
-  void ControlFlowHelper_EndWhileLoop(L1& header_label, L2& exit_label) {
-    static_assert(L1::is_loop);
-    static_assert(!L2::is_loop);
-    ControlFlowHelper_Goto(header_label, {});
-    ControlFlowHelper_EndLoop(header_label);
-    ControlFlowHelper_Bind(exit_label);
-  }
-
-  template <typename L>
-  void ControlFlowHelper_Goto(L& label,
-                              const typename L::const_or_values_t& values) {
-    auto resolved_values = detail::ResolveAll(Asm(), values);
-    label.Goto(Asm(), resolved_values);
-  }
-
-  template <typename L>
-  void ControlFlowHelper_GotoIf(ConditionWithHint condition, L& label,
-                                const typename L::const_or_values_t& values) {
-    auto resolved_values = detail::ResolveAll(Asm(), values);
-    label.GotoIf(Asm(), condition.condition(), condition.hint(),
-                 resolved_values);
-  }
-
-  template <typename L>
-  void ControlFlowHelper_GotoIfNot(
-      ConditionWithHint condition, L& label,
-      const typename L::const_or_values_t& values) {
-    auto resolved_values = detail::ResolveAll(Asm(), values);
-    label.GotoIfNot(Asm(), condition.condition(), condition.hint(),
-                    resolved_values);
-  }
-
-  struct ControlFlowHelper_IfState {
-    block_t* else_block;
-    block_t* end_block;
-  };
-
-  bool ControlFlowHelper_BindIf(ConditionWithHint condition,
-                                ControlFlowHelper_IfState* state) {
-    block_t* then_block = Asm().NewBlock();
-    state->else_block = Asm().NewBlock();
-    state->end_block = Asm().NewBlock();
-    Asm().Branch(condition, then_block, state->else_block);
-    return Asm().Bind(then_block);
-  }
-
-  bool ControlFlowHelper_BindIfNot(ConditionWithHint condition,
-                                   ControlFlowHelper_IfState* state) {
-    block_t* then_block = Asm().NewBlock();
-    state->else_block = Asm().NewBlock();
-    state->end_block = Asm().NewBlock();
-    Asm().Branch(condition, state->else_block, then_block);
-    return Asm().Bind(then_block);
-  }
-
-  bool ControlFlowHelper_BindElse(ControlFlowHelper_IfState* state) {
-    block_t* else_block = state->else_block;
-    state->else_block = nullptr;
-    return Asm().Bind(else_block);
-  }
-
-  void ControlFlowHelper_FinishIfBlock(ControlFlowHelper_IfState* state) {
-    if (Asm().current_block() == nullptr) return;
-    Asm().Goto(state->end_block);
-  }
-
-  void ControlFlowHelper_EndIf(ControlFlowHelper_IfState* state) {
-    if (state->else_block) {
-      if (Asm().Bind(state->else_block)) {
-        Asm().Goto(state->end_block);
-      }
-    }
-    Asm().Bind(state->end_block);
-  }
-};
-
-template <typename Assembler>
-class TurboshaftAssemblerOpInterface
-    : public GenericAssemblerOpInterface<Assembler> {
- public:
-  using GenericAssemblerOpInterface<Assembler>::Asm;
+  TURBOSHAFT_REDUCER_BOILERPLATE(AssemblerOpInterface)
 
   template <typename... Args>
-  explicit TurboshaftAssemblerOpInterface(Args... args)
-      : GenericAssemblerOpInterface<Assembler>(args...),
-        matcher_(Asm().output_graph()) {}
+  explicit AssemblerOpInterface(Args... args)
+      : Next(args...), matcher_(Asm().output_graph()) {}
 
   const OperationMatcher& matcher() const { return matcher_; }
 
   // Methods to be used by the reducers to reducer operations with the whole
   // reducer stack.
 
-  V<Word32> Word32SignHint(V<Word32> input, Word32SignHintOp::Sign sign) {
-    return ReduceIfReachableWord32SignHint(input, sign);
-  }
-
-  V<Word32> Word32SignHintUnsigned(V<Word32> input) {
-    return Word32SignHint(input, Word32SignHintOp::Sign::kUnsigned);
-  }
-  V<Word32> Word32SignHintSigned(V<Word32> input) {
-    return Word32SignHint(input, Word32SignHintOp::Sign::kSigned);
+  void PrepareForLoop(V<EagerFrameState> frame_state,
+                      FeedbackSource feedback = FeedbackSource()) {
+    ReduceIfReachablePrepareForLoop(frame_state, feedback);
   }
 
   V<Object> GenericBinop(V<Object> left, V<Object> right,
-                         V<turboshaft::FrameState> frame_state,
-                         V<Context> context, GenericBinopOp::Kind kind,
+                         V<LazyFrameState> frame_state, V<Context> context,
+                         GenericBinopOp::Kind kind,
                          LazyDeoptOnThrow lazy_deopt_on_throw) {
     return ReduceIfReachableGenericBinop(left, right, frame_state, context,
                                          kind, lazy_deopt_on_throw);
   }
-#define DECL_GENERIC_BINOP(Name)                                              \
-  V<Object> Generic##Name(                                                    \
-      V<Object> left, V<Object> right, V<turboshaft::FrameState> frame_state, \
-      V<Context> context, LazyDeoptOnThrow lazy_deopt_on_throw) {             \
-    return GenericBinop(left, right, frame_state, context,                    \
-                        GenericBinopOp::Kind::k##Name, lazy_deopt_on_throw);  \
+#define DECL_GENERIC_BINOP(Name)                                             \
+  V<Object> Generic##Name(V<Object> left, V<Object> right,                   \
+                          V<LazyFrameState> frame_state, V<Context> context, \
+                          LazyDeoptOnThrow lazy_deopt_on_throw) {            \
+    return GenericBinop(left, right, frame_state, context,                   \
+                        GenericBinopOp::Kind::k##Name, lazy_deopt_on_throw); \
   }
   GENERIC_BINOP_LIST(DECL_GENERIC_BINOP)
 #undef DECL_GENERIC_BINOP
 
-  V<Object> GenericUnop(V<Object> input, V<turboshaft::FrameState> frame_state,
+  V<Object> GenericUnop(V<Object> input, V<LazyFrameState> frame_state,
                         V<Context> context, GenericUnopOp::Kind kind,
                         LazyDeoptOnThrow lazy_deopt_on_throw) {
     return ReduceIfReachableGenericUnop(input, frame_state, context, kind,
                                         lazy_deopt_on_throw);
   }
 #define DECL_GENERIC_UNOP(Name)                                            \
-  V<Object> Generic##Name(                                                 \
-      V<Object> input, V<turboshaft::FrameState> frame_state,              \
-      V<Context> context, LazyDeoptOnThrow lazy_deopt_on_throw) {          \
+  V<Object> Generic##Name(V<Object> input, V<LazyFrameState> frame_state,  \
+                          V<Context> context,                              \
+                          LazyDeoptOnThrow lazy_deopt_on_throw) {          \
     return GenericUnop(input, frame_state, context,                        \
                        GenericUnopOp::Kind::k##Name, lazy_deopt_on_throw); \
   }
   GENERIC_UNOP_LIST(DECL_GENERIC_UNOP)
 #undef DECL_GENERIC_UNOP
 
-  V<Object> ToNumberOrNumeric(V<Object> input,
-                              V<turboshaft::FrameState> frame_state,
+  V<Object> ToNumberOrNumeric(V<Object> input, V<LazyFrameState> frame_state,
                               V<Context> context, Object::Conversion kind,
                               LazyDeoptOnThrow lazy_deopt_on_throw) {
     return ReduceIfReachableToNumberOrNumeric(input, frame_state, context, kind,
                                               lazy_deopt_on_throw);
   }
-  V<Object> ToNumber(V<Object> input, V<turboshaft::FrameState> frame_state,
+  V<Object> ToNumber(V<Object> input, V<LazyFrameState> frame_state,
                      V<Context> context, LazyDeoptOnThrow lazy_deopt_on_throw) {
     return ToNumberOrNumeric(input, frame_state, context,
                              Object::Conversion::kToNumber,
                              lazy_deopt_on_throw);
   }
-  V<Object> ToNumeric(V<Object> input, V<turboshaft::FrameState> frame_state,
+  V<Object> ToNumeric(V<Object> input, V<LazyFrameState> frame_state,
                       V<Context> context,
                       LazyDeoptOnThrow lazy_deopt_on_throw) {
     return ToNumberOrNumeric(input, frame_state, context,
@@ -1869,9 +1777,9 @@ class TurboshaftAssemblerOpInterface
   DECL_SINGLE_REP_BINOP_V(Float64Power, FloatBinop, Power, Float64)
   DECL_SINGLE_REP_BINOP_V(Float64Atan2, FloatBinop, Atan2, Float64)
 
-  V<Word> Shift(V<Word> left, V<Word32> right, ShiftOp::Kind kind,
+  V<Word> Shift(V<Word> left, ConstOrV<Word32> right, ShiftOp::Kind kind,
                 WordRepresentation rep) {
-    return ReduceIfReachableShift(left, right, kind, rep);
+    return ReduceIfReachableShift(left, resolve(right), kind, rep);
   }
 
 #define DECL_SINGLE_REP_SHIFT_V(name, kind, tag)                        \
@@ -1879,63 +1787,74 @@ class TurboshaftAssemblerOpInterface
     return ReduceIfReachableShift(resolve(left), resolve(right),        \
                                   ShiftOp::Kind::k##kind, V<tag>::rep); \
   }
+#define DECL_MULTI_REP_SHIFT_V(name)                                           \
+  V<Word> name(V<Word> left, ConstOrV<Word32> right, WordRepresentation rep) { \
+    return ReduceIfReachableShift(left, resolve(right),                        \
+                                  ShiftOp::Kind::k##name, rep);                \
+  }
 
-  DECL_MULTI_REP_BINOP(ShiftRightArithmeticShiftOutZeros, Shift,
-                       WordRepresentation, ShiftRightArithmeticShiftOutZeros)
+  DECL_MULTI_REP_SHIFT_V(ShiftRightArithmeticShiftOutZeros)
   DECL_SINGLE_REP_SHIFT_V(Word32ShiftRightArithmeticShiftOutZeros,
                           ShiftRightArithmeticShiftOutZeros, Word32)
   DECL_SINGLE_REP_SHIFT_V(Word64ShiftRightArithmeticShiftOutZeros,
                           ShiftRightArithmeticShiftOutZeros, Word64)
   DECL_SINGLE_REP_SHIFT_V(WordPtrShiftRightArithmeticShiftOutZeros,
                           ShiftRightArithmeticShiftOutZeros, WordPtr)
-  DECL_MULTI_REP_BINOP(ShiftRightArithmetic, Shift, WordRepresentation,
-                       ShiftRightArithmetic)
+  DECL_MULTI_REP_SHIFT_V(ShiftRightArithmetic)
   DECL_SINGLE_REP_SHIFT_V(Word32ShiftRightArithmetic, ShiftRightArithmetic,
                           Word32)
   DECL_SINGLE_REP_SHIFT_V(Word64ShiftRightArithmetic, ShiftRightArithmetic,
                           Word64)
   DECL_SINGLE_REP_SHIFT_V(WordPtrShiftRightArithmetic, ShiftRightArithmetic,
                           WordPtr)
-  DECL_MULTI_REP_BINOP(ShiftRightLogical, Shift, WordRepresentation,
-                       ShiftRightLogical)
+  DECL_MULTI_REP_SHIFT_V(ShiftRightLogical)
   DECL_SINGLE_REP_SHIFT_V(Word32ShiftRightLogical, ShiftRightLogical, Word32)
   DECL_SINGLE_REP_SHIFT_V(Word64ShiftRightLogical, ShiftRightLogical, Word64)
   DECL_SINGLE_REP_SHIFT_V(WordPtrShiftRightLogical, ShiftRightLogical, WordPtr)
-  DECL_MULTI_REP_BINOP(ShiftLeft, Shift, WordRepresentation, ShiftLeft)
+  DECL_MULTI_REP_SHIFT_V(ShiftLeft)
   DECL_SINGLE_REP_SHIFT_V(Word32ShiftLeft, ShiftLeft, Word32)
   DECL_SINGLE_REP_SHIFT_V(Word64ShiftLeft, ShiftLeft, Word64)
   DECL_SINGLE_REP_SHIFT_V(WordPtrShiftLeft, ShiftLeft, WordPtr)
-  DECL_MULTI_REP_BINOP(RotateRight, Shift, WordRepresentation, RotateRight)
+  DECL_MULTI_REP_SHIFT_V(RotateRight)
   DECL_SINGLE_REP_SHIFT_V(Word32RotateRight, RotateRight, Word32)
   DECL_SINGLE_REP_SHIFT_V(Word64RotateRight, RotateRight, Word64)
-  DECL_MULTI_REP_BINOP(RotateLeft, Shift, WordRepresentation, RotateLeft)
+  DECL_MULTI_REP_SHIFT_V(RotateLeft)
   DECL_SINGLE_REP_SHIFT_V(Word32RotateLeft, RotateLeft, Word32)
   DECL_SINGLE_REP_SHIFT_V(Word64RotateLeft, RotateLeft, Word64)
 
-  V<Word> ShiftRightLogical(V<Word> left, uint32_t right,
-                            WordRepresentation rep) {
-    DCHECK_GE(right, 0);
-    DCHECK_LT(right, rep.bit_width());
-    return ShiftRightLogical(left, this->Word32Constant(right), rep);
-  }
-  V<Word> ShiftRightArithmetic(V<Word> left, uint32_t right,
-                               WordRepresentation rep) {
-    DCHECK_GE(right, 0);
-    DCHECK_LT(right, rep.bit_width());
-    return ShiftRightArithmetic(left, this->Word32Constant(right), rep);
-  }
-  V<Word> ShiftLeft(V<Word> left, uint32_t right, WordRepresentation rep) {
-    DCHECK_LT(right, rep.bit_width());
-    return ShiftLeft(left, this->Word32Constant(right), rep);
-  }
+#undef DECL_SINGLE_REP_SHIFT_V
+#undef DECL_MULTI_REP_SHIFT_V
 
   V<Word32> Equal(V<Any> left, V<Any> right, RegisterRepresentation rep) {
     return Comparison(left, right, ComparisonOp::Kind::kEqual, rep);
   }
 
-  V<Word32> TaggedEqual(V<Object> left, V<Object> right) {
+  V<Word32> TaggedEqual(V<MaybeObject> left, V<MaybeObject> right) {
     return Equal(left, right, RegisterRepresentation::Tagged());
   }
+
+  V<Word32> SmiEqual(ConstOrV<Smi> left, ConstOrV<Smi> right) {
+    return TaggedEqual(resolve(left), resolve(right));
+  }
+
+#define SMI_COMPARISON_OP(SmiOpName, IntPtrOpName, Int32OpName)            \
+  V<Word32> SmiOpName(ConstOrV<Smi> left, ConstOrV<Smi> right) {           \
+    V<WordPtr> l = BitcastTaggedToWordPtrForTagAndSmiBits(resolve(left));  \
+    V<WordPtr> r = BitcastTaggedToWordPtrForTagAndSmiBits(resolve(right)); \
+    if constexpr (kTaggedSize == kInt64Size) {                             \
+      return IntPtrOpName(l, r);                                           \
+    } else {                                                               \
+      static_assert(kTaggedSize == kInt32Size);                            \
+      static_assert(v8::internal::SmiValuesAre31Bits());                   \
+      return Int32OpName(TruncateWordPtrToWord32(l),                       \
+                         TruncateWordPtrToWord32(r));                      \
+    }                                                                      \
+  }
+
+  SMI_COMPARISON_OP(SmiLessThan, IntPtrLessThan, Int32LessThan)
+  SMI_COMPARISON_OP(SmiLessThanOrEqual, IntPtrLessThanOrEqual,
+                    Int32LessThanOrEqual)
+#undef SMI_COMPARISON_OP
 
   V<Word32> RootEqual(V<Object> input, RootIndex root, Isolate* isolate) {
     return __ TaggedEqual(
@@ -2138,7 +2057,7 @@ class TurboshaftAssemblerOpInterface
 #undef DECL_MULTI_REP_UNARY_V
 
   V<Word> WordBinopDeoptOnOverflow(V<Word> left, V<Word> right,
-                                   V<turboshaft::FrameState> frame_state,
+                                   V<EagerFrameState> frame_state,
                                    WordBinopDeoptOnOverflowOp::Kind kind,
                                    WordRepresentation rep,
                                    FeedbackSource feedback,
@@ -2146,16 +2065,16 @@ class TurboshaftAssemblerOpInterface
     return ReduceIfReachableWordBinopDeoptOnOverflow(left, right, frame_state,
                                                      kind, rep, feedback, mode);
   }
-#define DECL_SINGLE_REP_BINOP_DEOPT_OVERFLOW(operation, rep_type)     \
-  OpIndex rep_type##operation##DeoptOnOverflow(                       \
-      ConstOrV<rep_type> left, ConstOrV<rep_type> right,              \
-      V<turboshaft::FrameState> frame_state, FeedbackSource feedback, \
-      CheckForMinusZeroMode mode =                                    \
-          CheckForMinusZeroMode::kDontCheckForMinusZero) {            \
-    return WordBinopDeoptOnOverflow(                                  \
-        resolve(left), resolve(right), frame_state,                   \
-        WordBinopDeoptOnOverflowOp::Kind::k##operation,               \
-        WordRepresentation::rep_type(), feedback, mode);              \
+#define DECL_SINGLE_REP_BINOP_DEOPT_OVERFLOW(operation, rep_type) \
+  OpIndex rep_type##operation##DeoptOnOverflow(                   \
+      ConstOrV<rep_type> left, ConstOrV<rep_type> right,          \
+      V<EagerFrameState> frame_state, FeedbackSource feedback,    \
+      CheckForMinusZeroMode mode =                                \
+          CheckForMinusZeroMode::kDontCheckForMinusZero) {        \
+    return WordBinopDeoptOnOverflow(                              \
+        resolve(left), resolve(right), frame_state,               \
+        WordBinopDeoptOnOverflowOp::Kind::k##operation,           \
+        WordRepresentation::rep_type(), feedback, mode);          \
   }
 
   DECL_SINGLE_REP_BINOP_DEOPT_OVERFLOW(SignedAdd, Word32)
@@ -2200,8 +2119,9 @@ class TurboshaftAssemblerOpInterface
   DECL_TAGGED_BITCAST(WordPtr, HeapObject, kHeapObject)
   DECL_TAGGED_BITCAST(HeapObject, WordPtr, kHeapObject)
 #undef DECL_TAGGED_BITCAST
-  V<Object> BitcastWordPtrToTagged(V<WordPtr> input) {
-    return TaggedBitcast(input, V<WordPtr>::rep, V<Object>::rep,
+  template <typename T = Object>
+  V<T> BitcastWordPtrToTagged(ConstOrV<WordPtr> input) {
+    return TaggedBitcast(resolve(input), V<WordPtr>::rep, V<T>::rep,
                          TaggedBitcastOp::Kind::kAny);
   }
 
@@ -2251,9 +2171,22 @@ class TurboshaftAssemblerOpInterface
                     ObjectIsOp::InputAssumptions::kHeapObject);
   }
 
-  V<Word32> Float64Is(V<Float64> input, NumericKind kind) {
-    return ReduceIfReachableFloat64Is(input, kind);
+  V<Word32> FloatIs(V<Float> input, NumericKind kind, FloatRepresentation rep) {
+    return ReduceIfReachableFloatIs(input, kind, rep);
   }
+
+  V<Word32> Float32IsFinite(V<Float32> input) {
+    return FloatIs(input, NumericKind::kFinite, FloatRepresentation::Float32());
+  }
+
+  V<Word32> Float64Is(V<Float64> input, NumericKind kind) {
+    return FloatIs(input, kind, FloatRepresentation::Float64());
+  }
+
+  V<Word32> Float64IsFinite(V<Float64> input) {
+    return Float64Is(input, NumericKind::kFinite);
+  }
+
   V<Word32> Float64IsNaN(V<Float64> input) {
     return Float64Is(input, NumericKind::kNaN);
   }
@@ -2289,6 +2222,10 @@ class TurboshaftAssemblerOpInterface
     return V<Boolean>::Cast(
         Convert(input, ConvertOp::Kind::kObject, ConvertOp::Kind::kBoolean));
   }
+  V<HeapObject> ConvertToHeapObject(V<Object> input) {
+    return V<HeapObject>::Cast(
+        Convert(input, ConvertOp::Kind::kObject, ConvertOp::Kind::kHeapObject));
+  }
   V<String> ConvertNumberToString(V<Number> input) {
     return V<String>::Cast(
         Convert(input, ConvertOp::Kind::kNumber, ConvertOp::Kind::kString));
@@ -2316,9 +2253,12 @@ class TurboshaftAssemblerOpInterface
             k##input_interpretation,                                     \
         CheckForMinusZeroMode::kDontCheckForMinusZero));                 \
   }
+  CONVERT_PRIMITIVE_TO_OBJECT(ConvertInt32ToHeapNumber, HeapNumber, Word32,
+                              Signed)
   CONVERT_PRIMITIVE_TO_OBJECT(ConvertInt32ToNumber, Number, Word32, Signed)
   CONVERT_PRIMITIVE_TO_OBJECT(ConvertUint32ToNumber, Number, Word32, Unsigned)
   CONVERT_PRIMITIVE_TO_OBJECT(ConvertIntPtrToNumber, Number, WordPtr, Signed)
+  CONVERT_PRIMITIVE_TO_OBJECT(ConvertInt64ToNumber, Number, Word64, Signed)
   CONVERT_PRIMITIVE_TO_OBJECT(ConvertWord32ToBoolean, Boolean, Word32, Signed)
   CONVERT_PRIMITIVE_TO_OBJECT(ConvertCharCodeToString, String, Word32, CharCode)
 #undef CONVERT_PRIMITIVE_TO_OBJECT
@@ -2340,16 +2280,32 @@ class TurboshaftAssemblerOpInterface
         CheckForMinusZeroMode::kCheckForMinusZero));
   }
 
-  V<JSPrimitive> ConvertUntaggedToJSPrimitiveOrDeopt(
-      V<Untagged> input, V<turboshaft::FrameState> frame_state,
-      ConvertUntaggedToJSPrimitiveOrDeoptOp::JSPrimitiveKind kind,
+  V<Smi> ConvertWordToSmiOrDeopt(
+      V<Word> input, V<EagerFrameState> frame_state,
       RegisterRepresentation input_rep,
-      ConvertUntaggedToJSPrimitiveOrDeoptOp::InputInterpretation
-          input_interpretation,
+      ConvertWordToSmiOrDeoptOp::InputInterpretation input_interpretation,
       const FeedbackSource& feedback) {
-    return ReduceIfReachableConvertUntaggedToJSPrimitiveOrDeopt(
-        input, frame_state, kind, input_rep, input_interpretation, feedback);
+    return ReduceIfReachableConvertWordToSmiOrDeopt(
+        input, frame_state, input_rep, input_interpretation, feedback);
   }
+
+#define DEF_CONVERT_WORD_TO_SMI_OR_DEOPT(From, repr, sign)                  \
+  V<Smi> Convert##From##ToSmiOrDeopt(V<repr> input,                         \
+                                     V<EagerFrameState> frame_state,        \
+                                     const FeedbackSource& feedback) {      \
+    return ConvertWordToSmiOrDeopt(                                         \
+        input, frame_state, RegisterRepresentation::repr(),                 \
+        ConvertWordToSmiOrDeoptOp::InputInterpretation::k##sign, feedback); \
+  }
+
+  DEF_CONVERT_WORD_TO_SMI_OR_DEOPT(Int32, Word32, Signed)
+  DEF_CONVERT_WORD_TO_SMI_OR_DEOPT(Uint32, Word32, Unsigned)
+  DEF_CONVERT_WORD_TO_SMI_OR_DEOPT(Int64, Word64, Signed)
+  DEF_CONVERT_WORD_TO_SMI_OR_DEOPT(Uint64, Word64, Unsigned)
+  DEF_CONVERT_WORD_TO_SMI_OR_DEOPT(IntPtr, WordPtr, Signed)
+  DEF_CONVERT_WORD_TO_SMI_OR_DEOPT(UintPtr, WordPtr, Unsigned)
+
+#undef DEF_CONVERT_WORD_TO_SMI_OR_DEOPT
 
   V<Untagged> ConvertJSPrimitiveToUntagged(
       V<JSPrimitive> primitive,
@@ -2366,15 +2322,14 @@ class TurboshaftAssemblerOpInterface
   }
 
   V<Untagged> ConvertJSPrimitiveToUntaggedOrDeopt(
-      V<Object> object, V<turboshaft::FrameState> frame_state,
+      V<Object> object, V<EagerFrameState> frame_state,
       ConvertJSPrimitiveToUntaggedOrDeoptOp::JSPrimitiveKind from_kind,
       ConvertJSPrimitiveToUntaggedOrDeoptOp::UntaggedKind to_kind,
       CheckForMinusZeroMode minus_zero_mode, const FeedbackSource& feedback) {
     return ReduceIfReachableConvertJSPrimitiveToUntaggedOrDeopt(
         object, frame_state, from_kind, to_kind, minus_zero_mode, feedback);
   }
-  V<Word32> CheckedSmiUntag(V<Object> object,
-                            V<turboshaft::FrameState> frame_state,
+  V<Word32> CheckedSmiUntag(V<Object> object, V<EagerFrameState> frame_state,
                             const FeedbackSource& feedback) {
     return V<Word32>::Cast(ConvertJSPrimitiveToUntaggedOrDeopt(
         object, frame_state,
@@ -2403,14 +2358,12 @@ class TurboshaftAssemblerOpInterface
         TruncateJSPrimitiveToUntaggedOp::InputAssumptions::kBigInt));
   }
 
-  V<Word> TruncateJSPrimitiveToUntaggedOrDeopt(
-      V<JSPrimitive> object, V<turboshaft::FrameState> frame_state,
-      TruncateJSPrimitiveToUntaggedOrDeoptOp::UntaggedKind kind,
-      TruncateJSPrimitiveToUntaggedOrDeoptOp::InputRequirement
-          input_requirement,
+  V<Word32> TruncateJSPrimitiveToWord32OrDeopt(
+      V<JSPrimitive> object, V<EagerFrameState> frame_state,
+      TruncateJSPrimitiveToWord32OrDeoptOp::InputRequirement input_requirement,
       const FeedbackSource& feedback) {
-    return ReduceIfReachableTruncateJSPrimitiveToUntaggedOrDeopt(
-        object, frame_state, kind, input_requirement, feedback);
+    return ReduceIfReachableTruncateJSPrimitiveToWord32OrDeopt(
+        object, frame_state, input_requirement, feedback);
   }
 
   V<Object> ConvertJSPrimitiveToObject(V<JSPrimitive> value,
@@ -2444,6 +2397,7 @@ class TurboshaftAssemblerOpInterface
       case WordRepresentation::Word64():
         return Word64Constant(value);
     }
+    UNREACHABLE();
   }
   V<WordPtr> IntPtrConstant(intptr_t value) {
     return UintPtrConstant(static_cast<uintptr_t>(value));
@@ -2489,11 +2443,12 @@ class TurboshaftAssemblerOpInterface
       case FloatRepresentation::Float64():
         return Float64Constant(value);
     }
+    UNREACHABLE();
   }
-  OpIndex NumberConstant(i::Float64 value) {
+  V<Number> NumberConstant(i::Float64 value) {
     return ReduceIfReachableConstant(ConstantOp::Kind::kNumber, value);
   }
-  OpIndex NumberConstant(double value) {
+  V<Number> NumberConstant(double value) {
     // Passing the NaN Hole as input is allowed, but there is no guarantee that
     // it will remain a hole (it will remain NaN though).
     if (std::isnan(value)) {
@@ -2578,8 +2533,13 @@ class TurboshaftAssemblerOpInterface
         ConstantOp::Kind::kRelocatableWasmIndirectCallTarget, function_index);
   }
 
+  V<WordPtr> RelocatableWasmCodePointer() {
+    return ReduceIfReachableConstant(
+        ConstantOp::Kind::kRelocatableWasmCodePointer, uint64_t{0});
+  }
+
   V<Context> NoContextConstant() {
-    return V<Context>::Cast(TagSmi(Context::kNoContext));
+    return V<Context>::Cast(SmiConstant(Smi::FromInt(Context::kNoContext)));
   }
 
   // TODO(nicohartmann@): Might want to get rid of the isolate when supporting
@@ -2673,15 +2633,15 @@ class TurboshaftAssemblerOpInterface
       return TruncateWord64ToWord32(input);
     } else {
       DCHECK_EQ(WordPtr::bits, Word32::bits);
-      return V<Word32>::Cast(resolve(input));
+      return V<Word32>::CastIfNeeded(resolve(input));
     }
   }
-  V<WordPtr> ChangeInt32ToIntPtr(V<Word32> input) {
+  V<WordPtr> ChangeInt32ToIntPtr(ConstOrV<Word32> input) {
     if constexpr (Is64()) {
       return ChangeInt32ToInt64(input);
     } else {
       DCHECK_EQ(WordPtr::bits, Word32::bits);
-      return V<WordPtr>::Cast(input);
+      return V<WordPtr>::CastIfNeeded(resolve(input));
     }
   }
   V<WordPtr> ChangeUint32ToUintPtr(V<Word32> input) {
@@ -2689,14 +2649,14 @@ class TurboshaftAssemblerOpInterface
       return ChangeUint32ToUint64(input);
     } else {
       DCHECK_EQ(WordPtr::bits, Word32::bits);
-      return V<WordPtr>::Cast(input);
+      return V<WordPtr>::CastIfNeeded(input);
     }
   }
 
   V<Word64> ChangeIntPtrToInt64(V<WordPtr> input) {
     if constexpr (Is64()) {
       DCHECK_EQ(WordPtr::bits, Word64::bits);
-      return V<Word64>::Cast(input);
+      return V<Word64>::CastIfNeeded(input);
     } else {
       return ChangeInt32ToInt64(input);
     }
@@ -2705,10 +2665,20 @@ class TurboshaftAssemblerOpInterface
   V<Word64> ChangeUintPtrToUint64(V<WordPtr> input) {
     if constexpr (Is64()) {
       DCHECK_EQ(WordPtr::bits, Word64::bits);
-      return V<Word64>::Cast(input);
+      return V<Word64>::CastIfNeeded(input);
     } else {
       return ChangeUint32ToUint64(input);
     }
+  }
+
+  V<Word64> ChangeShiftedInt53ToInt64(V<Word64> input) {
+    DCHECK(Is64());
+    return Word64ShiftRightArithmetic(input, 11);
+  }
+
+  V<Word64> TruncateInt64ToShiftedInt53(V<Word64> input) {
+    DCHECK(Is64());
+    return Word64ShiftLeft(input, 11);
   }
 
   V<Word32> IsSmi(V<Object> object) {
@@ -2720,6 +2690,8 @@ class TurboshaftAssemblerOpInterface
           WordPtrBitwiseAnd(V<WordPtr>::Cast(object), kSmiTagMask), kSmiTag);
     }
   }
+
+  V<Word32> IsNotSmi(V<Object> object) { return Word32Equal(IsSmi(object), 0); }
 
 #define DECL_SIGNED_FLOAT_TRUNCATE(FloatBits, ResultBits)                    \
   DECL_CHANGE_V(                                                             \
@@ -2775,8 +2747,7 @@ class TurboshaftAssemblerOpInterface
 #undef DECL_CHANGE_V
 #undef DECL_TRY_CHANGE_V
 
-  V<Untagged> ChangeOrDeopt(V<Untagged> input,
-                            V<turboshaft::FrameState> frame_state,
+  V<Untagged> ChangeOrDeopt(V<Untagged> input, V<EagerFrameState> frame_state,
                             ChangeOrDeoptOp::Kind kind,
                             CheckForMinusZeroMode minus_zero_mode,
                             const FeedbackSource& feedback) {
@@ -2785,7 +2756,7 @@ class TurboshaftAssemblerOpInterface
   }
 
   V<Word32> ChangeFloat64ToInt32OrDeopt(V<Float64> input,
-                                        V<turboshaft::FrameState> frame_state,
+                                        V<EagerFrameState> frame_state,
                                         CheckForMinusZeroMode minus_zero_mode,
                                         const FeedbackSource& feedback) {
     return V<Word32>::Cast(ChangeOrDeopt(input, frame_state,
@@ -2793,7 +2764,7 @@ class TurboshaftAssemblerOpInterface
                                          minus_zero_mode, feedback));
   }
   V<Word32> ChangeFloat64ToUint32OrDeopt(V<Float64> input,
-                                         V<turboshaft::FrameState> frame_state,
+                                         V<EagerFrameState> frame_state,
                                          CheckForMinusZeroMode minus_zero_mode,
                                          const FeedbackSource& feedback) {
     return V<Word32>::Cast(ChangeOrDeopt(
@@ -2801,7 +2772,7 @@ class TurboshaftAssemblerOpInterface
         minus_zero_mode, feedback));
   }
   V<Word64> ChangeFloat64ToAdditiveSafeIntegerOrDeopt(
-      V<Float64> input, V<turboshaft::FrameState> frame_state,
+      V<Float64> input, V<EagerFrameState> frame_state,
       CheckForMinusZeroMode minus_zero_mode, const FeedbackSource& feedback) {
     return V<Word64>::Cast(
         ChangeOrDeopt(input, frame_state,
@@ -2809,12 +2780,20 @@ class TurboshaftAssemblerOpInterface
                       minus_zero_mode, feedback));
   }
   V<Word64> ChangeFloat64ToInt64OrDeopt(V<Float64> input,
-                                        V<turboshaft::FrameState> frame_state,
+                                        V<EagerFrameState> frame_state,
                                         CheckForMinusZeroMode minus_zero_mode,
                                         const FeedbackSource& feedback) {
     return V<Word64>::Cast(ChangeOrDeopt(input, frame_state,
                                          ChangeOrDeoptOp::Kind::kFloat64ToInt64,
                                          minus_zero_mode, feedback));
+  }
+  V<Word64> ChangeFloat64ToUint64OrDeopt(V<Float64> input,
+                                         V<EagerFrameState> frame_state,
+                                         CheckForMinusZeroMode minus_zero_mode,
+                                         const FeedbackSource& feedback) {
+    return V<Word64>::Cast(ChangeOrDeopt(
+        input, frame_state, ChangeOrDeoptOp::Kind::kFloat64ToUint64,
+        minus_zero_mode, feedback));
   }
 
   V<Smi> TagSmi(ConstOrV<Word32> input) {
@@ -2916,6 +2895,12 @@ class TurboshaftAssemblerOpInterface
     return ReduceIfReachableMemoryBarrier(memory_order);
   }
 
+#ifdef V8_ENABLE_SANDBOX_HARDWARE_SUPPORT
+  OpIndex SwitchSandboxMode(CodeSandboxingMode sandbox_mode) {
+    return ReduceIfReachableSwitchSandboxMode(sandbox_mode);
+  }
+#endif  // V8_ENABLE_SANDBOX_HARDWARE_SUPPORT
+
   OpIndex Pause() { return ReduceIfReachablePause(); }
 
   OpIndex Load(OpIndex base, OptionalOpIndex index, LoadOp::Kind kind,
@@ -2971,50 +2956,38 @@ class TurboshaftAssemblerOpInterface
   }
 
   // Load a trusted (indirect) pointer. Returns Smi or ExposedTrustedObject.
-  V<Object> LoadTrustedPointerField(V<HeapObject> base, OptionalV<Word32> index,
-                                    LoadOp::Kind kind, IndirectPointerTag tag,
-                                    int offset = 0) {
+  V<Object> LoadTrustedPointer(V<HeapObject> base, LoadOp::Kind kind,
+                               TrustedPointerTagRange tag_range, int offset) {
 #if V8_ENABLE_SANDBOX
     static_assert(COMPRESS_POINTERS_BOOL);
-    V<Word32> handle =
-        Load(base, index, kind, MemoryRepresentation::Uint32(), offset);
-    V<Word32> table_index =
-        Word32ShiftRightLogical(handle, kTrustedPointerHandleShift);
-    V<Word64> table_offset = __ ChangeUint32ToUint64(
-        Word32ShiftLeft(table_index, kTrustedPointerTableEntrySizeLog2));
+    V<WordPtr> table_address =
+        IsolateField(IsolateFieldId::kTrustedPointerTable);
     V<WordPtr> table =
-        Load(LoadRootRegister(), LoadOp::Kind::RawAligned().Immutable(),
+        Load(table_address, LoadOp::Kind::RawAligned().Immutable(),
              MemoryRepresentation::UintPtr(),
-             IsolateData::trusted_pointer_table_offset() +
-                 Internals::kTrustedPointerTableBasePointerOffset);
-    V<WordPtr> decoded_ptr =
-        Load(table, table_offset, LoadOp::Kind::RawAligned(),
-             MemoryRepresentation::UintPtr());
-
-    // Untag the pointer and remove the marking bit in one operation.
-    decoded_ptr =
-        __ Word64BitwiseAnd(decoded_ptr, ~(tag | kTrustedPointerTableMarkBit));
-
-    // Bitcast to tagged to this gets scanned by the GC properly.
-    return BitcastWordPtrToTagged(decoded_ptr);
+             Internals::kExternalEntityTableBasePointerOffset);
+    return LoadTrustedPointer(base, table, kind, tag_range, offset);
 #else
-    return Load(base, index, kind, MemoryRepresentation::TaggedPointer(),
-                offset);
+    return Load(base, kind, MemoryRepresentation::TaggedPointer(), offset);
 #endif  // V8_ENABLE_SANDBOX
   }
 
-  // Load a trusted (indirect) pointer. Returns Smi or ExposedTrustedObject.
-  V<Object> LoadTrustedPointerField(V<HeapObject> base, LoadOp::Kind kind,
-                                    IndirectPointerTag tag, int offset = 0) {
-    return LoadTrustedPointerField(base, OpIndex::Invalid(), kind, tag, offset);
+#if V8_ENABLE_SANDBOX
+  V<Object> LoadTrustedPointer(V<HeapObject> base, V<WordPtr> table,
+                               LoadOp::Kind kind,
+                               TrustedPointerTagRange tag_range,
+                               int32_t offset) {
+    return ReduceIfReachableLoadTrustedPointer(base, table, kind, tag_range,
+                                               offset);
   }
+#endif
 
   V<WordPtr> LoadExternalPointerFromObject(V<Object> object, int offset,
                                            ExternalPointerTag tag) {
 #ifdef V8_ENABLE_SANDBOX
     V<Word32> handle = __ Load(object, LoadOp::Kind::TaggedBase(),
                                MemoryRepresentation::Uint32(), offset);
-    return __ DecodeExternalPointer(handle, tag);
+    return __ LoadExternalPointer(handle, tag);
 #else
     return __ Load(object, LoadOp::Kind::TaggedBase(),
                    MemoryRepresentation::UintPtr(), offset);
@@ -3060,6 +3033,20 @@ class TurboshaftAssemblerOpInterface
         ProtectedFixedArray::OffsetOfElementAt(index));
   }
 
+  V<Object> LoadTrustedFixedArrayElement(V<TrustedFixedArray> array,
+                                         V<WordPtr> index) {
+    return Load(array, index, LoadOp::Kind::TaggedBase(),
+                MemoryRepresentation::AnyTagged(),
+                TrustedFixedArray::OffsetOfElementAt(0), kTaggedSizeLog2);
+  }
+
+  V<Object> LoadTrustedFixedArrayElement(V<TrustedFixedArray> array,
+                                         int index) {
+    return Load(array, LoadOp::Kind::TaggedBase(),
+                MemoryRepresentation::AnyTagged(),
+                TrustedFixedArray::OffsetOfElementAt(index));
+  }
+
   V<Word32> DecodeWord32(V<Word32> word32, uint32_t shift, uint32_t mask) {
     DCHECK_EQ((mask >> shift) << shift, mask);
     if ((std::numeric_limits<uint32_t>::max() >> shift) ==
@@ -3076,25 +3063,85 @@ class TurboshaftAssemblerOpInterface
     return DecodeWord32(word32, BitField::kShift, BitField::kMask);
   }
 
+  V<Word32> IsSetWord32(V<Word32> word32, uint32_t mask) {
+    return Word32Equal(Word32Equal(Word32BitwiseAnd(word32, mask), 0), 0);
+  }
+
+  template <typename BitField>
+  V<Word32> IsSetWord32(V<Word32> word) {
+    return IsSetWord32(word, BitField::kMask);
+  }
+
+  V<Word32> IsNotSetWord32(V<Word32> word32, uint32_t mask) {
+    return Word32Equal(Word32BitwiseAnd(word32, mask), 0);
+  }
+
+  template <typename BitField>
+  V<Word32> IsNotSetWord32(V<Word32> word) {
+    return IsNotSetWord32(word, BitField::kMask);
+  }
+
+  V<Word32> IsSetWordPtr(V<WordPtr> word, uintptr_t mask) {
+    return Word32Equal(WordPtrEqual(WordPtrBitwiseAnd(word, mask), 0), 0);
+  }
+
+  template <typename BitField>
+  V<Word32> IsSetWordPtr(V<WordPtr> word) {
+    return IsSetWordPtr(word, BitField::kMask);
+  }
+
+  V<Word32> IsSetSmi(V<Smi> smi, int untagged_mask) {
+    uintptr_t mask = base::bit_cast<uintptr_t>(Smi::FromInt(untagged_mask));
+    return IsSetWordPtr(BitcastTaggedToWordPtrForTagAndSmiBits(smi), mask);
+  }
+
+  template <typename BitField>
+  V<Word32> IsSetSmi(V<Smi> smi) {
+    return IsSetSmi(smi, BitField::kMask);
+  }
+
+  void Store(
+      OpIndex base, OptionalOpIndex index, OpIndex value, StoreOp::Kind kind,
+      MemoryRepresentation stored_rep, WriteBarrierKind write_barrier,
+      std::optional<AtomicMemoryOrder> memory_order, int32_t offset = 0,
+      uint8_t element_size_log2 = 0,
+      bool maybe_initializing_or_transitioning = false,
+      TrustedPointerTag maybe_trusted_pointer_tag = kTrustedPointerNullTag) {
+    DCHECK_EQ(kind.is_atomic, memory_order.has_value());
+    ReduceIfReachableStore(base, index, value, kind, stored_rep, write_barrier,
+                           memory_order, offset, element_size_log2,
+                           maybe_initializing_or_transitioning,
+                           maybe_trusted_pointer_tag);
+  }
   void Store(
       OpIndex base, OptionalOpIndex index, OpIndex value, StoreOp::Kind kind,
       MemoryRepresentation stored_rep, WriteBarrierKind write_barrier,
       int32_t offset = 0, uint8_t element_size_log2 = 0,
       bool maybe_initializing_or_transitioning = false,
-      IndirectPointerTag maybe_indirect_pointer_tag = kIndirectPointerNullTag) {
-    ReduceIfReachableStore(base, index, value, kind, stored_rep, write_barrier,
-                           offset, element_size_log2,
-                           maybe_initializing_or_transitioning,
-                           maybe_indirect_pointer_tag);
+      TrustedPointerTag maybe_trusted_pointer_tag = kTrustedPointerNullTag) {
+    Store(base, index, value, kind, stored_rep, write_barrier, std::nullopt,
+          offset, element_size_log2, maybe_initializing_or_transitioning,
+          maybe_trusted_pointer_tag);
   }
   void Store(
       OpIndex base, OpIndex value, StoreOp::Kind kind,
       MemoryRepresentation stored_rep, WriteBarrierKind write_barrier,
       int32_t offset = 0, bool maybe_initializing_or_transitioning = false,
-      IndirectPointerTag maybe_indirect_pointer_tag = kIndirectPointerNullTag) {
+      TrustedPointerTag maybe_trusted_pointer_tag = kTrustedPointerNullTag) {
     Store(base, OpIndex::Invalid(), value, kind, stored_rep, write_barrier,
           offset, 0, maybe_initializing_or_transitioning,
-          maybe_indirect_pointer_tag);
+          maybe_trusted_pointer_tag);
+  }
+  void Store(
+      OpIndex base, OpIndex value, StoreOp::Kind kind,
+      MemoryRepresentation stored_rep, WriteBarrierKind write_barrier,
+      std::optional<AtomicMemoryOrder> memory_order, int32_t offset = 0,
+      uint8_t element_size_log2 = 0,
+      bool maybe_initializing_or_transitioning = false,
+      TrustedPointerTag maybe_trusted_pointer_tag = kTrustedPointerNullTag) {
+    Store(base, OpIndex::Invalid(), value, kind, stored_rep, write_barrier,
+          memory_order, offset, 0, maybe_initializing_or_transitioning,
+          maybe_trusted_pointer_tag);
   }
 
   template <typename T>
@@ -3160,17 +3207,18 @@ class TurboshaftAssemblerOpInterface
     if (access.is_immutable) {
       kind = kind.Immutable();
     }
+    if (access.shared_base) kind = kind.SharedBase();
     V<Rep> value = Load(object, kind, rep, access.offset);
 #ifdef V8_ENABLE_SANDBOX
     if (is_sandboxed_external) {
-      value = V<Rep>::Cast(DecodeExternalPointer(V<Word32>::Cast(value),
-                                                 access.external_pointer_tag));
+      value = V<Rep>::CastIfNeeded(LoadExternalPointer(
+          V<Word32>::CastIfNeeded(value), access.external_pointer_tag));
     }
     if (access.is_bounded_size_access) {
       DCHECK(!is_sandboxed_external);
-      value = V<Rep>::Cast(ShiftRightLogical(V<WordPtr>::Cast(value),
-                                             kBoundedSizeShift,
-                                             WordRepresentation::WordPtr()));
+      value = V<Rep>::CastIfNeeded(
+          ShiftRightLogical(V<WordPtr>::CastIfNeeded(value), kBoundedSizeShift,
+                            WordRepresentation::WordPtr()));
     }
 #endif  // V8_ENABLE_SANDBOX
     return value;
@@ -3178,8 +3226,16 @@ class TurboshaftAssemblerOpInterface
 
   // Helpers to read the most common fields.
   // TODO(nicohartmann@): Strengthen this to `V<HeapObject>`.
-  V<Map> LoadMapField(V<Object> object) {
-    return LoadField<Map>(object, AccessBuilder::ForMap());
+  V<Map> LoadMapField(V<Object> object,
+                      SharedFlag shared_base = SharedFlag{false}) {
+    return LoadField<Map>(object,
+                          AccessBuilder::ForMap(kMapWriteBarrier, shared_base));
+  }
+
+  V<Map> LoadImmutableMapField(V<HeapObject> object) {
+    FieldAccessTS<Object, Map> access = AccessBuilderTS::ForMap();
+    access.is_immutable = true;
+    return LoadField<Map>(object, access);
   }
 
   V<Word32> LoadInstanceTypeField(V<Map> map) {
@@ -3192,9 +3248,10 @@ class TurboshaftAssemblerOpInterface
     return DecodeWord32<Map::Bits2::ElementsKindBits>(bit_field2);
   }
 
-  V<Word32> HasInstanceType(V<Object> object, InstanceType instance_type) {
-    return Word32Equal(LoadInstanceTypeField(LoadMapField(object)),
-                       Word32Constant(instance_type));
+  V<Word32> HasInstanceType(V<Object> object, InstanceType instance_type,
+                            SharedFlag shared_base) {
+    return Word32Equal(LoadInstanceTypeField(LoadMapField(object, shared_base)),
+                       instance_type);
   }
 
   V<Float64> LoadHeapNumberValue(V<HeapNumber> heap_number) {
@@ -3268,11 +3325,14 @@ class TurboshaftAssemblerOpInterface
           maybe_initializing_or_transitioning);
   }
 
-  void StoreFixedArrayElement(V<FixedArray> array, int index, V<Object> value,
-                              compiler::WriteBarrierKind write_barrier) {
+  void StoreFixedArrayElement(
+      V<FixedArray> array, int index, V<Object> value,
+      compiler::WriteBarrierKind write_barrier,
+      bool maybe_initializing_or_transitioning = false) {
     Store(array, value, LoadOp::Kind::TaggedBase(),
           MemoryRepresentation::AnyTagged(), write_barrier,
-          FixedArray::OffsetOfElementAt(index));
+          FixedArray::OffsetOfElementAt(index),
+          maybe_initializing_or_transitioning);
   }
 
   void StoreFixedArrayElement(V<FixedArray> array, V<WordPtr> index,
@@ -3288,7 +3348,7 @@ class TurboshaftAssemblerOpInterface
                   ElementsKindToShiftSize(HOLEY_DOUBLE_ELEMENTS));
     Store(array, index, value, LoadOp::Kind::TaggedBase(),
           MemoryRepresentation::Float64(), WriteBarrierKind::kNoWriteBarrier,
-          sizeof(FixedDoubleArray::Header),
+          OFFSET_OF_DATA_START(FixedDoubleArray),
           ElementsKindToShiftSize(PACKED_DOUBLE_ELEMENTS));
   }
 
@@ -3325,15 +3385,19 @@ class TurboshaftAssemblerOpInterface
     return StoreElement(object, access, index, value, true);
   }
   template <typename Base>
-  void StoreNonArrayBufferElement(V<Base> object, const ElementAccess& access,
-                                  V<WordPtr> index, V<Any> value) {
-    return StoreElement(object, access, index, value, false);
+  void StoreNonArrayBufferElement(
+      V<Base> object, const ElementAccess& access, V<WordPtr> index,
+      V<Any> value, bool maybe_initializing_or_transitioning = false) {
+    return StoreElement(object, access, index, value, /*is_array_buffer*/ false,
+                        maybe_initializing_or_transitioning);
   }
 
   template <typename Class, typename T>
   void StoreElement(V<Class> object, const ElementAccessTS<Class, T>& access,
-                    ConstOrV<WordPtr> index, V<T> value) {
-    StoreElement(object, access, index, value, access.is_array_buffer_load);
+                    ConstOrV<WordPtr> index, V<T> value,
+                    bool maybe_initializing_or_transitioning = false) {
+    StoreElement(object, access, index, value, access.is_array_buffer_load,
+                 maybe_initializing_or_transitioning);
   }
 
   template <typename Class, typename T>
@@ -3341,7 +3405,8 @@ class TurboshaftAssemblerOpInterface
                          const ElementAccessTS<Class, T>& access,
                          ConstOrV<WordPtr> index, V<T> value) {
     StoreElement(object.object(), access, index, value,
-                 access.is_array_buffer_load);
+                 access.is_array_buffer_load,
+                 /*maybe_initializing_or_transitioning*/ true);
   }
 
   // TODO(nicohartmann): Remove `InitializeArrayBufferElement` once fully
@@ -3352,13 +3417,14 @@ class TurboshaftAssemblerOpInterface
                                     V<WordPtr> index, V<Any> value) {
     StoreArrayBufferElement(object.object(), access, index, value);
   }
-  // TODO(nicohartmann): Remove `InitializeNoneArrayBufferElement` once fully
+  // TODO(nicohartmann): Remove `InitializeNonArrayBufferElement` once fully
   // transitioned to `ElementAccess`.
   template <typename Base>
   void InitializeNonArrayBufferElement(Uninitialized<Base>& object,
                                        const ElementAccess& access,
                                        V<WordPtr> index, V<Any> value) {
-    StoreNonArrayBufferElement(object.object(), access, index, value);
+    StoreNonArrayBufferElement(object.object(), access, index, value,
+                               /*maybe_initializing_or_transitioning*/ true);
   }
 
 #if V8_STATIC_ROOTS_BOOL
@@ -3369,16 +3435,17 @@ class TurboshaftAssemblerOpInterface
   V<Word32> IsStringMap(V<HeapObject> obj) {
     return __ Uint32LessThanOrEqual(
         __ TruncateWordPtrToWord32(__ BitcastHeapObjectToWordPtr(obj)),
-        __ Word32Constant(InstanceTypeChecker::kStringMapUpperBound));
+        InstanceTypeChecker::kStringMapUpperBound);
   }
 #endif  // V8_STATIC_ROOTS_BOOL
 
-  V<Word32> ArrayBufferIsDetached(V<JSArrayBufferView> object) {
+  V<Word32> ArrayBufferNotValid(V<JSArrayBufferView> object,
+                                TypedArrayAccessMode mode) {
     V<HeapObject> buffer = __ template LoadField<HeapObject>(
         object, compiler::AccessBuilder::ForJSArrayBufferViewBuffer());
     V<Word32> bitfield = __ template LoadField<Word32>(
         buffer, compiler::AccessBuilder::ForJSArrayBufferBitField());
-    return __ Word32BitwiseAnd(bitfield, JSArrayBuffer::WasDetachedBit::kMask);
+    return __ Word32BitwiseAnd(bitfield, JSArrayBuffer::NotValidMask(mode));
   }
 
   template <typename T = HeapObject>
@@ -3409,9 +3476,11 @@ class TurboshaftAssemblerOpInterface
     return __ FinishInitialization(std::move(result));
   }
 
-  V<WordPtr> DecodeExternalPointer(V<Word32> handle, ExternalPointerTag tag) {
-    return ReduceIfReachableDecodeExternalPointer(handle, tag);
+#if V8_ENABLE_SANDBOX
+  V<WordPtr> LoadExternalPointer(V<Word32> handle, ExternalPointerTag tag) {
+    return ReduceIfReachableLoadExternalPointer(handle, tag);
   }
+#endif
 
 #if V8_ENABLE_WEBASSEMBLY
   void WasmStackCheck(WasmStackCheckOp::Kind kind) {
@@ -3428,18 +3497,21 @@ class TurboshaftAssemblerOpInterface
   }
 #endif
 
-  void JSStackCheck(V<Context> context,
-                    OptionalV<turboshaft::FrameState> frame_state,
+  void JSStackCheck(V<Context> context, OptionalV<LazyFrameState> frame_state,
                     JSStackCheckOp::Kind kind) {
+    if (V8_UNLIKELY(v8_flags.disable_loop_stack_checks &&
+                    kind == JSStackCheckOp::Kind::kLoop)) {
+      return;
+    }
     ReduceIfReachableJSStackCheck(context, frame_state, kind);
   }
 
-  void JSLoopStackCheck(V<Context> context,
-                        V<turboshaft::FrameState> frame_state) {
+  void JSLoopStackCheck(V<Context> context, V<LazyFrameState> frame_state) {
+    if (V8_UNLIKELY(v8_flags.disable_loop_stack_checks)) return;
     JSStackCheck(context, frame_state, JSStackCheckOp::Kind::kLoop);
   }
   void JSFunctionEntryStackCheck(V<Context> context,
-                                 V<turboshaft::FrameState> frame_state) {
+                                 V<LazyFrameState> frame_state) {
     JSStackCheck(context, frame_state, JSStackCheckOp::Kind::kFunctionEntry);
   }
 
@@ -3500,12 +3572,14 @@ class TurboshaftAssemblerOpInterface
                   implem);
   }
 
+  // Using Word32Select/Word64Select/Float64Select/Float64Select lowers to a
+  // CMove if possible and a Branch otherwise.
 #define DEF_SELECT(Rep)                                                  \
   V<Rep> Rep##Select(ConstOrV<Word32> cond, ConstOrV<Rep> vtrue,         \
                      ConstOrV<Rep> vfalse) {                             \
     return Select<Rep>(resolve(cond), resolve(vtrue), resolve(vfalse),   \
                        RegisterRepresentation::Rep(), BranchHint::kNone, \
-                       SelectOp::Implementation::kCMove);                \
+                       SelectOp::Implementation::kAny);                  \
   }
   DEF_SELECT(Word32)
   DEF_SELECT(Word64)
@@ -3514,13 +3588,29 @@ class TurboshaftAssemblerOpInterface
   DEF_SELECT(Float64)
 #undef DEF_SELECT
 
+  // CMove always lowers to a conditional move and crashes if the target
+  // architecture doesn't support it.
+#define DEF_CMOVE(Rep, rep)                                              \
+  V<Rep> Rep##CMove(ConstOrV<Word32> cond, ConstOrV<Rep> vtrue,          \
+                    ConstOrV<Rep> vfalse) {                              \
+    DCHECK(SupportedOperations::rep##_select());                         \
+    return Select<Rep>(resolve(cond), resolve(vtrue), resolve(vfalse),   \
+                       RegisterRepresentation::Rep(), BranchHint::kNone, \
+                       SelectOp::Implementation::kForceCMove);           \
+  }
+  DEF_CMOVE(Word32, word32)
+  DEF_CMOVE(Word64, word64)
+  DEF_CMOVE(Float32, float32)
+  DEF_CMOVE(Float64, float64)
+#undef DEF_CMOVE
+
   template <typename T, typename U>
   V<std::common_type_t<T, U>> Conditional(ConstOrV<Word32> cond, V<T> vtrue,
                                           V<U> vfalse,
                                           BranchHint hint = BranchHint::kNone) {
     return Select(resolve(cond), vtrue, vfalse,
                   V<std::common_type_t<T, U>>::rep, hint,
-                  SelectOp::Implementation::kBranch);
+                  SelectOp::Implementation::kForceBranch);
   }
   void Switch(V<Word32> input, base::Vector<SwitchOp::Case> cases,
               Block* default_case,
@@ -3556,16 +3646,15 @@ class TurboshaftAssemblerOpInterface
     return Parameter(index, V<T>::rep, debug_name);
   }
   V<Object> OsrValue(int index) { return ReduceIfReachableOsrValue(index); }
-  void Return(V<Word32> pop_count, base::Vector<const OpIndex> return_values,
-              bool spill_caller_frame_slots = false) {
-    ReduceIfReachableReturn(pop_count, return_values, spill_caller_frame_slots);
+  void Return(V<Word32> pop_count, base::Vector<const OpIndex> return_values) {
+    ReduceIfReachableReturn(pop_count, return_values);
   }
   void Return(OpIndex result) {
     Return(Word32Constant(0), base::VectorOf({result}));
   }
 
   template <typename R = AnyOrNone>
-  V<R> Call(V<CallTarget> callee, OptionalV<turboshaft::FrameState> frame_state,
+  V<R> Call(V<CallTarget> callee, OptionalV<LazyFrameState> frame_state,
             base::Vector<const OpIndex> arguments,
             const TSCallDescriptor* descriptor,
             OpEffects effects = OpEffects().CanCallAnything()) {
@@ -3576,7 +3665,7 @@ class TurboshaftAssemblerOpInterface
   V<R> Call(V<CallTarget> callee, std::initializer_list<OpIndex> arguments,
             const TSCallDescriptor* descriptor,
             OpEffects effects = OpEffects().CanCallAnything()) {
-    return Call<R>(callee, OptionalV<turboshaft::FrameState>::Nullopt(),
+    return Call<R>(callee, OptionalV<LazyFrameState>::Nullopt(),
                    base::VectorOf(arguments), descriptor, effects);
   }
 
@@ -3584,7 +3673,7 @@ class TurboshaftAssemblerOpInterface
   detail::index_type_for_t<typename Descriptor::results_t> CallBuiltin(
       Isolate* isolate, FrameStateForCall frame_state, V<Context> context,
       const typename Descriptor::arguments_t& args,
-      LazyDeoptOnThrow lazy_deopt_on_throw = LazyDeoptOnThrow::kNo)
+      LazyDeoptOnThrow lazy_deopt_on_throw = LazyDeoptOnThrow{false})
     requires(Descriptor::kNeedsFrameState && Descriptor::kNeedsContext)
   {
     using result_t = detail::index_type_for_t<typename Descriptor::results_t>;
@@ -3630,8 +3719,8 @@ class TurboshaftAssemblerOpInterface
         },
         args);
     return result_t::Cast(CallBuiltinImpl(
-        isolate, Descriptor::kFunction,
-        OptionalV<turboshaft::FrameState>::Nullopt(), base::VectorOf(arguments),
+        isolate, Descriptor::kFunction, OptionalV<LazyFrameState>::Nullopt(),
+        base::VectorOf(arguments),
         Descriptor::Create(StubCallMode::kCallCodeObject,
                            Asm().output_graph().graph_zone()),
         Descriptor::kEffects));
@@ -3640,7 +3729,7 @@ class TurboshaftAssemblerOpInterface
   detail::index_type_for_t<typename Descriptor::results_t> CallBuiltin(
       Isolate* isolate, FrameStateForCall frame_state,
       const typename Descriptor::arguments_t& args,
-      LazyDeoptOnThrow lazy_deopt_on_throw = LazyDeoptOnThrow::kNo)
+      LazyDeoptOnThrow lazy_deopt_on_throw = LazyDeoptOnThrow{false})
     requires(Descriptor::kNeedsFrameState && !Descriptor::kNeedsContext)
   {
     using result_t = detail::index_type_for_t<typename Descriptor::results_t>;
@@ -3682,8 +3771,8 @@ class TurboshaftAssemblerOpInterface
         },
         args);
     return result_t::Cast(CallBuiltinImpl(
-        isolate, Descriptor::kFunction,
-        OptionalV<turboshaft::FrameState>::Nullopt(), base::VectorOf(arguments),
+        isolate, Descriptor::kFunction, OptionalV<LazyFrameState>::Nullopt(),
+        base::VectorOf(arguments),
         Descriptor::Create(StubCallMode::kCallCodeObject,
                            Asm().output_graph().graph_zone()),
         Descriptor::kEffects));
@@ -3711,7 +3800,7 @@ class TurboshaftAssemblerOpInterface
     V<WordPtr> call_target =
         RelocatableWasmBuiltinCallTarget(Descriptor::kFunction);
     return result_t::Cast(
-        Call(call_target, OptionalV<turboshaft::FrameState>::Nullopt(),
+        Call(call_target, OptionalV<LazyFrameState>::Nullopt(),
              base::VectorOf(arguments),
              Descriptor::Create(StubCallMode::kCallWasmRuntimeStub,
                                 Asm().output_graph().graph_zone()),
@@ -3740,11 +3829,36 @@ class TurboshaftAssemblerOpInterface
     V<WordPtr> call_target =
         RelocatableWasmBuiltinCallTarget(Descriptor::kFunction);
     return result_t::Cast(
-        Call(call_target, OptionalV<turboshaft::FrameState>::Nullopt(),
+        Call(call_target, OptionalV<LazyFrameState>::Nullopt(),
              base::VectorOf(arguments),
              Descriptor::Create(StubCallMode::kCallWasmRuntimeStub,
                                 Asm().output_graph().graph_zone()),
              Descriptor::kEffects));
+  }
+
+  // Abstracts over calling a builtin from Wasm code. In the Wasm pipeline, it
+  // calls through the Wasm jump table (since builtins may be too far away for a
+  // relative branch on arm64, for example). In the JS pipeline (when inlining
+  // Wasm-into-JS), there is no Wasm jump table, so it dispatches to
+  // CallBuiltin, which emits a direct call to the builtin's code object loaded
+  // as a heap constant.
+  template <typename Desc>
+  detail::index_type_for_t<typename Desc::returns_t> CallWasmBuiltin(
+      const typename Desc::Arguments& args) {
+    static_assert(!Desc::kNeedsContext,
+                  "Wasm builtins cannot require a context");
+    static_assert(!Desc::kCanTriggerLazyDeopt,
+                  "Wasm builtins cannot trigger lazy deoptimization");
+    const bool is_wasm_in_js_inlining = !Asm().data()->is_wasm();
+    if (is_wasm_in_js_inlining) {
+      // We are in the JS pipeline. Wasm nodes are compiled within the JS
+      // compiler, so there is no Wasm jump table. We use regular builtin
+      // calls instead.
+      return CallBuiltin<Desc>(args);
+    } else {
+      // Wasm pipeline: go through the jump table.
+      return WasmCallBuiltinThroughJumptable<Desc>(args);
+    }
   }
 
 #endif  // V8_ENABLE_WEBASSEMBLY
@@ -3761,7 +3875,7 @@ class TurboshaftAssemblerOpInterface
     Isolate* isolate = Asm().data()->isolate();
     DCHECK_NOT_NULL(isolate);
     return result_t::Cast(CallBuiltinImpl(
-        isolate, Desc::kFunction, OptionalV<turboshaft::FrameState>::Nullopt(),
+        isolate, Desc::kFunction, OptionalV<LazyFrameState>::Nullopt(),
         base::VectorOf(arguments),
         Desc::Create(StubCallMode::kCallCodeObject,
                      Asm().output_graph().graph_zone()),
@@ -3782,7 +3896,7 @@ class TurboshaftAssemblerOpInterface
     Isolate* isolate = Asm().data()->isolate();
     DCHECK_NOT_NULL(isolate);
     return result_t::Cast(CallBuiltinImpl(
-        isolate, Desc::kFunction, OptionalV<turboshaft::FrameState>::Nullopt(),
+        isolate, Desc::kFunction, OptionalV<LazyFrameState>::Nullopt(),
         base::VectorOf(arguments),
         Desc::Create(StubCallMode::kCallCodeObject,
                      Asm().output_graph().graph_zone()),
@@ -3792,9 +3906,8 @@ class TurboshaftAssemblerOpInterface
   template <typename Desc>
     requires(!Desc::kNeedsContext && Desc::kCanTriggerLazyDeopt)
   detail::index_type_for_t<typename Desc::returns_t> CallBuiltin(
-      OptionalV<turboshaft::FrameState> frame_state,
-      const Desc::Arguments& args,
-      LazyDeoptOnThrow lazy_deopt_on_throw = LazyDeoptOnThrow::kNo) {
+      OptionalV<LazyFrameState> frame_state, const Desc::Arguments& args,
+      LazyDeoptOnThrow lazy_deopt_on_throw = LazyDeoptOnThrow{false}) {
     using result_t = detail::index_type_for_t<typename Desc::returns_t>;
     if (V8_UNLIKELY(Asm().generating_unreachable_operations())) {
       return result_t::Invalid();
@@ -3816,9 +3929,9 @@ class TurboshaftAssemblerOpInterface
   template <typename Desc>
     requires(Desc::kNeedsContext && Desc::kCanTriggerLazyDeopt)
   detail::index_type_for_t<typename Desc::returns_t> CallBuiltin(
-      OptionalV<turboshaft::FrameState> frame_state, V<Context> context,
+      OptionalV<LazyFrameState> frame_state, V<Context> context,
       const Desc::Arguments& args,
-      LazyDeoptOnThrow lazy_deopt_on_throw = LazyDeoptOnThrow::kNo) {
+      LazyDeoptOnThrow lazy_deopt_on_throw = LazyDeoptOnThrow{false}) {
     using result_t = detail::index_type_for_t<typename Desc::returns_t>;
     if (V8_UNLIKELY(Asm().generating_unreachable_operations())) {
       return result_t::Invalid();
@@ -3831,7 +3944,7 @@ class TurboshaftAssemblerOpInterface
     arguments.push_back(context);
     Isolate* isolate = Asm().data()->isolate();
     DCHECK_NOT_NULL(isolate);
-    return result_t::Cast(CallBuiltinImpl(
+    return result_t::CastIfNeeded(CallBuiltinImpl(
         isolate, Desc::kFunction, frame_state, base::VectorOf(arguments),
         Desc::Create(StubCallMode::kCallCodeObject,
                      Asm().output_graph().graph_zone(), lazy_deopt_on_throw,
@@ -3846,23 +3959,21 @@ class TurboshaftAssemblerOpInterface
   detail::index_type_for_t<typename Desc::returns_t>
   WasmCallBuiltinThroughJumptable(const typename Desc::Arguments& args) {
     static_assert(!Desc::kCanTriggerLazyDeopt);
+    // The Wasm jump table is only available when compiling with the regular
+    // Wasm pipeline, not when we are e.g. inlining Wasm-in-JS.
+    DCHECK(Asm().data()->is_wasm());
     using result_t = detail::index_type_for_t<typename Desc::returns_t>;
     if (V8_UNLIKELY(Asm().generating_unreachable_operations())) {
       return result_t::Invalid();
     }
     auto arguments = builtin::ArgumentsToVector(args);
     V<WordPtr> call_target = RelocatableWasmBuiltinCallTarget(Desc::kFunction);
-    auto result =
-        Call(call_target, OptionalV<turboshaft::FrameState>::Nullopt(),
-             base::VectorOf(arguments),
-             Desc::Create(StubCallMode::kCallWasmRuntimeStub,
-                          Asm().output_graph().graph_zone()),
-             Desc::kEffects);
-    if constexpr (requires { result_t::Cast(result); }) {
-      return result_t::Cast(result);
-    } else {
-      return result;
-    }
+    return Call<typename result_t::type>(
+        call_target, OptionalV<LazyFrameState>::Nullopt(),
+        base::VectorOf(arguments),
+        Desc::Create(StubCallMode::kCallWasmRuntimeStub,
+                     Asm().output_graph().graph_zone()),
+        Desc::kEffects);
   }
 
   template <typename Desc>
@@ -3871,6 +3982,9 @@ class TurboshaftAssemblerOpInterface
   WasmCallBuiltinThroughJumptable(V<Context> context,
                                   const typename Desc::Arguments& args) {
     static_assert(!Desc::kCanTriggerLazyDeopt);
+    // The Wasm jump table is only available when compiling with the regular
+    // Wasm pipeline, not when we are e.g. inlining Wasm-in-JS.
+    DCHECK(Asm().data()->is_wasm());
     using result_t = detail::index_type_for_t<typename Desc::returns_t>;
     if (V8_UNLIKELY(Asm().generating_unreachable_operations())) {
       return result_t::Invalid();
@@ -3878,25 +3992,24 @@ class TurboshaftAssemblerOpInterface
     auto arguments = builtin::ArgumentsToVector(args);
     arguments.push_back(context);
     V<WordPtr> call_target = RelocatableWasmBuiltinCallTarget(Desc::kFunction);
-    return result_t::Cast(Call(call_target,
-                               OptionalV<turboshaft::FrameState>::Nullopt(),
-                               base::VectorOf(arguments),
-                               Desc::Create(StubCallMode::kCallWasmRuntimeStub,
-                                            Asm().output_graph().graph_zone()),
-                               Desc::kEffects));
+    return Call<typename result_t::type>(
+        call_target, OptionalV<LazyFrameState>::Nullopt(),
+        base::VectorOf(arguments),
+        Desc::Create(StubCallMode::kCallWasmRuntimeStub,
+                     Asm().output_graph().graph_zone()),
+        Desc::kEffects);
   }
 
 #endif  // V8_ENABLE_WEBASSEMBLY
 
   template <typename Desc>
   typename Desc::returns_t CallRuntimeImpl(
-      OptionalV<turboshaft::FrameState> frame_state, V<Context> context,
+      OptionalV<LazyFrameState> frame_state, V<Context> context,
       const Desc::Arguments& args, LazyDeoptOnThrow lazy_deopt_on_throw) {
     using returns_t = typename Desc::returns_t;
     if (V8_UNLIKELY(Asm().generating_unreachable_operations())) {
       return returns_t::Invalid();
     }
-    const size_t argc = runtime::GetArgumentCount<typename Desc::Arguments>();
     const int result_size =
         Runtime::FunctionForId(Desc::kFunction)->result_size;
     DCHECK(context.valid());
@@ -3905,26 +4018,31 @@ class TurboshaftAssemblerOpInterface
     DCHECK_IMPLIES(!compiling_builtins,
                    frame_state.valid() == Desc::kCanTriggerLazyDeopt);
     auto arguments = runtime::ArgumentsToVector(args);
-    DCHECK_EQ(argc, arguments.size());
+    const size_t actual_argument_count = arguments.size();
+    DCHECK_GE(runtime::GetArgumentCount<typename Desc::Arguments>(),
+              actual_argument_count);  // We may have some optional arguments.
     arguments.push_back(
         ExternalConstant(ExternalReference::Create(Desc::kFunction)));
-    arguments.push_back(Word32Constant(static_cast<int>(argc)));
+    arguments.push_back(
+        Word32Constant(static_cast<int>(actual_argument_count)));
     arguments.push_back(context);
     Isolate* isolate = Asm().data()->isolate();
     DCHECK_NOT_NULL(isolate);
 
     const TSCallDescriptor* desc =
-        Desc::Create(Asm().output_graph().graph_zone(), lazy_deopt_on_throw,
-                     !compiling_builtins);
-    return returns_t::Cast(Call(CEntryStubConstant(isolate, result_size),
-                                frame_state, base::VectorOf(arguments), desc));
+        Desc::Create(actual_argument_count, Asm().output_graph().graph_zone(),
+                     lazy_deopt_on_throw, !compiling_builtins);
+    return returns_t::CastIfNeeded(
+        Call(CEntryStubConstant(isolate, result_size), frame_state,
+             base::VectorOf(arguments), desc, Desc::kEffects));
   }
 
   template <typename Desc>
     requires(Desc::kCanTriggerLazyDeopt)
-  typename Desc::returns_t CallRuntime(
-      OptionalV<turboshaft::FrameState> frame_state, V<Context> context,
-      const Desc::Arguments& args, LazyDeoptOnThrow lazy_deopt_on_throw) {
+  typename Desc::returns_t CallRuntime(OptionalV<LazyFrameState> frame_state,
+                                       V<Context> context,
+                                       const Desc::Arguments& args,
+                                       LazyDeoptOnThrow lazy_deopt_on_throw) {
     return CallRuntimeImpl<Desc>(frame_state, context, args,
                                  lazy_deopt_on_throw);
   }
@@ -3933,12 +4051,12 @@ class TurboshaftAssemblerOpInterface
     requires(!Desc::kCanTriggerLazyDeopt)
   typename Desc::returns_t CallRuntime(V<Context> context,
                                        const Desc::Arguments& args) {
-    return CallRuntimeImpl<Desc>(OptionalV<turboshaft::FrameState>::Nullopt(),
-                                 context, args, LazyDeoptOnThrow::kNo);
+    return CallRuntimeImpl<Desc>(OptionalV<LazyFrameState>::Nullopt(), context,
+                                 args, LazyDeoptOnThrow{false});
   }
 
   V<Any> CallBuiltinImpl(Isolate* isolate, Builtin builtin,
-                         OptionalV<turboshaft::FrameState> frame_state,
+                         OptionalV<LazyFrameState> frame_state,
                          base::Vector<const OpIndex> arguments,
                          const TSCallDescriptor* desc, OpEffects effects) {
     Callable callable = Builtins::CallableFor(isolate, builtin);
@@ -3948,7 +4066,7 @@ class TurboshaftAssemblerOpInterface
 
   V<Object> CallBuiltinWithVarStackArgs(Isolate* isolate, Zone* graph_zone,
                                         Builtin builtin,
-                                        V<turboshaft::FrameState> frame_state,
+                                        V<LazyFrameState> frame_state,
                                         int num_stack_args,
                                         base::Vector<OpIndex> arguments,
                                         LazyDeoptOnThrow lazy_deopt_on_throw) {
@@ -3961,12 +4079,12 @@ class TurboshaftAssemblerOpInterface
 
     return Call<Object>(
         stub_code, frame_state, arguments,
-        TSCallDescriptor::Create(call_descriptor, CanThrow::kYes,
+        TSCallDescriptor::Create(call_descriptor, CanThrow{true},
                                  lazy_deopt_on_throw, graph_zone));
   }
 
   V<Object> CallBuiltin_CallWithSpread(Isolate* isolate, Zone* graph_zone,
-                                       V<turboshaft::FrameState> frame_state,
+                                       V<LazyFrameState> frame_state,
                                        V<Context> context, V<Object> function,
                                        int num_args_no_spread, V<Object> spread,
                                        base::Vector<V<Object>> args_no_spread,
@@ -3985,7 +4103,7 @@ class TurboshaftAssemblerOpInterface
         num_args_no_spread, base::VectorOf(arguments), lazy_deopt_on_throw);
   }
   V<Object> CallBuiltin_CallWithArrayLike(
-      Isolate* isolate, Zone* graph_zone, V<turboshaft::FrameState> frame_state,
+      Isolate* isolate, Zone* graph_zone, V<LazyFrameState> frame_state,
       V<Context> context, V<Object> receiver, V<Object> function,
       V<Object> arguments_list, LazyDeoptOnThrow lazy_deopt_on_throw) {
     // CallWithArrayLike is a weird builtin that expects a receiver as top of
@@ -4002,13 +4120,32 @@ class TurboshaftAssemblerOpInterface
   }
   V<Object> CallBuiltin_CallForwardVarargs(
       Isolate* isolate, Zone* graph_zone, Builtin builtin,
-      V<turboshaft::FrameState> frame_state, V<Context> context,
-      V<JSFunction> function, int num_args, int start_index,
-      base::Vector<V<Object>> args, LazyDeoptOnThrow lazy_deopt_on_throw) {
+      V<LazyFrameState> frame_state, V<Context> context, V<JSFunction> function,
+      int num_args, int start_index, base::Vector<V<Object>> args,
+      LazyDeoptOnThrow lazy_deopt_on_throw) {
     DCHECK(builtin == Builtin::kCallFunctionForwardVarargs ||
            builtin == Builtin::kCallForwardVarargs);
     base::SmallVector<OpIndex, 16> arguments;
     arguments.push_back(function);
+    arguments.push_back(__ Word32Constant(num_args));
+    arguments.push_back(__ Word32Constant(start_index));
+    arguments.insert(arguments.end(), args.begin(), args.end());
+    arguments.push_back(context);
+
+    return CallBuiltinWithVarStackArgs(
+        isolate, graph_zone, builtin, frame_state, num_args,
+        base::VectorOf(arguments), lazy_deopt_on_throw);
+  }
+  V<Object> CallBuiltin_ConstructForwardVarargs(
+      Isolate* isolate, Zone* graph_zone, Builtin builtin,
+      V<LazyFrameState> frame_state, V<Context> context, V<JSFunction> target,
+      V<JSFunction> new_target, int num_args, int start_index,
+      base::Vector<V<Object>> args, LazyDeoptOnThrow lazy_deopt_on_throw) {
+    DCHECK(builtin == Builtin::kConstructFunctionForwardVarargs ||
+           builtin == Builtin::kConstructForwardVarargs);
+    base::SmallVector<OpIndex, 16> arguments;
+    arguments.push_back(target);
+    arguments.push_back(new_target);
     arguments.push_back(__ Word32Constant(num_args));
     arguments.push_back(__ Word32Constant(start_index));
     arguments.insert(arguments.end(), args.begin(), args.end());
@@ -4024,7 +4161,8 @@ class TurboshaftAssemblerOpInterface
   // where appropriate.
   OpIndex WasmCallRuntime(Zone* zone, Runtime::FunctionId f,
                           std::initializer_list<const OpIndex> args,
-                          V<Context> context) {
+                          V<Context> context,
+                          CanThrow can_throw = CanThrow{true}) {
     const Runtime::Function* fun = Runtime::FunctionForId(f);
     OpIndex isolate_root = __ LoadRootRegister();
     DCHECK_EQ(1, fun->result_size);
@@ -4045,8 +4183,8 @@ class TurboshaftAssemblerOpInterface
             __ graph_zone(), f, fun->nargs, Operator::kNoProperties,
             CallDescriptor::kNoFlags);
     const TSCallDescriptor* ts_call_descriptor = TSCallDescriptor::Create(
-        call_descriptor, compiler::CanThrow::kYes,
-        compiler::LazyDeoptOnThrow::kNo, __ graph_zone());
+        call_descriptor, can_throw, compiler::LazyDeoptOnThrow{false},
+        __ graph_zone());
     return __ Call(centry_stub, OpIndex::Invalid(), base::VectorOf(centry_args),
                    ts_call_descriptor);
   }
@@ -4057,21 +4195,21 @@ class TurboshaftAssemblerOpInterface
     ReduceIfReachableTailCall(callee, arguments, descriptor);
   }
 
-  V<turboshaft::FrameState> FrameState(base::Vector<const OpIndex> inputs,
-                                       bool inlined,
-                                       const FrameStateData* data) {
-    return ReduceIfReachableFrameState(inputs, inlined, data);
+  template <typename FrameStateType>
+  V<FrameStateType> FrameState(base::Vector<const OpIndex> inputs, bool inlined,
+                               const FrameStateData* data) {
+    return V<FrameStateType>::Cast(
+        ReduceIfReachableFrameState(inputs, inlined, data));
   }
-  void DeoptimizeIf(V<Word32> condition, V<turboshaft::FrameState> frame_state,
+  void DeoptimizeIf(V<Word32> condition, V<EagerFrameState> frame_state,
                     const DeoptimizeParameters* parameters) {
     ReduceIfReachableDeoptimizeIf(condition, frame_state, false, parameters);
   }
-  void DeoptimizeIfNot(V<Word32> condition,
-                       V<turboshaft::FrameState> frame_state,
+  void DeoptimizeIfNot(V<Word32> condition, V<EagerFrameState> frame_state,
                        const DeoptimizeParameters* parameters) {
     ReduceIfReachableDeoptimizeIf(condition, frame_state, true, parameters);
   }
-  void DeoptimizeIf(V<Word32> condition, V<turboshaft::FrameState> frame_state,
+  void DeoptimizeIf(V<Word32> condition, V<EagerFrameState> frame_state,
                     DeoptimizeReason reason, const FeedbackSource& feedback) {
     if (V8_UNLIKELY(Asm().generating_unreachable_operations())) {
       return;
@@ -4081,8 +4219,7 @@ class TurboshaftAssemblerOpInterface
         zone->New<DeoptimizeParameters>(reason, feedback);
     DeoptimizeIf(condition, frame_state, params);
   }
-  void DeoptimizeIfNot(V<Word32> condition,
-                       V<turboshaft::FrameState> frame_state,
+  void DeoptimizeIfNot(V<Word32> condition, V<EagerFrameState> frame_state,
                        DeoptimizeReason reason,
                        const FeedbackSource& feedback) {
     if (V8_UNLIKELY(Asm().generating_unreachable_operations())) {
@@ -4093,12 +4230,12 @@ class TurboshaftAssemblerOpInterface
         zone->New<DeoptimizeParameters>(reason, feedback);
     DeoptimizeIfNot(condition, frame_state, params);
   }
-  void Deoptimize(V<turboshaft::FrameState> frame_state,
+  void Deoptimize(V<EagerFrameState> frame_state,
                   const DeoptimizeParameters* parameters) {
     ReduceIfReachableDeoptimize(frame_state, parameters);
   }
-  void Deoptimize(V<turboshaft::FrameState> frame_state,
-                  DeoptimizeReason reason, const FeedbackSource& feedback) {
+  void Deoptimize(V<EagerFrameState> frame_state, DeoptimizeReason reason,
+                  const FeedbackSource& feedback) {
     if (V8_UNLIKELY(Asm().generating_unreachable_operations())) {
       return;
     }
@@ -4111,26 +4248,39 @@ class TurboshaftAssemblerOpInterface
 #if V8_ENABLE_WEBASSEMBLY
   // TrapIf and TrapIfNot in Wasm code do not pass a frame state.
   void TrapIf(ConstOrV<Word32> condition, TrapId trap_id) {
-    ReduceIfReachableTrapIf(resolve(condition),
-                            OptionalV<turboshaft::FrameState>{}, false,
-                            trap_id);
+    ReduceIfReachableTrapIf(resolve(condition), OptionalV<EagerFrameState>{},
+                            false, trap_id);
   }
   void TrapIfNot(ConstOrV<Word32> condition, TrapId trap_id) {
-    ReduceIfReachableTrapIf(resolve(condition),
-                            OptionalV<turboshaft::FrameState>{}, true, trap_id);
+    ReduceIfReachableTrapIf(resolve(condition), OptionalV<EagerFrameState>{},
+                            true, trap_id);
   }
 
   // TrapIf and TrapIfNot from Wasm inlined into JS pass a frame state.
   void TrapIf(ConstOrV<Word32> condition,
-              OptionalV<turboshaft::FrameState> frame_state, TrapId trap_id) {
+              OptionalV<EagerFrameState> frame_state, TrapId trap_id) {
     ReduceIfReachableTrapIf(resolve(condition), frame_state, false, trap_id);
   }
   void TrapIfNot(ConstOrV<Word32> condition,
-                 OptionalV<turboshaft::FrameState> frame_state,
-                 TrapId trap_id) {
+                 OptionalV<EagerFrameState> frame_state, TrapId trap_id) {
     ReduceIfReachableTrapIf(resolve(condition), frame_state, true, trap_id);
   }
+
+  // WasmTrap in Wasm code does not pass a frame state.
+  void WasmTrap(TrapId trap_id) {
+    WasmTrap(OptionalV<EagerFrameState>{}, trap_id);
+  }
+
+  // WasmTrap from Wasm inlined into JS needs a frame state.
+  void WasmTrap(OptionalV<EagerFrameState> frame_state, TrapId trap_id) {
+    ReduceIfReachableWasmTrap(frame_state, trap_id);
+  }
+
 #endif  // V8_ENABLE_WEBASSEMBLY
+
+  void MajorGCForCompilerTesting() {
+    ReduceIfReachableMajorGCForCompilerTesting();
+  }
 
   void StaticAssert(V<Word32> condition, const char* source) {
     ReduceIfReachableStaticAssert(condition, source);
@@ -4169,7 +4319,7 @@ class TurboshaftAssemblerOpInterface
   }
   template <typename... Ts>
   V<turboshaft::Tuple<Ts...>> MakeTuple(V<Ts>... indices) {
-    std::initializer_list<V<Any>> inputs{V<Any>::Cast(indices)...};
+    std::initializer_list<V<Any>> inputs{V<Any>::CastIfNeeded(indices)...};
     return V<turboshaft::Tuple<Ts...>>::Cast(MakeTuple(base::VectorOf(inputs)));
   }
   // TODO(chromium:331100916): Remove this overload once everything is properly
@@ -4188,14 +4338,15 @@ class TurboshaftAssemblerOpInterface
     static_assert(v_traits<element_t>::rep != nullrep,
                   "Representation for Projection cannot be inferred. Use "
                   "overload with explicit Representation argument.");
-    return V<element_t>::Cast(Projection(tuple, Index, V<element_t>::rep));
+    return V<element_t>::CastIfNeeded(
+        Projection(tuple, Index, V<element_t>::rep));
   }
   template <uint16_t Index, typename... Ts>
   auto Projection(V<turboshaft::Tuple<Ts...>> tuple,
                   RegisterRepresentation rep) {
     using element_t = base::nth_type_t<Index, Ts...>;
     DCHECK(V<element_t>::allows_representation(rep));
-    return V<element_t>::Cast(Projection(tuple, Index, rep));
+    return V<element_t>::CastIfNeeded(Projection(tuple, Index, rep));
   }
   OpIndex CheckTurboshaftTypeOf(OpIndex input, RegisterRepresentation rep,
                                 Type expected_type, bool successful) {
@@ -4204,19 +4355,24 @@ class TurboshaftAssemblerOpInterface
                                                   successful);
   }
 
+  void CheckMaglevType(V<Object> input, maglev::NodeType type) {
+    CHECK(v8_flags.maglev_assert_types);
+    ReduceIfReachableCheckMaglevType(input, type);
+  }
+
+#ifdef DEBUG
   // This is currently only usable during graph building on the main thread.
-  void Dcheck(V<Word32> condition, const char* message, const char* file,
+  template <typename Condition>
+  void Dcheck(Condition condition, const char* message, const char* file,
               int line, SourceLocation loc = SourceLocation::CurrentIfDebug()) {
     Isolate* isolate = Asm().data()->isolate();
-    USE(isolate);
     DCHECK_NOT_NULL(isolate);
     DCHECK_EQ(ThreadId::Current(), isolate->thread_id());
-#ifdef DEBUG
     if (v8_flags.debug_code) {
-      Check(condition, message, file, line, loc);
+      Check(condition(), message, file, line, loc);
     }
-#endif
   }
+#endif
 
   // This is currently only usable during graph building on the main thread.
   void Check(V<Word32> condition, const char* message, const char* file,
@@ -4247,10 +4403,9 @@ class TurboshaftAssemblerOpInterface
                   SourceLocation loc) {
     std::stringstream stream;
     if (message) stream << message;
-    for (auto it = files_and_lines.rbegin(); it != files_and_lines.rend();
-         ++it) {
-      if (it->first != nullptr) {
-        stream << " [" << it->first << ":" << it->second << "]";
+    for (const auto& [file, line] : base::Reversed(files_and_lines)) {
+      if (file != nullptr) {
+        stream << " [" << file << ":" << line << "]";
 #ifndef DEBUG
         // To limit the size of these strings in release builds, we include only
         // the innermost macro's file name and line number.
@@ -4263,8 +4418,8 @@ class TurboshaftAssemblerOpInterface
     DCHECK_NOT_NULL(isolate);
     DCHECK_EQ(ThreadId::Current(), isolate->thread_id());
     const std::string str = stream.str();
-    Handle<String> internalized_string = isolate->factory()->InternalizeString(
-        base::OneByteVector(str.c_str(), str.length()));
+    Handle<String> internalized_string =
+        isolate->factory()->InternalizeString(str);
     CanonicalizeEmbeddedBuiltinsConstantIfNeeded(internalized_string);
     V<String> string_constant = __ HeapConstantNoHole(internalized_string);
 
@@ -4355,7 +4510,7 @@ class TurboshaftAssemblerOpInterface
   // `4: CatchBlockBegin` from the input graph.
   //
   // Besides AddPredecessor and SplitEdge in Assembler, most of the machinery to
-  // make this work is in GenericReducerBase (in particular,
+  // make this work is in ReducerBase (in particular,
   // `REDUCE(CatchBlockBegin)`, `REDUCE(Call)`, `REDUCE(CheckException)` and
   // `CatchIfInCatchScope`).
   V<Object> CatchBlockBegin() { return ReduceIfReachableCatchBlockBegin(); }
@@ -4404,7 +4559,7 @@ class TurboshaftAssemblerOpInterface
     return GotoIfNot(condition.condition(), if_false, condition.hint());
   }
 
-  OpIndex CallBuiltin(Builtin builtin, V<turboshaft::FrameState> frame_state,
+  OpIndex CallBuiltin(Builtin builtin, V<LazyFrameState> frame_state,
                       base::Vector<OpIndex> arguments, CanThrow can_throw,
                       Isolate* isolate) {
     if (V8_UNLIKELY(Asm().generating_unreachable_operations())) {
@@ -4420,7 +4575,7 @@ class TurboshaftAssemblerOpInterface
     DCHECK_EQ(call_descriptor->NeedsFrameState(), frame_state.valid());
 
     const TSCallDescriptor* ts_call_descriptor = TSCallDescriptor::Create(
-        call_descriptor, can_throw, LazyDeoptOnThrow::kNo, graph_zone);
+        call_descriptor, can_throw, LazyDeoptOnThrow{false}, graph_zone);
 
     OpIndex callee = Asm().HeapConstant(callable.code());
 
@@ -4431,6 +4586,11 @@ class TurboshaftAssemblerOpInterface
                               V<String> second) {
     return ReduceIfReachableNewConsString(length, first, second);
   }
+
+  V<String> StringSlice(V<String> string, V<Word32> start, V<Word32> end) {
+    return ReduceIfReachableStringSlice(string, start, end);
+  }
+
   V<AnyFixedArray> NewArray(V<WordPtr> length, NewArrayOp::Kind kind,
                             AllocationType allocation_type) {
     return ReduceIfReachableNewArray(length, kind, allocation_type);
@@ -4454,6 +4614,16 @@ class TurboshaftAssemblerOpInterface
 
   V<Any> LoadFieldByIndex(V<Object> object, V<Word32> index) {
     return ReduceIfReachableLoadFieldByIndex(object, index);
+  }
+
+  V<Object> LoadDictionaryField(V<JSReceiver> object, V<Object> receiver,
+                                V<Context> context, V<LazyFrameState> fs,
+                                size_t index, compiler::NameRef name,
+                                const FeedbackSource& feedback, bool is_super,
+                                LazyDeoptOnThrow lazy_deopt_on_throw) {
+    return ReduceIfReachableLoadDictionaryField(object, receiver, context, fs,
+                                                index, name, feedback, is_super,
+                                                lazy_deopt_on_throw);
   }
 
   void DebugBreak() { ReduceIfReachableDebugBreak(); }
@@ -4492,8 +4662,7 @@ class TurboshaftAssemblerOpInterface
       if (broker) {
         UnparkedScopeIfNeeded scope(broker);
         LocalIsolate* isolate = broker->local_isolate_or_isolate();
-        internalized_string = isolate->factory()->InternalizeString(
-            base::OneByteVector(label.c_str(), label.length()));
+        internalized_string = isolate->factory()->InternalizeString(label);
         internalized_string =
             broker->CanonicalPersistentHandle(internalized_string);
       } else {
@@ -4501,8 +4670,7 @@ class TurboshaftAssemblerOpInterface
         // If we don't have a broker, we can only allocate the string on the
         // main thread.
         DCHECK_EQ(ThreadId::Current(), isolate->thread_id());
-        internalized_string = isolate->factory()->InternalizeString(
-            base::OneByteVector(label.c_str(), label.length()));
+        internalized_string = isolate->factory()->InternalizeString(label);
         CanonicalizeEmbeddedBuiltinsConstantIfNeeded(internalized_string);
       }
       label_string = __ HeapConstantNoHole(internalized_string);
@@ -4520,8 +4688,7 @@ class TurboshaftAssemblerOpInterface
     if (broker) {
       UnparkedScopeIfNeeded scope(broker);
       LocalIsolate* isolate = broker->local_isolate_or_isolate();
-      internalized_string = isolate->factory()->InternalizeString(
-          base::OneByteVector(str.c_str(), str.length()));
+      internalized_string = isolate->factory()->InternalizeString(str);
       internalized_string =
           broker->CanonicalPersistentHandle(internalized_string);
     } else {
@@ -4529,8 +4696,7 @@ class TurboshaftAssemblerOpInterface
       // If we don't have a broker, we can only allocate the string on the main
       // thread.
       DCHECK_EQ(ThreadId::Current(), isolate->thread_id());
-      internalized_string = isolate->factory()->InternalizeString(
-          base::OneByteVector(str.c_str(), str.length()));
+      internalized_string = isolate->factory()->InternalizeString(str);
       CanonicalizeEmbeddedBuiltinsConstantIfNeeded(internalized_string);
     }
     V<String> string_constant = __ HeapConstantNoHole(internalized_string);
@@ -4581,22 +4747,20 @@ class TurboshaftAssemblerOpInterface
     if (!v8_flags.code_comments) return;
     std::ostringstream s;
     USE(s << message.message, (s << std::forward<Args>(args))...);
-    if (message.loc.FileName()) {
-      s << " - " << message.loc.ToString();
-    }
+    if (message.loc) s << " - " << message.loc.ToString();
     Comment(std::move(s).str());
   }
 
   V<BigInt> BigIntBinop(V<BigInt> left, V<BigInt> right,
-                        V<turboshaft::FrameState> frame_state,
+                        V<EagerFrameState> frame_state,
                         BigIntBinopOp::Kind kind) {
     return ReduceIfReachableBigIntBinop(left, right, frame_state, kind);
   }
-#define BIGINT_BINOP(kind)                                        \
-  V<BigInt> BigInt##kind(V<BigInt> left, V<BigInt> right,         \
-                         V<turboshaft::FrameState> frame_state) { \
-    return BigIntBinop(left, right, frame_state,                  \
-                       BigIntBinopOp::Kind::k##kind);             \
+#define BIGINT_BINOP(kind)                                 \
+  V<BigInt> BigInt##kind(V<BigInt> left, V<BigInt> right,  \
+                         V<EagerFrameState> frame_state) { \
+    return BigIntBinop(left, right, frame_state,           \
+                       BigIntBinopOp::Kind::k##kind);      \
   }
   BIGINT_BINOP(Add)
   BIGINT_BINOP(Sub)
@@ -4637,6 +4801,34 @@ class TurboshaftAssemblerOpInterface
                                             right_high, kind);
   }
 
+  V<Word64Pair> Word64AddSub128Binop(V<Word64> left_low, V<Word64> left_high,
+                                     V<Word64> right_low, V<Word64> right_high,
+                                     Word64AddSub128BinopOp::Kind kind) {
+    return ReduceIfReachableWord64AddSub128Binop(left_low, left_high, right_low,
+                                                 right_high, kind);
+  }
+
+  V<Word64Pair> Add128(V<Word64> a_low, V<Word64> a_high, V<Word64> b_low,
+                       V<Word64> b_high) {
+    return Word64AddSub128Binop(a_low, a_high, b_low, b_high,
+                                Word64AddSub128BinopOp::Kind::kAdd);
+  }
+
+  V<Word64Pair> Sub128(V<Word64> a_low, V<Word64> a_high, V<Word64> b_low,
+                       V<Word64> b_high) {
+    return Word64AddSub128Binop(a_low, a_high, b_low, b_high,
+                                Word64AddSub128BinopOp::Kind::kSub);
+  }
+
+  V<Word64Pair> Word64Add3(V<Word64> a, V<Word64> b, V<Word64> c) {
+    return ReduceIfReachableWord64Add3(a, b, c);
+  }
+
+  V<Word64Pair> Word64MulWide(V<Word64> left, V<Word64> right,
+                              Word64MulWideOp::Kind kind) {
+    return ReduceIfReachableWord64MulWide(left, right, kind);
+  }
+
   V<Word32> StringAt(V<String> string, V<WordPtr> position,
                      StringAtOp::Kind kind) {
     return ReduceIfReachableStringAt(string, position, kind);
@@ -4649,14 +4841,33 @@ class TurboshaftAssemblerOpInterface
   }
 
 #ifdef V8_INTL_SUPPORT
-  V<String> StringToCaseIntl(V<String> string, StringToCaseIntlOp::Kind kind) {
-    return ReduceIfReachableStringToCaseIntl(string, kind);
+  V<String> StringToCaseIntl(V<String> string, V<LazyFrameState> frame_state,
+                             V<Context> context,
+                             StringToCaseIntlOp::Kind kind) {
+    return ReduceIfReachableStringToCaseIntl(string, frame_state, context, kind,
+                                             LazyDeoptOnThrow{false});
   }
-  V<String> StringToLowerCaseIntl(V<String> string) {
-    return StringToCaseIntl(string, StringToCaseIntlOp::Kind::kLower);
+  V<String> StringToLowerCaseIntl(V<String> string,
+                                  V<LazyFrameState> frame_state,
+                                  V<Context> context) {
+    return StringToCaseIntl(string, frame_state, context,
+                            StringToCaseIntlOp::Kind::kLower);
   }
-  V<String> StringToUpperCaseIntl(V<String> string) {
-    return StringToCaseIntl(string, StringToCaseIntlOp::Kind::kUpper);
+  V<String> StringToUpperCaseIntl(V<String> string,
+                                  V<LazyFrameState> frame_state,
+                                  V<Context> context) {
+    return StringToCaseIntl(string, frame_state, context,
+                            StringToCaseIntlOp::Kind::kUpper);
+  }
+  V<Smi> StringLocaleCompareIntl(V<JSFunction> locale_compare_fn,
+                                 V<Object> left, V<Object> right,
+                                 V<StringOrUndefined> locales,
+                                 V<LazyFrameState> frame_state,
+                                 V<Context> context,
+                                 LazyDeoptOnThrow lazy_deopt_on_throw) {
+    return ReduceIfReachableStringLocaleCompareIntl(
+        locale_compare_fn, left, right, locales, frame_state, context,
+        lazy_deopt_on_throw);
   }
 #endif  // V8_INTL_SUPPORT
 
@@ -4775,26 +4986,34 @@ class TurboshaftAssemblerOpInterface
     return ReduceIfReachableCompareMaps(heap_object, map, maps);
   }
 
-  void CheckMaps(V<HeapObject> heap_object,
-                 V<turboshaft::FrameState> frame_state, OptionalV<Map> map,
-                 const ZoneRefSet<Map>& maps, CheckMapsFlags flags,
-                 const FeedbackSource& feedback) {
+  void CheckMaps(V<HeapObject> heap_object, V<EagerFrameState> frame_state,
+                 OptionalV<Map> map, const ZoneRefSet<Map>& maps,
+                 CheckMapsFlags flags, const FeedbackSource& feedback) {
     ReduceIfReachableCheckMaps(heap_object, frame_state, map, maps, flags,
                                feedback);
+  }
+
+  void CheckHomomorphic(V<HeapObject> heap_object,
+                        V<EagerFrameState> frame_state, NameRef name,
+                        WeakHomomorphicFixedArrayRef homomorphic_array,
+                        int handler_value, bool check_heap_object,
+                        const FeedbackSource& feedback) {
+    ReduceIfReachableCheckHomomorphic(heap_object, frame_state, name,
+                                      homomorphic_array, handler_value,
+                                      check_heap_object, feedback);
   }
 
   void AssumeMap(V<HeapObject> heap_object, const ZoneRefSet<Map>& maps) {
     ReduceIfReachableAssumeMap(heap_object, maps);
   }
 
-  V<Object> CheckedClosure(V<Object> input,
-                           V<turboshaft::FrameState> frame_state,
+  V<Object> CheckedClosure(V<Object> input, V<EagerFrameState> frame_state,
                            Handle<FeedbackCell> feedback_cell) {
     return ReduceIfReachableCheckedClosure(input, frame_state, feedback_cell);
   }
 
   void CheckEqualsInternalizedString(V<Object> expected, V<Object> value,
-                                     V<turboshaft::FrameState> frame_state) {
+                                     V<EagerFrameState> frame_state) {
     ReduceIfReachableCheckEqualsInternalizedString(expected, value,
                                                    frame_state);
   }
@@ -4828,9 +5047,8 @@ class TurboshaftAssemblerOpInterface
     return ReduceIfReachableFloat64SameValue(resolve(left), resolve(right));
   }
 
-  OpIndex FastApiCall(V<turboshaft::FrameState> frame_state,
-                      V<Object> data_argument, V<Context> context,
-                      base::Vector<const OpIndex> arguments,
+  OpIndex FastApiCall(V<LazyFrameState> frame_state, V<Object> data_argument,
+                      V<Context> context, base::Vector<const OpIndex> arguments,
                       const FastApiCallParameters* parameters,
                       base::Vector<const RegisterRepresentation> out_reps) {
     return ReduceIfReachableFastApiCall(frame_state, data_argument, context,
@@ -4852,7 +5070,7 @@ class TurboshaftAssemblerOpInterface
 
   V<Object> MaybeGrowFastElements(V<Object> object, V<Object> elements,
                                   V<Word32> index, V<Word32> elements_length,
-                                  V<turboshaft::FrameState> frame_state,
+                                  V<EagerFrameState> frame_state,
                                   GrowFastElementsMode mode,
                                   const FeedbackSource& feedback) {
     return ReduceIfReachableMaybeGrowFastElements(
@@ -4864,7 +5082,7 @@ class TurboshaftAssemblerOpInterface
     ReduceIfReachableTransitionElementsKind(object, transition);
   }
   void TransitionElementsKindOrCheckMap(
-      V<HeapObject> object, V<Map> map, V<turboshaft::FrameState> frame_state,
+      V<HeapObject> object, V<Map> map, V<EagerFrameState> frame_state,
       const ElementsTransitionWithMultipleSources& transition) {
     ReduceIfReachableTransitionElementsKindOrCheckMap(object, map, frame_state,
                                                       transition);
@@ -4889,69 +5107,45 @@ class TurboshaftAssemblerOpInterface
         FindOrderedHashEntryOp::Kind::kFindOrderedHashMapEntryForInt32Key);
   }
 
-  V<Object> LoadRoot(RootIndex root_index) {
-    Isolate* isolate = __ data() -> isolate();
-    DCHECK_NOT_NULL(isolate);
-    if (RootsTable::IsImmortalImmovable(root_index)) {
-      Handle<Object> root = isolate->root_handle(root_index);
-      if (i::IsSmi(*root)) {
-        return __ SmiConstant(Cast<Smi>(*root));
-      } else {
-        return HeapConstantMaybeHole(i::Cast<HeapObject>(root));
-      }
-    }
-
-    // TODO(jgruber): In theory we could generate better code for this by
-    // letting the macro assembler decide how to load from the roots list. In
-    // most cases, it would boil down to loading from a fixed kRootRegister
-    // offset.
-    OpIndex isolate_root =
-        __ ExternalConstant(ExternalReference::isolate_root(isolate));
-    int offset = IsolateData::root_slot_offset(root_index);
-    return __ LoadOffHeap(isolate_root, offset,
-                          MemoryRepresentation::AnyTagged());
+  V<Object> WeakCollectionGet(V<JSWeakCollection> receiver, V<Object> key) {
+    return ReduceIfReachableWeakCollectionGet(receiver, key);
   }
 
-#define HEAP_CONSTANT_ACCESSOR(rootIndexName, rootAccessorName, name)          \
-  V<RemoveTagged<                                                              \
-      decltype(std::declval<ReadOnlyRoots>().rootAccessorName())>::type>       \
-      name##Constant() {                                                       \
-    const TurboshaftPipelineKind kind = __ data() -> pipeline_kind();          \
-    if (V8_UNLIKELY(kind == TurboshaftPipelineKind::kCSA ||                    \
-                    kind == TurboshaftPipelineKind::kTSABuiltin)) {            \
-      DCHECK(RootsTable::IsImmortalImmovable(RootIndex::k##rootIndexName));    \
-      return V<RemoveTagged<                                                   \
-          decltype(std::declval<ReadOnlyRoots>().rootAccessorName())>::type>:: \
-          Cast(__ LoadRoot(RootIndex::k##rootIndexName));                      \
-    } else {                                                                   \
-      Isolate* isolate = __ data() -> isolate();                               \
-      DCHECK_NOT_NULL(isolate);                                                \
-      Factory* factory = isolate->factory();                                   \
-      DCHECK_NOT_NULL(factory);                                                \
-      return __ HeapConstant(factory->rootAccessorName());                     \
-    }                                                                          \
+  template <RootIndex index>
+  V<root_type_t<index>> LoadRoot() {
+    using RootObjectType = root_type_t<index>;
+    Isolate* isolate = __ data() -> isolate();
+    if (RootsTable::IsImmortalImmovable(index)) {
+      if (isolate != nullptr) {
+        Handle<Object> root = isolate->root_handle(index);
+        const bool is_smi = i::IsSmi(*root);
+        // For Root types that could be a smi, emit a smi constant if the actual
+        // value can be stored in a smi.
+        if constexpr (std::is_convertible_v<Smi, RootObjectType>) {
+          if (is_smi) {
+            return SmiConstant(Cast<Smi>(*root));
+          }
+        }
+        CHECK(!is_smi);
+        return HeapConstantMaybeHole(i::Cast<RootObjectType>(root));
+      }
+      return Load(LoadRootRegister(), LoadOp::Kind::RawAligned().Immutable(),
+                  MemoryRepresentation::AnyUncompressedTagged(),
+                  IsolateData::root_slot_offset(index));
+    } else {
+      return Load(LoadRootRegister(), LoadOp::Kind::RawAligned(),
+                  MemoryRepresentation::AnyUncompressedTagged(),
+                  IsolateData::root_slot_offset(index));
+    }
+  }
+
+#define HEAP_CONSTANT_ACCESSOR(rootIndexName, rootAccessorName, name)  \
+  decltype(auto) name##Constant() {                                    \
+    static_assert(                                                     \
+        RootsTable::IsImmortalImmovable(RootIndex::k##rootIndexName)); \
+    return LoadRoot<RootIndex::k##rootIndexName>();                    \
   }
   HEAP_IMMUTABLE_IMMOVABLE_OBJECT_LIST(HEAP_CONSTANT_ACCESSOR)
-#undef HEAP_CONSTANT_ACCESSOR
-
-#define HEAP_CONSTANT_ACCESSOR(rootIndexName, rootAccessorName, name)       \
-  V<RemoveTagged<decltype(std::declval<Heap>().rootAccessorName())>::type>  \
-      name##Constant() {                                                    \
-    const TurboshaftPipelineKind kind = __ data() -> pipeline_kind();       \
-    if (V8_UNLIKELY(kind == TurboshaftPipelineKind::kCSA ||                 \
-                    kind == TurboshaftPipelineKind::kTSABuiltin)) {         \
-      DCHECK(RootsTable::IsImmortalImmovable(RootIndex::k##rootIndexName)); \
-      return V<                                                             \
-          RemoveTagged<decltype(std::declval<Heap>().rootAccessorName())>:: \
-              type>::Cast(__ LoadRoot(RootIndex::k##rootIndexName));        \
-    } else {                                                                \
-      Isolate* isolate = __ data() -> isolate();                            \
-      DCHECK_NOT_NULL(isolate);                                             \
-      Factory* factory = isolate->factory();                                \
-      DCHECK_NOT_NULL(factory);                                             \
-      return __ HeapConstant(factory->rootAccessorName());                  \
-    }                                                                       \
-  }
   HEAP_MUTABLE_IMMOVABLE_OBJECT_LIST(HEAP_CONSTANT_ACCESSOR)
 #undef HEAP_CONSTANT_ACCESSOR
 
@@ -4980,6 +5174,11 @@ class TurboshaftAssemblerOpInterface
     return ReduceIfReachableRootConstant(index);
   }
 
+  template <RootIndex index>
+  V<root_type_t<index>> RootConstant() {
+    return V<root_type_t<index>>::Cast(RootConstant(index));
+  }
+
   V<Word32> IsRootConstant(V<Object> input, RootIndex index) {
     return ReduceIfReachableIsRootConstant(input, index);
   }
@@ -4994,7 +5193,14 @@ class TurboshaftAssemblerOpInterface
 
   V<Object> AssertNotNull(V<Object> object, wasm::ValueType type,
                           TrapId trap_id) {
-    return ReduceIfReachableAssertNotNull(object, type, trap_id);
+    return ReduceIfReachableAssertNotNull(object, OptionalV<EagerFrameState>{},
+                                          type, trap_id);
+  }
+
+  V<Object> AssertNotNull(V<Object> object,
+                          OptionalV<EagerFrameState> frame_state,
+                          wasm::ValueType type, TrapId trap_id) {
+    return ReduceIfReachableAssertNotNull(object, frame_state, type, trap_id);
   }
 
   V<Map> RttCanon(V<FixedArray> rtts, wasm::ModuleTypeIndex type_index) {
@@ -5008,19 +5214,28 @@ class TurboshaftAssemblerOpInterface
     return ReduceIfReachableWasmTypeCheck(object, rtt, config);
   }
 
+  // WasmTypeCast in Wasm code does not pass a frame state.
   V<Object> WasmTypeCast(V<Object> object, OptionalV<Map> rtt,
+                         WasmTypeCheckConfig config) {
+    return WasmTypeCast(object, rtt, {}, config);
+  }
+
+  // WasmTypeCast from Wasm inlined into JS needs a frame state.
+  V<Object> WasmTypeCast(V<Object> object, OptionalV<Map> rtt,
+                         OptionalV<EagerFrameState> frame_state,
                          WasmTypeCheckConfig config) {
     DCHECK(__ generating_unreachable_operations() ||
            rtt.valid() != config.to.is_abstract_ref());
-    return ReduceIfReachableWasmTypeCast(object, rtt, config);
+    return ReduceIfReachableWasmTypeCast(object, rtt, frame_state, config);
   }
 
-  V<Object> AnyConvertExtern(V<Object> input, bool is_shared) {
-    return ReduceIfReachableAnyConvertExtern(input, is_shared);
+  V<Object> AnyConvertExtern(V<Object> input, SharedFlag is_shared,
+                             bool is_nullable) {
+    return ReduceIfReachableAnyConvertExtern(input, is_shared, is_nullable);
   }
 
-  V<Object> ExternConvertAny(V<Object> input) {
-    return ReduceIfReachableExternConvertAny(input);
+  V<Object> ExternConvertAny(V<Object> input, bool is_nullable) {
+    return ReduceIfReachableExternConvertAny(input, is_nullable);
   }
 
   template <typename T>
@@ -5030,20 +5245,52 @@ class TurboshaftAssemblerOpInterface
     return ReduceIfReachableWasmTypeAnnotation(value, type);
   }
 
+  // Identity operation that carries a pre-call FrameState for JS-to-Wasm
+  // wrapper inlining.
+  V<Object> ProcessWasmArgument(V<Object> value,
+                                V<EagerFrameState> frame_state) {
+    return ReduceIfReachableProcessWasmArgument(value, frame_state);
+  }
+
   V<Any> StructGet(V<WasmStructNullable> object, const wasm::StructType* type,
                    wasm::ModuleTypeIndex type_index, int field_index,
                    bool is_signed, CheckForNull null_check,
                    std::optional<AtomicMemoryOrder> memory_order) {
-    return ReduceIfReachableStructGet(object, type, type_index, field_index,
-                                      is_signed, null_check, memory_order);
+    return ReduceIfReachableStructGet(object, OptionalV<EagerFrameState>{},
+                                      type, type_index, field_index, is_signed,
+                                      null_check, memory_order);
+  }
+
+  V<Any> StructGet(V<WasmStructNullable> object,
+                   OptionalV<EagerFrameState> frame_state,
+                   const wasm::StructType* type,
+                   wasm::ModuleTypeIndex type_index, int field_index,
+                   bool is_signed, CheckForNull null_check,
+                   std::optional<AtomicMemoryOrder> memory_order) {
+    return ReduceIfReachableStructGet(object, frame_state, type, type_index,
+                                      field_index, is_signed, null_check,
+                                      memory_order);
   }
 
   void StructSet(V<WasmStructNullable> object, V<Any> value,
                  const wasm::StructType* type, wasm::ModuleTypeIndex type_index,
                  int field_index, CheckForNull null_check,
-                 std::optional<AtomicMemoryOrder> memory_order) {
-    ReduceIfReachableStructSet(object, value, type, type_index, field_index,
-                               null_check, memory_order);
+                 std::optional<AtomicMemoryOrder> memory_order,
+                 WriteBarrierKind write_barrier, StructSetOp::Kind kind) {
+    ReduceIfReachableStructSet(object, value, OptionalV<EagerFrameState>{},
+                               type, type_index, field_index, null_check,
+                               memory_order, write_barrier, kind);
+  }
+
+  void StructSet(V<WasmStructNullable> object,
+                 OptionalV<EagerFrameState> frame_state, V<Any> value,
+                 const wasm::StructType* type, wasm::ModuleTypeIndex type_index,
+                 int field_index, CheckForNull null_check,
+                 std::optional<AtomicMemoryOrder> memory_order,
+                 WriteBarrierKind write_barrier, StructSetOp::Kind kind) {
+    ReduceIfReachableStructSet(object, value, frame_state, type, type_index,
+                               field_index, null_check, memory_order,
+                               write_barrier, kind);
   }
 
   V<Any> StructAtomicRMW(V<WasmStructNullable> object, V<Any> value,
@@ -5061,43 +5308,104 @@ class TurboshaftAssemblerOpInterface
   V<Any> ArrayAtomicRMW(V<WasmArrayNullable> array, V<Word32> index,
                         V<Any> value, OptionalV<Any> expected,
                         ArrayAtomicRMWOp::BinOp bin_op,
-                        wasm::ValueType element_type,
+                        wasm::ValueType element_type, SharedFlag is_shared,
                         AtomicMemoryOrder memory_order) {
     return ReduceIfReachableArrayAtomicRMW(array, index, value, expected,
-                                           bin_op, element_type, memory_order);
+                                           bin_op, element_type, is_shared,
+                                           memory_order);
   }
 
   V<Any> ArrayGet(V<WasmArrayNullable> array, V<Word32> index,
                   const wasm::ArrayType* array_type, bool is_signed,
-                  std::optional<AtomicMemoryOrder> memory_order) {
+                  std::optional<AtomicMemoryOrder> memory_order,
+                  SharedFlag shared_base) {
     return ReduceIfReachableArrayGet(array, index, array_type, is_signed,
-                                     memory_order);
+                                     memory_order, shared_base);
   }
 
   void ArraySet(V<WasmArrayNullable> array, V<Word32> index, V<Any> value,
-                wasm::ValueType element_type,
-                std::optional<AtomicMemoryOrder> memory_order) {
-    ReduceIfReachableArraySet(array, index, value, element_type, memory_order);
+                wasm::ValueType element_type, SharedFlag is_shared,
+                std::optional<AtomicMemoryOrder> memory_order,
+                WriteBarrierKind write_barrier, ArraySetOp::Kind kind) {
+    ReduceIfReachableArraySet(array, index, value, element_type, is_shared,
+                              memory_order, write_barrier, kind);
   }
 
-  V<Word32> ArrayLength(V<WasmArrayNullable> array, CheckForNull null_check) {
-    return ReduceIfReachableArrayLength(array, null_check);
+  V<Word32> ArrayLength(V<WasmArrayNullable> array, CheckForNull null_check,
+                        SharedFlag shared_base) {
+    return ReduceIfReachableArrayLength(array, OptionalV<EagerFrameState>{},
+                                        null_check, shared_base);
+  }
+
+  V<Word32> ArrayLength(V<WasmArrayNullable> array,
+                        OptionalV<EagerFrameState> frame_state,
+                        CheckForNull null_check, SharedFlag shared_base) {
+    return ReduceIfReachableArrayLength(array, frame_state, null_check,
+                                        shared_base);
+  }
+
+  // Shared between the Wasm pipeline and the Wasm-in-JS body inlining.
+  void WasmBoundsCheckArray(V<WasmArrayNullable> array, V<Word32> index,
+                            wasm::ValueType array_type,
+                            OptionalV<EagerFrameState> frame_state = {}) {
+    if (V8_UNLIKELY(v8_flags.wasm_skip_bounds_checks)) {
+      if (array_type.is_nullable()) {
+        __ AssertNotNull(array, frame_state, array_type,
+                         TrapId::kTrapNullDereference);
+      }
+    } else {
+      V<Word32> length =
+          __ ArrayLength(array, frame_state,
+                         array_type.is_nullable() ? compiler::kWithNullCheck
+                                                  : compiler::kWithoutNullCheck,
+                         array_type.is_shared());
+      __ TrapIfNot(__ Uint32LessThan(index, length), frame_state,
+                   TrapId::kTrapArrayOutOfBounds);
+    }
+  }
+
+  // Shared between the Wasm pipeline and the Wasm-in-JS body inlining.
+  V<Any> WasmDefaultValue(wasm::ValueType type) {
+    switch (type.kind()) {
+      case wasm::kI8:
+      case wasm::kI16:
+      case wasm::kI32:
+        return __ Word32Constant(int32_t{0});
+      case wasm::kI64:
+        return __ Word64Constant(int64_t{0});
+      case wasm::kF16:
+      case wasm::kF32:
+        return __ Float32Constant(0.0f);
+      case wasm::kF64:
+        return __ Float64Constant(0.0);
+      case wasm::kRefNull:
+        return __ Null(type);
+      case wasm::kS128: {
+        uint8_t value[kSimd128Size] = {};
+        return __ Simd128Constant(value);
+      }
+      case wasm::kVoid:
+      case wasm::kRef:
+      case wasm::kBottom:
+      case wasm::kTop:
+        UNREACHABLE();
+    }
+    UNREACHABLE();
   }
 
   V<WasmArray> WasmAllocateArray(V<Map> rtt, ConstOrV<Word32> length,
-                                 const wasm::ArrayType* array_type,
-                                 bool is_shared) {
-    return ReduceIfReachableWasmAllocateArray(rtt, resolve(length), array_type,
-                                              is_shared);
+                                 const wasm::ArrayType* array_type) {
+    return ReduceIfReachableWasmAllocateArray(rtt, resolve(length), array_type);
   }
 
   V<WasmStruct> WasmAllocateStruct(V<Map> rtt,
                                    const wasm::StructType* struct_type,
-                                   bool is_shared) {
-    return ReduceIfReachableWasmAllocateStruct(rtt, struct_type, is_shared);
+                                   wasm::ModuleTypeIndex type_index) {
+    return ReduceIfReachableWasmAllocateStruct(rtt, struct_type, type_index);
   }
 
-  V<WasmFuncRef> WasmRefFunc(V<Object> wasm_instance, uint32_t function_index) {
+  V<WasmFuncRef> WasmRefFunc(V<WasmTrustedInstanceData> wasm_instance,
+                             uint32_t function_index) {
     return ReduceIfReachableWasmRefFunc(wasm_instance, function_index);
   }
 
@@ -5110,7 +5418,18 @@ class TurboshaftAssemblerOpInterface
     return ReduceIfReachableStringPrepareForGetCodeUnit(string);
   }
 
+  V<Object> LoadWasmTypeInfo(V<Map> map) {
+    int offset = offsetof(Map, constructor_or_back_pointer_or_native_context_);
+    return Load(map, LoadOp::Kind::TaggedBase().Immutable(),
+                MemoryRepresentation::TaggedPointer(), offset);
+  }
+#endif  // V8_ENABLE_WEBASSEMBLY
+
+#ifdef V8_ENABLE_SIMD128
   V<Simd128> Simd128Constant(const uint8_t value[kSimd128Size]) {
+    return ReduceIfReachableSimd128Constant(value);
+  }
+  V<Simd128> Simd128Constant(const std::array<uint8_t, kSimd128Size>& value) {
     return ReduceIfReachableSimd128Constant(value);
   }
 
@@ -5159,7 +5478,14 @@ class TurboshaftAssemblerOpInterface
     return ReduceIfReachableSimd128ReplaceLane(into, new_lane, kind, lane);
   }
 
-  OpIndex Simd128LaneMemory(V<WordPtr> base, V<WordPtr> index, V<WordPtr> value,
+  V<Simd128> Simd128MoveLane(V<Simd128> into, V<Simd128> from,
+                             Simd128MoveLaneOp::Kind kind, uint8_t into_lane,
+                             uint8_t from_lane) {
+    return ReduceIfReachableSimd128MoveLane(into, from, kind, into_lane,
+                                            from_lane);
+  }
+
+  OpIndex Simd128LaneMemory(V<WordPtr> base, V<WordPtr> index, V<Simd128> value,
                             Simd128LaneMemoryOp::Mode mode,
                             Simd128LaneMemoryOp::Kind kind,
                             Simd128LaneMemoryOp::LaneKind lane_kind,
@@ -5181,19 +5507,25 @@ class TurboshaftAssemblerOpInterface
                             const uint8_t shuffle[kSimd128Size]) {
     return ReduceIfReachableSimd128Shuffle(left, right, kind, shuffle);
   }
+  V<Simd128> Simd128Shuffle(V<Simd128> left, V<Simd128> right,
+                            Simd128ShuffleOp::Kind kind,
+                            const std::array<uint8_t, kSimd128Size>& shuffle) {
+    return ReduceIfReachableSimd128Shuffle(left, right, kind, shuffle);
+  }
 
-#if V8_ENABLE_WASM_DEINTERLEAVED_MEM_OPS
   V<Simd256> Simd128LoadPairDeinterleave(
       V<WordPtr> base, V<WordPtr> index, LoadOp::Kind load_kind,
       Simd128LoadPairDeinterleaveOp::Kind kind) {
     return ReduceIfReachableSimd128LoadPairDeinterleave(base, index, load_kind,
                                                         kind);
   }
-#endif  // V8_ENABLE_WASM_DEINTERLEAVED_MEM_OPS
 
   // SIMD256
-#if V8_ENABLE_WASM_SIMD256_REVEC
+#if V8_ENABLE_SIMD256
   V<Simd256> Simd256Constant(const uint8_t value[kSimd256Size]) {
+    return ReduceIfReachableSimd256Constant(value);
+  }
+  V<Simd256> Simd256Constant(const std::array<uint8_t, kSimd256Size>& value) {
     return ReduceIfReachableSimd256Constant(value);
   }
 
@@ -5214,8 +5546,8 @@ class TurboshaftAssemblerOpInterface
   }
 
   V<Simd256> Simd256Unary(V<Simd128> input, Simd256UnaryOp::Kind kind) {
-    DCHECK_GE(kind, Simd256UnaryOp::Kind::kFirstSignExtensionOp);
-    DCHECK_LE(kind, Simd256UnaryOp::Kind::kLastSignExtensionOp);
+    DCHECK_GE(kind, Simd256UnaryOp::Kind::kFirstExtensionOp);
+    DCHECK_LE(kind, Simd256UnaryOp::Kind::kLastExtensionOp);
     return ReduceIfReachableSimd256Unary(input, kind);
   }
 
@@ -5226,8 +5558,8 @@ class TurboshaftAssemblerOpInterface
 
   V<Simd256> Simd256Binop(V<Simd128> left, V<Simd128> right,
                           Simd256BinopOp::Kind kind) {
-    DCHECK_GE(kind, Simd256BinopOp::Kind::kFirstSignExtensionOp);
-    DCHECK_LE(kind, Simd256BinopOp::Kind::kLastSignExtensionOp);
+    DCHECK_GE(kind, Simd256BinopOp::Kind::kFirstExtensionOp);
+    DCHECK_LE(kind, Simd256BinopOp::Kind::kLastExtensionOp);
     return ReduceIfReachableSimd256Binop(left, right, kind);
   }
 
@@ -5264,11 +5596,23 @@ class TurboshaftAssemblerOpInterface
     return ReduceIfReachableSimd256Unpack(left, right, kind);
   }
 #endif  // V8_TARGET_ARCH_X64
-#endif  // V8_ENABLE_WASM_SIMD256_REVEC
+#endif  // V8_ENABLE_SIMD256
+#endif  // V8_ENABLE_SIMD128
 
-  V<WasmTrustedInstanceData> WasmInstanceDataParameter() {
-    return Parameter(wasm::kWasmInstanceDataParameterIndex,
-                     RegisterRepresentation::Tagged());
+#ifdef V8_ENABLE_WEBASSEMBLY
+  // Retrieves the Wasm trusted instance data.
+  // - In the regular Wasm pipeline, this is passed as a function parameter.
+  // - In the JS pipeline (during Wasm-in-JS inlining), the JS function does not
+  //   receive the Wasm instance as a parameter. Instead, we use the
+  //   compile-time constant instance from the PipelineData and embed it.
+  V<WasmTrustedInstanceData> WasmInstanceData() {
+    if (Asm().data()->is_wasm()) {
+      return Parameter(wasm::kWasmInstanceDataParameterIndex,
+                       RegisterRepresentation::Tagged());
+    } else {
+      DCHECK(!Asm().data()->wasm_instance().is_null());
+      return HeapConstant(Asm().data()->wasm_instance());
+    }
   }
 
   OpIndex LoadStackPointer() { return ReduceIfReachableLoadStackPointer(); }
@@ -5280,6 +5624,8 @@ class TurboshaftAssemblerOpInterface
   V<None> WasmIncCoverageCounter(Address counter_addr) {
     return ReduceIfReachableWasmIncCoverageCounter(counter_addr);
   }
+
+  V<WordPtr> WasmFXArgBuffer() { return ReduceIfReachableWasmFXArgBuffer(); }
 #endif  // V8_ENABLE_WEBASSEMBLY
 
 #ifdef V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA
@@ -5308,6 +5654,9 @@ class TurboshaftAssemblerOpInterface
   V<Float64> resolve(const ConstOrV<Float64>& v) {
     return v.is_constant() ? Float64Constant(v.constant_value()) : v.value();
   }
+  V<Smi> resolve(const ConstOrV<Smi>& v) {
+    return v.is_constant() ? SmiConstant(v.constant_value()) : v.value();
+  }
 
   void CanonicalizeEmbeddedBuiltinsConstantIfNeeded(Handle<HeapObject> object) {
     Isolate* isolate = __ data() -> isolate();
@@ -5316,30 +5665,200 @@ class TurboshaftAssemblerOpInterface
     CanonicalizeEmbeddedBuiltinsConstantIfNeededImpl(isolate, object);
   }
 
+  // These methods are used by the assembler macros (BIND, BIND_LOOP, GOTO,
+  // GOTO_IF).
+  template <typename L>
+  auto ControlFlowHelper_Bind(
+      L& label, SourceLocation bind_location = SourceLocation::CurrentIfDebug())
+      -> base::prepend_tuple_type<bool, typename L::values_t> {
+    // LoopLabels need to be bound with `BIND_LOOP` instead of `BIND`.
+    static_assert(!L::is_loop);
+    return label.Bind(Asm(), bind_location);
+  }
+
+  template <typename L>
+  auto ControlFlowHelper_BindLoop(
+      L& label, SourceLocation bind_location = SourceLocation::CurrentIfDebug())
+      -> base::prepend_tuple_type<bool, typename L::values_t> {
+    // Only LoopLabels can be bound with `BIND_LOOP`. Otherwise use `BIND`.
+    static_assert(L::is_loop);
+    return label.BindLoop(Asm(), bind_location);
+  }
+
+  template <typename L>
+  void ControlFlowHelper_EndLoop(L& label) {
+    static_assert(L::is_loop);
+    label.EndLoop(Asm());
+  }
+
+  template <ForeachIterable<assembler_t> It>
+  auto ControlFlowHelper_Foreach(It iterable) {
+    // We need to take ownership over the `iterable` instance as we need to make
+    // sure that the `ControlFlowHelper_Foreach` and
+    // `ControlFlowHelper_EndForeachLoop` functions operate on the same object.
+    // This can potentially involve copying the `iterable` if it is not moved to
+    // the `FOREACH` macro. `ForeachIterable`s should be cheap to copy and they
+    // MUST NOT emit any code in their constructors/destructors.
+#ifdef DEBUG
+    OpIndex next_index = Asm().output_graph().next_operation_index();
+    {
+      It temp_copy = iterable;
+      USE(temp_copy);
+    }
+    // Make sure we have not emitted any operations.
+    DCHECK_EQ(next_index, Asm().output_graph().next_operation_index());
+#endif
+
+    LoopLabelFor<typename It::iterator_type> loop_header(this);
+    Label<> loop_exit(this);
+
+    typename It::iterator_type begin = iterable.Begin(Asm());
+
+    ControlFlowHelper_Goto(loop_header, {begin});
+
+    auto bound_and_current_iterator = loop_header.BindLoop(Asm());
+    auto [bound] = base::tuple_head<1>(bound_and_current_iterator);
+    auto current_iterator = detail::unwrap_unary_tuple(
+        base::tuple_drop<1>(bound_and_current_iterator));
+    OptionalV<Word32> is_end = iterable.IsEnd(Asm(), current_iterator);
+    if (is_end.has_value()) {
+      ControlFlowHelper_GotoIf(is_end.value(), loop_exit, {});
+    }
+
+    typename It::value_type current_value =
+        iterable.Dereference(Asm(), current_iterator);
+
+    return detail::BuildResultTuple(
+        bound, std::move(iterable), std::move(loop_header),
+        std::move(loop_exit), current_iterator, current_value);
+  }
+
+  template <ForeachIterable<assembler_t> It>
+  void ControlFlowHelper_EndForeachLoop(
+      It iterable, LoopLabelFor<typename It::iterator_type>& header_label,
+      Label<>& exit_label, typename It::iterator_type current_iterator) {
+    typename It::iterator_type next_iterator =
+        iterable.Advance(Asm(), current_iterator);
+    ControlFlowHelper_Goto(header_label, {next_iterator});
+    ControlFlowHelper_EndLoop(header_label);
+    ControlFlowHelper_Bind(exit_label);
+  }
+
+  std::tuple<bool, LoopLabel<>, Label<>> ControlFlowHelper_While(
+      std::function<V<Word32>()> cond_builder) {
+    LoopLabel<> loop_header(this);
+    Label<> loop_exit(this);
+
+    ControlFlowHelper_Goto(loop_header, {});
+
+    auto [bound] = loop_header.BindLoop(Asm());
+    V<Word32> cond = cond_builder();
+    ControlFlowHelper_GotoIfNot(cond, loop_exit, {});
+
+    return std::make_tuple(bound, std::move(loop_header), std::move(loop_exit));
+  }
+
+  template <typename L1, typename L2>
+  void ControlFlowHelper_EndWhileLoop(L1& header_label, L2& exit_label) {
+    static_assert(L1::is_loop);
+    static_assert(!L2::is_loop);
+    ControlFlowHelper_Goto(header_label, {});
+    ControlFlowHelper_EndLoop(header_label);
+    ControlFlowHelper_Bind(exit_label);
+  }
+
+  template <typename L>
+  void ControlFlowHelper_Goto(L& label,
+                              const typename L::const_or_values_t& values) {
+    auto resolved_values = detail::ResolveAll(Asm(), values);
+    label.Goto(Asm(), resolved_values);
+  }
+
+  template <typename L>
+  void ControlFlowHelper_GotoIf(ConditionWithHint condition, L& label,
+                                const typename L::const_or_values_t& values) {
+    auto resolved_values = detail::ResolveAll(Asm(), values);
+    label.GotoIf(Asm(), condition.condition(), condition.hint(),
+                 resolved_values);
+  }
+
+  template <typename L>
+  void ControlFlowHelper_GotoIfNot(
+      ConditionWithHint condition, L& label,
+      const typename L::const_or_values_t& values) {
+    auto resolved_values = detail::ResolveAll(Asm(), values);
+    label.GotoIfNot(Asm(), condition.condition(), condition.hint(),
+                    resolved_values);
+  }
+
+  struct ControlFlowHelper_IfState {
+    block_t* else_block;
+    block_t* end_block;
+  };
+
+  bool ControlFlowHelper_BindIf(ConditionWithHint condition,
+                                ControlFlowHelper_IfState* state) {
+    block_t* then_block = Asm().NewBlock();
+    state->else_block = Asm().NewBlock();
+    state->end_block = Asm().NewBlock();
+    Asm().Branch(condition, then_block, state->else_block);
+    return Asm().Bind(then_block);
+  }
+
+  bool ControlFlowHelper_BindIfNot(ConditionWithHint condition,
+                                   ControlFlowHelper_IfState* state) {
+    block_t* then_block = Asm().NewBlock();
+    state->else_block = Asm().NewBlock();
+    state->end_block = Asm().NewBlock();
+    Asm().Branch(condition, state->else_block, then_block);
+    return Asm().Bind(then_block);
+  }
+
+  bool ControlFlowHelper_BindElse(ControlFlowHelper_IfState* state) {
+    block_t* else_block = state->else_block;
+    state->else_block = nullptr;
+    return Asm().Bind(else_block);
+  }
+
+  void ControlFlowHelper_FinishIfBlock(ControlFlowHelper_IfState* state) {
+    if (Asm().current_block() == nullptr) return;
+    Asm().Goto(state->end_block);
+  }
+
+  void ControlFlowHelper_EndIf(ControlFlowHelper_IfState* state) {
+    if (state->else_block) {
+      if (Asm().Bind(state->else_block)) {
+        Asm().Goto(state->end_block);
+      }
+    }
+    Asm().Bind(state->end_block);
+  }
+
  private:
 #ifdef DEBUG
-#define REDUCE_OP(Op)                                                        \
-  template <class... Args>                                                   \
-  V8_INLINE OpIndex ReduceIfReachable##Op(Args... args) {                    \
-    if (V8_UNLIKELY(Asm().generating_unreachable_operations())) {            \
-      if (V8_UNLIKELY(!Asm().conceptually_in_a_block())) {                   \
-        const auto location = SourceLocation::Current();                     \
-        V8_Fatal(location.FileName(), static_cast<int>(location.Line()),     \
-                 "TSA: Trying to emit an operation while no Block/Label is " \
-                 "bound. Most likely you are missing to Bind/BIND a new "    \
-                 "Block/Label after an unconditional jump.");                \
-      }                                                                      \
-      return OpIndex::Invalid();                                             \
-    }                                                                        \
-    OpIndex result = Asm().Reduce##Op(args...);                              \
-    if constexpr (!IsBlockTerminator(Opcode::k##Op)) {                       \
-      if (Asm().current_block() == nullptr) {                                \
-        /* The input operation was not a block terminator, but a reducer     \
-         * lowered it into a block terminator. */                            \
-        Asm().set_conceptually_in_a_block(true);                             \
-      }                                                                      \
-    }                                                                        \
-    return result;                                                           \
+#define REDUCE_OP(Op)                                                    \
+  template <class... Args>                                               \
+  V8_INLINE OpIndex ReduceIfReachable##Op(Args... args) {                \
+    if (V8_UNLIKELY(Asm().generating_unreachable_operations())) {        \
+      if (V8_UNLIKELY(!Asm().conceptually_in_a_block())) {               \
+        const auto location = SourceLocation::Current();                 \
+        FATAL_WITH_LOC(                                                  \
+            location,                                                    \
+            "TSA: Trying to emit an operation while no Block/Label is "  \
+            "bound. Most likely you are missing to Bind/BIND a new "     \
+            "Block/Label after an unconditional jump.");                 \
+      }                                                                  \
+      return OpIndex::Invalid();                                         \
+    }                                                                    \
+    OpIndex result = Asm().Reduce##Op(args...);                          \
+    if constexpr (!IsBlockTerminator(Opcode::k##Op)) {                   \
+      if (Asm().current_block() == nullptr) {                            \
+        /* The input operation was not a block terminator, but a reducer \
+         * lowered it into a block terminator. */                        \
+        Asm().set_conceptually_in_a_block(true);                         \
+      }                                                                  \
+    }                                                                    \
+    return result;                                                       \
   }
 #else
 #define REDUCE_OP(Op)                                                        \
@@ -5388,8 +5907,8 @@ class TurboshaftAssemblerOpInterface
   // instead of StoreElement.
   template <typename Base>
   void StoreElement(V<Base> object, const ElementAccess& access,
-                    ConstOrV<WordPtr> index, V<Any> value,
-                    bool is_array_buffer) {
+                    ConstOrV<WordPtr> index, V<Any> value, bool is_array_buffer,
+                    bool maybe_initializing_or_transitioning = false) {
     if constexpr (is_taggable_v<Base>) {
       DCHECK_EQ(access.base_is_tagged, BaseTaggedness::kTaggedBase);
     } else {
@@ -5401,7 +5920,8 @@ class TurboshaftAssemblerOpInterface
     MemoryRepresentation rep =
         MemoryRepresentation::FromMachineType(access.machine_type);
     Store(object, resolve(index), value, kind, rep, access.write_barrier_kind,
-          access.header_size, rep.SizeInBytesLog2());
+          access.header_size, rep.SizeInBytesLog2(),
+          maybe_initializing_or_transitioning);
   }
 
   // BranchAndBind should be called from GotoIf/GotoIfNot. It will insert a
@@ -5453,12 +5973,10 @@ struct AssemblerData {
   Graph& output_graph;
 };
 
-template <class Reducers>
+template <template <typename> typename... Reducers>
 class Assembler : public AssemblerData,
-                  public ReducerStack<Reducers>::type,
-                  public TurboshaftAssemblerOpInterface<Assembler<Reducers>> {
-  using Stack = typename ReducerStack<Reducers>::type;
-  using node_t = typename Stack::node_t;
+                  public ReducerStack<Assembler<Reducers...>, Reducers...> {
+  using Stack = ReducerStack<Assembler<Reducers...>, Reducers...>;
 
  public:
   explicit Assembler(PipelineData* data, Graph& input_graph,
@@ -5520,8 +6038,8 @@ class Assembler : public AssemblerData,
 #ifdef DEBUG
     // Did you forget to terminate the previous block?
     if (V8_UNLIKELY(current_block_ != nullptr)) {
-      V8_Fatal(
-          bind_location.FileName(), static_cast<int>(bind_location.Line()),
+      FATAL_WITH_LOC(
+          bind_location,
           "TSA: Cannot bind a new Block/Label without terminating the previous "
           "block. Most likely you are missing an unconditional Goto/GOTO.");
     }
@@ -5587,6 +6105,10 @@ class Assembler : public AssemblerData,
 #ifdef DEBUG
   int& intermediate_tracing_depth() { return intermediate_tracing_depth_; }
 #endif
+
+  IsSmiDecision DecideObjectIsSmi(V<Object> og_index) {
+    return turboshaft::DecideObjectIsSmi(__ output_graph(), og_index);
+  }
 
   // ReduceProjection eliminates projections to tuples and returns the
   // corresponding tuple input instead. We do this at the top of the stack to
@@ -5890,7 +6412,7 @@ class Assembler : public AssemblerData,
   base::Vector<EffectHandler> effect_handlers_for_next_call_;
 
   template <class Next>
-  friend class TSReducerBase;
+  friend class GraphEmitter;
   template <class AssemblerT>
   friend class CatchScopeImpl;
 };
@@ -5924,14 +6446,8 @@ class CatchScopeImpl {
   Block* catch_block = nullptr;
 #endif
 
-  template <class Reducers>
+  template <template <typename> typename... Reducers>
   friend class Assembler;
-};
-
-template <template <class> class... Reducers>
-class TSAssembler : public Assembler<reducer_list<Reducers..., TSReducerBase>> {
- public:
-  using Assembler<reducer_list<Reducers..., TSReducerBase>>::Assembler;
 };
 
 #include "src/compiler/turboshaft/undef-assembler-macros.inc"

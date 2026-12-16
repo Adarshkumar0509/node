@@ -45,11 +45,13 @@ function stat_resource(resource, statSync = fs.statSync) {
   return fs.fstatSync(resource);
 }
 
+function toSeconds(time) {
+  return typeof time === 'object' ? time.getTime() / 1000 : +time;
+}
+
 function check_mtime(resource, mtime, statSync) {
-  mtime = fs._toUnixTimestamp(mtime);
   const stats = stat_resource(resource, statSync);
-  const real_mtime = fs._toUnixTimestamp(stats.mtime);
-  return mtime - real_mtime;
+  return toSeconds(mtime) - toSeconds(stats.mtime);
 }
 
 function expect_errno(syscall, resource, err, errno) {
@@ -63,8 +65,8 @@ function expect_ok(syscall, resource, err, atime, mtime, statSync) {
   const mtime_diff = check_mtime(resource, mtime, statSync);
   assert(
     // Check up to single-second precision.
-    // Sub-second precision is OS and fs dependant.
-    !err && (mtime_diff < 2) || err && err.code === 'ENOSYS',
+    // Sub-second precision is OS and fs dependent.
+    !err && (Math.abs(mtime_diff) < 2) || err && err.code === 'ENOSYS',
     `FAILED: expect_ok ${util.inspect(arguments)}
      check_mtime: ${mtime_diff}`
   );
@@ -80,7 +82,12 @@ const cases = [
   [asPath, new Date()],
   [asPath, 123456.789],
   [asPath, stats.mtime],
-  [asPath, '123456', -1],
+  // AIX rejects pre-epoch timestamps with EINVAL.
+  ...(common.isAIX ? [] : [
+    [asPath, '123456', -1],
+    [asPath, -1234567890],
+    [asPath, new Date('1969-07-20T20:17:40Z')],
+  ]),
   [asPath, new Date('2017-04-08T17:59:38.008Z')],
   [asUrl, new Date()],
 ];

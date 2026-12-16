@@ -27,7 +27,7 @@
 #include "src/heap/memory-allocator.h"
 #include "src/heap/memory-chunk-inl.h"
 #include "src/heap/memory-chunk-layout.h"
-#include "src/heap/mutable-page-metadata.h"
+#include "src/heap/mutable-page.h"
 #include "src/heap/new-spaces-inl.h"
 #include "src/heap/paged-spaces-inl.h"
 #include "src/heap/read-only-heap.h"
@@ -35,8 +35,10 @@
 #include "src/heap/spaces-inl.h"
 #include "src/objects/allocation-site-inl.h"
 #include "src/objects/cell-inl.h"
-#include "src/objects/objects-inl.h"
+#include "src/objects/map-word-inl.h"
+#include "src/objects/object-predicates-inl.h"
 #include "src/objects/slots-inl.h"
+#include "src/objects/templates.h"
 #include "src/objects/visitors-inl.h"
 #include "src/roots/static-roots.h"
 #include "src/utils/allocation.h"
@@ -66,14 +68,18 @@ bool Heap::IsMainThread() const {
   return isolate()->thread_id() == ThreadId::Current();
 }
 
-uint64_t Heap::external_memory() const { return external_memory_.total(); }
+uint64_t Heap::external_memory() const {
+  return external_memory_total_.load(std::memory_order_relaxed);
+}
 
 RootsTable& Heap::roots_table() { return isolate()->roots_table(); }
 
-#define ROOT_ACCESSOR(Type, name, CamelName)                     \
-  Tagged<Type> Heap::name() {                                    \
-    return TrustedCast<Type>(                                    \
-        Tagged<Object>(roots_table()[RootIndex::k##CamelName])); \
+#define ROOT_ACCESSOR(Type, name, CamelName)                    \
+  Tagged<Type> Heap::name() {                                   \
+    Tagged<Object> obj =                                        \
+        Tagged<Object>(roots_table()[RootIndex::k##CamelName]); \
+    DCHECK_WITH_SANDBOX_ACCESS(NullOrIs<Type>(obj));            \
+    return UncheckedCast<Type>(obj);                            \
   }
 
 MUTABLE_ROOT_LIST(ROOT_ACCESSOR)
@@ -131,8 +137,15 @@ void Heap::SetMessageListeners(Tagged<ArrayList> value) {
 }
 
 void Heap::SetFunctionsMarkedForManualOptimization(Tagged<Object> hash_table) {
-  DCHECK(IsObjectHashTable(hash_table) || IsUndefined(hash_table, isolate()));
+  DCHECK(IsObjectHashTable(hash_table) || IsUndefined(hash_table));
   roots_table()[RootIndex::kFunctionsMarkedForManualOptimization] =
+      hash_table.ptr();
+}
+
+void Heap::SetFunctionsMarkedForDisabledEagerInlining(
+    Tagged<Object> hash_table) {
+  DCHECK(IsObjectHashTable(hash_table) || IsUndefined(hash_table));
+  roots_table()[RootIndex::kFunctionsMarkedForDisabledEagerInlining] =
       hash_table.ptr();
 }
 
@@ -144,22 +157,45 @@ void Heap::SetDoubleStringCache(Tagged<DoubleStringCache> cache) {
   set_double_string_cache(cache);
 }
 
+void Heap::SetCachedBigIntDivisor(Tagged<BigInt> divisor) {
+  set_cached_bigint_divisor(divisor);
+}
+
+void Heap::SetNextCachedBigIntDivisor(Tagged<BigInt> divisor) {
+  set_next_cached_bigint_divisor(divisor);
+}
+
+void Heap::SetRegExpSplitCache(Tagged<FixedArray> cache) {
+  set_regexp_split_cache(cache);
+}
+
 #if V8_ENABLE_WEBASSEMBLY
 void Heap::SetWasmCanonicalRtts(Tagged<WeakFixedArray> rtts) {
   set_wasm_canonical_rtts(rtts);
+}
+void Heap::SetWasmSharedCanonicalRtts(Tagged<WeakFixedArray> rtts) {
+  set_wasm_shared_canonical_rtts(rtts);
 }
 void Heap::SetJSToWasmWrappers(Tagged<WeakFixedArray> js_to_wasm_wrappers) {
   set_js_to_wasm_wrappers(js_to_wasm_wrappers);
 }
 #endif  // V8_ENABLE_WEBASSEMBLY
 
-PagedSpace* Heap::paged_space(int idx) const {
-  DCHECK(idx == OLD_SPACE || idx == CODE_SPACE || idx == SHARED_SPACE ||
-         idx == TRUSTED_SPACE || idx == SHARED_TRUSTED_SPACE);
-  return static_cast<PagedSpace*>(space_[idx].get());
+PagedSpace* Heap::paged_space(int index) const {
+  DCHECK(index == OLD_SPACE || index == CODE_SPACE || index == SHARED_SPACE ||
+         index == TRUSTED_SPACE || index == SHARED_TRUSTED_SPACE);
+  return static_cast<PagedSpace*>(space_[index].get());
 }
 
-Space* Heap::space(int idx) const { return space_[idx].get(); }
+Space* Heap::space(int index) const {
+  DCHECK_LE(AllocationSpace::FIRST_SPACE, index);
+  DCHECK_LE(index, AllocationSpace::LAST_SPACE);
+  return space_[index].get();
+}
+
+Space* Heap::space(AllocationSpace allocation_space) const {
+  return space(static_cast<int>(allocation_space));
+}
 
 inline const base::AddressRegion& Heap::code_region() {
   static constexpr base::AddressRegion kEmptyRegion;
@@ -171,12 +207,7 @@ Address Heap::code_range_base() {
 }
 
 int Heap::MaxRegularHeapObjectSize(AllocationType allocation) {
-  if (allocation == AllocationType::kCode) {
-    DCHECK_EQ(MemoryChunkLayout::MaxRegularCodeObjectSize(),
-              max_regular_code_object_size_);
-    return max_regular_code_object_size_;
-  }
-  return kMaxRegularHeapObjectSize;
+  return heap_allocator_->MaxRegularHeapObjectSize(allocation);
 }
 
 AllocationResult Heap::AllocateRaw(int size_in_bytes, AllocationType type,
@@ -203,10 +234,6 @@ void Heap::RegisterExternalString(Tagged<String> string) {
 void Heap::FinalizeExternalString(Tagged<String> string) {
   DCHECK(IsExternalString(string));
   Tagged<ExternalString> ext_string = Cast<ExternalString>(string);
-  PageMetadata* page = PageMetadata::FromHeapObject(string);
-  page->DecrementExternalBackingStoreBytes(
-      ExternalBackingStoreType::kExternalString,
-      ext_string->ExternalPayloadSize());
   ext_string->DisposeResource(isolate());
 }
 
@@ -266,8 +293,7 @@ Heap* Heap::FromWritableHeapObject(Tagged<HeapObject> obj) {
   // TODO(leszeks): It's probably not right to use the current Isolate to infer
   // the current heap from an object, rather than reading the heap from the
   // current isolate directly.
-  MemoryChunkMetadata* chunk =
-      MemoryChunkMetadata::FromHeapObject(Isolate::Current(), obj);
+  BasePage* chunk = BasePage::FromHeapObject(Isolate::Current(), obj);
   // RO_SPACE can be shared between heaps, so we can't use RO_SPACE objects to
   // find a heap. The exception is when the ReadOnlySpace is writeable, during
   // bootstrapping, so explicitly allow this case.
@@ -277,9 +303,9 @@ Heap* Heap::FromWritableHeapObject(Tagged<HeapObject> obj) {
   return heap;
 }
 
-void Heap::CopyBlock(Address dst, Address src, size_t byte_size) {
-  DCHECK(IsAligned(byte_size, kTaggedSize));
-  CopyTagged(dst, src, byte_size / kTaggedSize);
+void Heap::CopyBlock(Address dst, Address src, SafeHeapObjectSize byte_size) {
+  DCHECK(IsAligned(byte_size.value(), kTaggedSize));
+  CopyTagged(dst, src, byte_size.value() / kTaggedSize);
 }
 
 bool Heap::IsPendingAllocationInternal(Tagged<HeapObject> object) {
@@ -288,56 +314,14 @@ bool Heap::IsPendingAllocationInternal(Tagged<HeapObject> object) {
   MemoryChunk* chunk = MemoryChunk::FromHeapObject(object);
   if (chunk->InReadOnlySpace()) return false;
 
-  BaseSpace* base_space = chunk->Metadata(isolate())->owner();
-  Address addr = object.address();
-
-  switch (base_space->identity()) {
-    case NEW_SPACE: {
-      return allocator()->new_space_allocator()->IsPendingAllocation(addr);
-    }
-
-    case OLD_SPACE: {
-      return allocator()->old_space_allocator()->IsPendingAllocation(addr);
-    }
-
-    case CODE_SPACE: {
-      return allocator()->code_space_allocator()->IsPendingAllocation(addr);
-    }
-
-    case TRUSTED_SPACE: {
-      return allocator()->trusted_space_allocator()->IsPendingAllocation(addr);
-    }
-
-    case LO_SPACE:
-    case CODE_LO_SPACE:
-    case TRUSTED_LO_SPACE:
-    case NEW_LO_SPACE: {
-      LargeObjectSpace* large_space =
-          static_cast<LargeObjectSpace*>(base_space);
-      base::MutexGuard guard(large_space->pending_allocation_mutex());
-      return addr == large_space->pending_object();
-    }
-
-    case SHARED_SPACE:
-    case SHARED_LO_SPACE:
-    case SHARED_TRUSTED_SPACE:
-    case SHARED_TRUSTED_LO_SPACE:
-      // TODO(v8:13267): Ensure that all shared space objects have a memory
-      // barrier after initialization.
-      return false;
-
-    case RO_SPACE:
-      UNREACHABLE();
-  }
-
-  UNREACHABLE();
+  return IsPendingAllocationSlow(object, chunk);
 }
 
 bool Heap::IsPendingAllocation(Tagged<HeapObject> object) {
   bool result = IsPendingAllocationInternal(object);
   if (v8_flags.trace_pending_allocations && result) {
     StdoutStream{} << "Pending allocation: " << std::hex << "0x" << object.ptr()
-                   << "\n";
+                   << std::dec << "\n";
   }
   return result;
 }
@@ -358,12 +342,10 @@ void Heap::ExternalStringTable::AddString(Tagged<String> string) {
 
   DCHECK(IsExternalString(string));
   DCHECK(!Contains(string));
+  DCHECK(!HeapLayout::InYoungGeneration(string));
 
-  if (HeapLayout::InYoungGeneration(string)) {
-    young_strings_.push_back(string);
-  } else {
-    old_strings_.push_back(string);
-  }
+  old_strings_.push_back(string);
+  bytes_ += string->length();
 }
 
 Tagged<Boolean> Heap::ToBoolean(bool condition) {
@@ -384,20 +366,6 @@ uint32_t Heap::GetNextTemplateSerialNumber() {
   DCHECK_NE(next_serial_number, TemplateInfo::kUninitializedSerialNumber);
   set_next_template_serial_number(Smi::FromInt(next_serial_number));
   return next_serial_number;
-}
-
-void Heap::IncrementExternalBackingStoreBytes(ExternalBackingStoreType type,
-                                              size_t amount) {
-  base::CheckedIncrement(&backing_store_bytes_, static_cast<uint64_t>(amount),
-                         std::memory_order_relaxed);
-  // TODO(mlippautz): Implement interrupt for global memory allocations that can
-  // trigger garbage collections.
-}
-
-void Heap::DecrementExternalBackingStoreBytes(ExternalBackingStoreType type,
-                                              size_t amount) {
-  base::CheckedDecrement(&backing_store_bytes_, static_cast<uint64_t>(amount),
-                         std::memory_order_relaxed);
 }
 
 AlwaysAllocateScope::AlwaysAllocateScope(Heap* heap) : heap_(heap) {

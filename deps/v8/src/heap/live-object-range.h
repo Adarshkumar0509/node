@@ -7,13 +7,15 @@
 
 #include <utility>
 
+#include "src/common/globals.h"
 #include "src/heap/marking.h"
 #include "src/objects/heap-object.h"
 
 namespace v8::internal {
 
-class PageMetadata;
+class NormalPage;
 
+template <ConcurrencyMode kConcurrencyMode>
 class LiveObjectRange final {
  public:
   class iterator final {
@@ -24,7 +26,7 @@ class LiveObjectRange final {
     using iterator_category = std::forward_iterator_tag;
 
     inline iterator();
-    explicit inline iterator(const PageMetadata* page);
+    explicit inline iterator(const NormalPage* page);
 
     inline iterator& operator++();
     inline iterator operator++(int);
@@ -35,32 +37,32 @@ class LiveObjectRange final {
     bool operator!=(iterator other) const { return !(*this == other); }
 
     value_type operator*() {
-      return std::make_pair(
-          current_object_,
-          SafeHeapObjectSize(static_cast<uint32_t>(current_size_)));
+      return std::make_pair(current_object_, SafeHeapObjectSize(current_size_));
     }
 
    private:
     inline bool AdvanceToNextMarkedObject();
     inline void AdvanceToNextValidObject();
+    static inline std::pair<Tagged<Map>, SafeHeapObjectSize> ReadMapAndSize(
+        Tagged<HeapObject> object);
 
-    const PageMetadata* const page_ = nullptr;
+    const NormalPage* const page_ = nullptr;
     const MarkBit::CellType* const cells_ = nullptr;
     const PtrComprCageBase cage_base_;
     MarkingBitmap::CellIndex current_cell_index_ = 0;
     MarkingBitmap::CellType current_cell_ = 0;
     Tagged<HeapObject> current_object_;
     Tagged<Map> current_map_;
-    int current_size_ = 0;
+    uint32_t current_size_ = 0;
   };
 
-  explicit LiveObjectRange(const PageMetadata* page) : page_(page) {}
+  explicit LiveObjectRange(const NormalPage* page) : page_(page) {}
 
   inline iterator begin();
   inline iterator end();
 
  private:
-  const PageMetadata* const page_;
+  const NormalPage* const page_;
 };
 
 }  // namespace v8::internal

@@ -6,13 +6,15 @@
 #define V8_OBJECTS_NAME_H_
 
 #include <atomic>
+#include <iosfwd>
+#include <span>
 
 #include "src/base/bit-field.h"
 #include "src/common/globals.h"
+#include "src/objects/bit-field-group.h"
 #include "src/objects/objects.h"
 #include "src/objects/primitive-heap-object.h"
 #include "src/utils/utils.h"
-#include "torque-generated/bit-fields.h"
 
 // Has to be the last include (doesn't have include guards):
 #include "src/objects/object-macros.h"
@@ -20,20 +22,67 @@
 namespace v8 {
 namespace internal {
 
-namespace compiler {
-class WasmGraphBuilder;
-}
+namespace compiler::turboshaft {
+class AccessBuilderTS;
+}  // namespace compiler::turboshaft
 
 namespace maglev {
 class MaglevGraphBuilder;
+template <typename BaseT>
+class MaglevReducer;
 struct VirtualNameShape;
 }
 
 class SharedStringAccessGuardIfNeeded;
 
+// The privateness kind of a symbol.
+enum class PrivateSymbolKind : uint8_t {
+  // Public == not private.
+  //
+  // This will be well-known symbols (e.g. Symbol.iterator) and user-generated
+  // symbols (e.g. new Symbol). Keyed lookup works the same as for strings.
+  kPublic,
+
+  // The remaining symbol kinds are private. Private symbols can only be used to
+  // designate own properties of objects.
+
+  // Internal private symbols, used by V8 for various reasons, e.g. as pseudo
+  // names for transitions, or storing internal slots.
+  //
+  // Internal symbols do not throw on missing property access.
+  kInternal,
+
+  // Private field name symbols represent private fields in classes, i.e.
+  //
+  //   class C {
+  //     #private = 1;
+  //     get_value() {
+  //       return this.#private;
+  //     }
+  //   }
+  //
+  // Private names throw on missing property access.
+  kFieldName,
+
+  // Brand symbols are similar to private field name symbols, but are used for
+  // validating access to private methods and storing information about the
+  // private methods.
+  //
+  // This is an optimisation relative to the spec, which would insert one
+  // private symbol per name onto the instance. Brands are expected to behave
+  // the same as private field names, aside from not being directly accessible
+  // from user code, and not emitted in lists of private fields.
+  kBrand,
+};
+
+V8_EXPORT_PRIVATE std::ostream& operator<<(std::ostream& os,
+                                           PrivateSymbolKind kind);
+
 // The Name abstract class captures anything that can be used as a property
 // name, i.e., strings and symbols.  All names store a hash value.
 V8_OBJECT class Name : public PrimitiveHeapObject {
+  V8_IT_ABSTRACT;
+
  public:
   // Tells whether the hash code has been computed.
   // Note: Use TryGetHash() whenever you want to use the hash, instead of a
@@ -62,7 +111,7 @@ V8_OBJECT class Name : public PrimitiveHeapObject {
   }
 
   // Sets the hash field only if it is empty. Otherwise does nothing.
-  inline void set_raw_hash_field_if_empty(uint32_t hash);
+  void set_raw_hash_field_if_empty(uint32_t hash);
 
   // Returns a hash value used for the property table (same as Hash()), assumes
   // the hash is already computed.
@@ -89,15 +138,12 @@ V8_OBJECT class Name : public PrimitiveHeapObject {
   // that don't have the flag.
   inline bool IsInteresting(Isolate* isolate);
 
-  // If the name is private, it can only name own properties.
-  inline bool IsPrivate();
+  // If the name is private, it can only name own properties. This is any
+  // private kind, see PrivateSymbolKind.
+  inline bool IsAnyPrivate();
 
-  // If the name is a private name, it should behave like a private
-  // symbol but also throw on property access miss.
-  inline bool IsPrivateName();
-
-  // If the name is a private brand, it should behave like a private name
-  // symbol but is filtered out when generating list of private fields.
+  inline bool IsPrivateInternal();
+  inline bool IsAnyPrivateName();
   inline bool IsPrivateBrand();
 
   static inline bool ContainsCachedArrayIndex(uint32_t hash);
@@ -112,7 +158,7 @@ V8_OBJECT class Name : public PrimitiveHeapObject {
   DECL_VERIFIER(Name)
   DECL_PRINTER(Name)
   void NameShortPrint();
-  int NameShortPrint(base::Vector<char> str);
+  int NameShortPrint(std::span<char> str);
 
   // Mask constant for checking if a name has a computed hash code and the type
   // of information stored in the hash field. The least significant bit
@@ -124,28 +170,6 @@ V8_OBJECT class Name : public PrimitiveHeapObject {
     kForwardingIndex = 0b01,
     kEmpty = 0b11
   };
-
-  using HashFieldTypeBits = base::BitField<HashFieldType, 0, 2>;
-  using HashBits =
-      HashFieldTypeBits::Next<uint32_t, kBitsPerInt - HashFieldTypeBits::kSize>;
-
-  static constexpr int kHashNotComputedMask = 1;
-  // Value of empty hash field indicating that the hash is not computed.
-  static constexpr int kEmptyHashField =
-      HashFieldTypeBits::encode(HashFieldType::kEmpty);
-
-  // Empty hash and forwarding indices can not be used as hash.
-  static_assert((kEmptyHashField & kHashNotComputedMask) != 0);
-  static_assert((HashFieldTypeBits::encode(HashFieldType::kForwardingIndex) &
-                 kHashNotComputedMask) != 0);
-
-  using IsInternalizedForwardingIndexBit = HashFieldTypeBits::Next<bool, 1>;
-  using IsExternalForwardingIndexBit =
-      IsInternalizedForwardingIndexBit::Next<bool, 1>;
-  using ForwardingIndexValueBits = IsExternalForwardingIndexBit::Next<
-      unsigned int, kBitsPerInt - HashFieldTypeBits::kSize -
-                        IsInternalizedForwardingIndexBit::kSize -
-                        IsExternalForwardingIndexBit::kSize>;
 
   // Array index strings this short can keep their index in the hash field.
   static const int kMaxCachedArrayIndexLength = 7;
@@ -167,17 +191,76 @@ V8_OBJECT class Name : public PrimitiveHeapObject {
   // For strings which are array indexes the hash value has the string length
   // mixed into the hash, mainly to avoid a hash value of zero which would be
   // the case for the string '0'. 24 bits are used for the array index value.
-  static const int kArrayIndexValueBits = 24;
+  static constexpr int kArrayIndexValueBits = 24;
+  // Mask for extracting the lower kArrayIndexValueBits of a value.
+  static constexpr uint32_t kArrayIndexValueMask =
+      (1u << kArrayIndexValueBits) - 1;
+#ifdef V8_ENABLE_SEEDED_ARRAY_INDEX_HASH
+  // Half-width shift used by the seeded xorshift-multiply mixing.
+  static constexpr int kArrayIndexHashShift = kArrayIndexValueBits / 2;
+  // The shift must be at least the half width for the xorshift to be an
+  // involution.
+  static_assert(kArrayIndexHashShift * 2 >= kArrayIndexValueBits,
+                "kArrayIndexHashShift must be at least half of "
+                "kArrayIndexValueBits");
+#endif  // V8_ENABLE_SEEDED_ARRAY_INDEX_HASH
+
+  struct Hash : BitFieldGroup<Hash, uint32_t> {
+    using BitFieldGroup::BitFieldGroup;
+
+    using HashFieldTypeBits = First<HashFieldType, 2>;
+
+    // Hash code view (kHash).
+    using HashBits =
+        HashFieldTypeBits::Next<uint32_t,
+                                kBitsPerInt - HashFieldTypeBits::kSize>;
+
+    // Array index view (kIntegerIndex).
+    using ArrayIndexValueBits =
+        HashFieldTypeBits::Next<unsigned int, kArrayIndexValueBits>;
+    using ArrayIndexLengthBits =
+        ArrayIndexValueBits::Next<unsigned int, kBitsPerInt -
+                                                    kArrayIndexValueBits -
+                                                    HashFieldTypeBits::kSize>;
+
+    // String forwarding table view (kForwardingIndex).
+    using IsInternalizedForwardingIndexBit = HashFieldTypeBits::Next<bool, 1>;
+    using IsExternalForwardingIndexBit =
+        IsInternalizedForwardingIndexBit::Next<bool, 1>;
+    using ForwardingIndexValueBits = IsExternalForwardingIndexBit::Next<
+        unsigned int, kBitsPerInt - HashFieldTypeBits::kSize -
+                          IsInternalizedForwardingIndexBit::kSize -
+                          IsExternalForwardingIndexBit::kSize>;
+
+    BIT_FIELD_GROUP_ACCESSORS(hash_field_type, HashFieldTypeBits)
+    BIT_FIELD_GROUP_ACCESSORS(array_index_value, ArrayIndexValueBits)
+    BIT_FIELD_GROUP_ACCESSORS(array_index_length, ArrayIndexLengthBits)
+  };
+  // TODO(jgruber): Remove these aliases after migrating callers to Hash.
+  using HashFieldTypeBits = Hash::HashFieldTypeBits;
+  using HashBits = Hash::HashBits;
+  using IsInternalizedForwardingIndexBit =
+      Hash::IsInternalizedForwardingIndexBit;
+  using IsExternalForwardingIndexBit = Hash::IsExternalForwardingIndexBit;
+  using ForwardingIndexValueBits = Hash::ForwardingIndexValueBits;
+  using ArrayIndexValueBits = Hash::ArrayIndexValueBits;
+  using ArrayIndexLengthBits = Hash::ArrayIndexLengthBits;
+
+  static constexpr int kHashNotComputedMask = 1;
+  // Value of empty hash field indicating that the hash is not computed.
+  static constexpr int kEmptyHashField =
+      HashFieldTypeBits::encode(HashFieldType::kEmpty);
+
+  // Empty hash and forwarding indices can not be used as hash.
+  static_assert((kEmptyHashField & kHashNotComputedMask) != 0);
+  static_assert((HashFieldTypeBits::encode(HashFieldType::kForwardingIndex) &
+                 kHashNotComputedMask) != 0);
+
   static const int kArrayIndexLengthBits =
       kBitsPerInt - kArrayIndexValueBits - HashFieldTypeBits::kSize;
 
   static_assert(kArrayIndexLengthBits > 0);
   static_assert(kMaxArrayIndexSize < (1 << kArrayIndexLengthBits));
-
-  using ArrayIndexValueBits =
-      HashFieldTypeBits::Next<unsigned int, kArrayIndexValueBits>;
-  using ArrayIndexLengthBits =
-      ArrayIndexValueBits::Next<unsigned int, kArrayIndexLengthBits>;
 
   // Check that kMaxCachedArrayIndexLength + 1 is a power of two so we
   // could use a mask to test if the length of string is less than or equal to
@@ -211,6 +294,11 @@ V8_OBJECT class Name : public PrimitiveHeapObject {
   // The value returned is always a computed hash, even if the value stored is
   // a forwarding index.
   inline uint32_t EnsureRawHash();
+  // If `out_one_byte_content` is non-null and the hasher actually scans the
+  // content here, it is set to true iff the content fits in one byte. Stays
+  // untouched on the early-return paths (hash already computed, hashed via
+  // the forwarding table, length > kMaxHashCalcLength).
+  inline uint32_t EnsureRawHash(bool* out_one_byte_content);
   inline uint32_t EnsureRawHash(const SharedStringAccessGuardIfNeeded&);
   inline uint32_t RawHash();
 
@@ -228,42 +316,62 @@ V8_OBJECT class Name : public PrimitiveHeapObject {
 
  private:
   friend class V8HeapExplorer;
+  friend class Serializer;
   friend class CodeStubAssembler;
   friend class StringBuiltinsAssembler;
   friend class SandboxTesting;
   friend class maglev::MaglevGraphBuilder;
+  template <typename BaseT>
+  friend class maglev::MaglevReducer;
   friend class maglev::MaglevAssembler;
   friend struct maglev::VirtualNameShape;
   friend class compiler::AccessBuilder;
-  friend class compiler::WasmGraphBuilder;
   friend class TorqueGeneratedNameAsserts;
 
   inline uint32_t GetRawHashFromForwardingTable(uint32_t raw_hash) const;
 
-  std::atomic_uint32_t raw_hash_field_;
+  std::atomic<Hash> raw_hash_field_;
 } V8_OBJECT_END;
 
 inline bool IsUniqueName(Tagged<Name> obj);
-inline bool IsUniqueName(Tagged<Name> obj, PtrComprCageBase cage_base);
 
 // ES6 symbols.
 V8_OBJECT class Symbol : public Name {
  public:
-  using IsPrivateBit = base::BitField<bool, 0, 1>;
-  using IsWellKnownSymbolBit = IsPrivateBit::Next<bool, 1>;
-  using IsInPublicSymbolTableBit = IsWellKnownSymbolBit::Next<bool, 1>;
-  using IsInterestingSymbolBit = IsInPublicSymbolTableBit::Next<bool, 1>;
-  using IsPrivateNameBit = IsInterestingSymbolBit::Next<bool, 1>;
-  using IsPrivateBrandBit = IsPrivateNameBit::Next<bool, 1>;
+  struct Flags : BitFieldGroup<Flags, uint32_t> {
+    using BitFieldGroup::BitFieldGroup;
 
-  inline Tagged<PrimitiveHeapObject> description() const;
-  inline void set_description(Tagged<PrimitiveHeapObject> value,
+    using PrivateSymbolKindBits = First<PrivateSymbolKind, 2>;
+    using IsWellKnownSymbolBit = PrivateSymbolKindBits::Next<bool, 1>;
+    using IsInPublicSymbolTableBit = IsWellKnownSymbolBit::Next<bool, 1>;
+    using IsInterestingSymbolBit = IsInPublicSymbolTableBit::Next<bool, 1>;
+
+    BIT_FIELD_GROUP_ACCESSORS(private_symbol_kind, PrivateSymbolKindBits)
+    BIT_FIELD_GROUP_ACCESSORS(is_well_known_symbol, IsWellKnownSymbolBit)
+    BIT_FIELD_GROUP_ACCESSORS(is_in_public_symbol_table,
+                              IsInPublicSymbolTableBit)
+    BIT_FIELD_GROUP_ACCESSORS(is_interesting_symbol, IsInterestingSymbolBit)
+  };
+
+  inline Tagged<UnionOf<String, Undefined>> description() const;
+  inline void set_description(Tagged<UnionOf<String, Undefined>> value,
                               WriteBarrierMode mode = UPDATE_WRITE_BARRIER);
+  inline void set_private_symbol_kind(PrivateSymbolKind kind);
 
-  // [is_private]: Whether this is a private symbol.  Private symbols can only
-  // be used to designate own properties of objects.
-  inline bool is_private() const;
-  inline void set_is_private(bool value);
+  // [is_any_private]: Whether this is any kind of private symbol.
+  inline bool is_any_private() const;
+
+  // [is_private_internal]: Whether this is an internal private symbol.
+  inline bool is_private_internal() const;
+
+  // [is_any_private_name]: Whether this is any private name (either field name
+  // or brand).
+  inline bool is_any_private_name() const;
+
+  // [is_private_brand]: Whether this is a brand symbol.
+  inline bool is_private_brand() const;
+
+  inline PrivateSymbolKind private_symbol_kind() const;
 
   // [is_well_known_symbol]: Whether this is a spec-defined well-known symbol,
   // or not. Well-known symbols do not throw when an access check fails during
@@ -284,22 +392,6 @@ V8_OBJECT class Symbol : public Name {
   inline bool is_in_public_symbol_table() const;
   inline void set_is_in_public_symbol_table(bool value);
 
-  // [is_private_name]: Whether this is a private name.  Private names
-  // are the same as private symbols except they throw on missing
-  // property access.
-  //
-  // This also sets the is_private bit.
-  inline bool is_private_name() const;
-  inline void set_is_private_name();
-
-  // [is_private_name]: Whether this is a brand symbol.  Brand symbols are
-  // private name symbols that are used for validating access to
-  // private methods and storing information about the private methods.
-  //
-  // This also sets the is_private bit.
-  inline bool is_private_brand() const;
-  inline void set_is_private_brand();
-
   // Dispatched behavior.
   DECL_PRINTER(Symbol)
   DECL_VERIFIER(Symbol)
@@ -314,19 +406,18 @@ V8_OBJECT class Symbol : public Name {
   friend class CodeStubAssembler;
   friend class maglev::MaglevAssembler;
   friend class TorqueGeneratedSymbolAsserts;
+  friend class compiler::turboshaft::AccessBuilderTS;
 
   // TODO(cbruni): remove once the new maptracer is in place.
   friend class Name;  // For PrivateSymbolToName.
 
-  uint32_t flags() const { return flags_; }
-  void set_flags(uint32_t value) { flags_ = value; }
+  Flags flags() const { return flags_; }
+  void set_flags(Flags value) { flags_ = value; }
 
   const char* PrivateSymbolToName() const;
 
-  uint32_t flags_;
-  // String|Undefined
-  // TODO(leszeks): Introduce a union type for this.
-  TaggedMember<PrimitiveHeapObject> description_;
+  Flags flags_;
+  TaggedMember<UnionOf<String, Undefined>> description_;
 } V8_OBJECT_END;
 
 template <>

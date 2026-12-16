@@ -34,8 +34,12 @@ licenseText="$(cat "${rootdir}/deps/acorn/acorn/LICENSE")"
 addlicense "Acorn" "deps/acorn" "$licenseText"
 licenseText="$(cat "${rootdir}/deps/cares/LICENSE.md")"
 addlicense "c-ares" "deps/cares" "$licenseText"
-licenseText="$(cat "${rootdir}/deps/cjs-module-lexer/LICENSE")"
-addlicense "cjs-module-lexer" "deps/cjs-module-lexer" "$licenseText"
+licenseText="$(cat "${rootdir}/deps/merve/LICENSE-MIT")"
+addlicense "merve" "deps/merve" "$licenseText"
+licenseText="$(cat "${rootdir}/deps/igname/LICENSE")"
+addlicense "igname" "deps/igname" "$licenseText"
+licenseText="$(cat "${rootdir}/deps/logger/LICENSE")"
+addlicense "logger" "deps/logger" "$licenseText"
 licenseText="$(cat "${rootdir}/deps/v8/third_party/ittapi/LICENSES/BSD-3-Clause.txt")"
 addlicense "ittapi" "deps/v8/third_party/ittapi" "$licenseText"
 licenseText="$(cat "${rootdir}/deps/amaro/LICENSE.md")"
@@ -65,6 +69,8 @@ fi
 
 licenseText="$(cat "${rootdir}/deps/uv/LICENSE" "${rootdir}/deps/uv/LICENSE-extra")"
 addlicense "libuv" "deps/uv" "$licenseText"
+licenseText="$(cat "${rootdir}/deps/LIEF/LICENSE")"
+addlicense "LIEF" "deps/LIEF" "$licenseText"
 licenseText="$(cat deps/llhttp/LICENSE-MIT)"
 addlicense "llhttp" "deps/llhttp" "$licenseText"
 licenseText="$(cat "${rootdir}/deps/corepack/LICENSE.md")"
@@ -89,9 +95,6 @@ licenseText="$(cat "${rootdir}/deps/v8/third_party/simdutf/LICENSE")"
 addlicense "simdutf" "deps/v8/third_party/simdutf" "$licenseText"
 licenseText="$(curl -sL https://raw.githubusercontent.com/ada-url/ada/HEAD/LICENSE-MIT)"
 addlicense "ada" "deps/ada" "$licenseText"
-licenseText="$(cat "${rootdir}/deps/minimatch/LICENSE.md")"
-addlicense "minimatch" "deps/minimatch" "$licenseText"
-
 # npm
 licenseText="$(cat "${rootdir}/deps/npm/LICENSE")"
 addlicense "npm" "deps/npm" "$licenseText"
@@ -117,10 +120,6 @@ addlicense "gtest" "deps/googletest" "$licenseText"
 # nghttp2
 licenseText="$(cat "${rootdir}/deps/nghttp2/COPYING")"
 addlicense "nghttp2" "deps/nghttp2" "$licenseText"
-
-# large_pages
-licenseText="$(sed -e '/SPDX-License-Identifier/,$d' -e 's/^\/\///' "${rootdir}/src/large_pages/node_large_page.h")"
-addlicense "large_pages" "src/large_pages" "$licenseText"
 
 # deep_freeze
 licenseText="$(sed -e '/SPDX-License-Identifier/,$d' -e 's/^\/\///' "${rootdir}/lib/internal/freeze_intrinsics.js")"

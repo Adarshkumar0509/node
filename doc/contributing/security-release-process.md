@@ -19,30 +19,35 @@ steps listed in the process as outlined in
 The current security stewards are documented in the main Node.js
 [README.md](https://github.com/nodejs/node#security-release-stewards).
 
-| Company                 | Person          | Release Date |
-| ----------------------- | --------------- | ------------ |
-| NearForm                | Matteo          | 2021-Oct-12  |
-| Datadog                 | Bryan           | 2022-Jan-10  |
-| RH and IBM              | Joe             | 2022-Mar-18  |
-| NearForm                | Matteo / Rafael | 2022-Jul-07  |
-| Datadog                 | Vladimir        | 2022-Sep-23  |
-| NodeSource              | Juan            | 2022-Nov-04  |
-| RH and IBM              | Michael         | 2023-Feb-16  |
-| NearForm                | Rafael          | 2023-Jun-20  |
-| NearForm                | Rafael          | 2023-Aug-09  |
-| NearForm                | Rafael          | 2023-Oct-13  |
-| NodeSource              | Rafael          | 2024-Feb-14  |
-| NodeSource              | Rafael          | 2024-Apr-03  |
-| NodeSource              | Rafael          | 2024-Apr-10  |
-| NodeSource              | Rafael          | 2024-Jul-08  |
-| NodeSource              | Rafael          | 2025-Jan-21  |
-| NodeSource              | Rafael          | 2025-May-14  |
-| NodeSource              | Rafael          | 2025-Jul-15  |
-| HeroDevs and NodeSource | Marco / Rafael  | 2026-Jan-13  |
-| Datadog                 | Bryan           |              |
-| IBM                     | Joe             |              |
-| Platformatic            | Matteo          |              |
-| NodeSource              | Juan            |              |
+| Company                     | Person           | Release Date |
+| --------------------------- | ---------------- | ------------ |
+| NearForm                    | Matteo           | 2021-Oct-12  |
+| Datadog                     | Bryan            | 2022-Jan-10  |
+| RH and IBM                  | Joe              | 2022-Mar-18  |
+| NearForm                    | Matteo / Rafael  | 2022-Jul-07  |
+| Datadog                     | Vladimir         | 2022-Sep-23  |
+| NodeSource                  | Juan             | 2022-Nov-04  |
+| RH and IBM                  | Michael          | 2023-Feb-16  |
+| NearForm                    | Rafael           | 2023-Jun-20  |
+| NearForm                    | Rafael           | 2023-Aug-09  |
+| NearForm                    | Rafael           | 2023-Oct-13  |
+| NodeSource                  | Rafael           | 2024-Feb-14  |
+| NodeSource                  | Rafael           | 2024-Apr-03  |
+| NodeSource                  | Rafael           | 2024-Apr-10  |
+| NodeSource                  | Rafael           | 2024-Jul-08  |
+| NodeSource                  | Rafael           | 2025-Jan-21  |
+| NodeSource                  | Rafael           | 2025-May-14  |
+| NodeSource                  | Rafael           | 2025-Jul-15  |
+| HeroDevs and NodeSource     | Marco / Rafael   | 2026-Jan-13  |
+| NodeSource                  | Rafael           | 2026-Mar-24  |
+| Platformatic                | Antoine          | 2026-Jun-18  |
+| NodeSource                  | Rafael           | 2026-Jul-29  |
+| NodeSource and Platformatic | Rafael / Antoine | 2026-Oct-21  |
+| Platformatic                | Antoine          | 2026-Nov-11  |
+| Datadog                     | Bryan            |              |
+| IBM                         | Joe              |              |
+| Platformatic                | Matteo           |              |
+| NodeSource                  | Juan             |              |
 
 ## Planning
 
@@ -65,6 +70,8 @@ The current security stewards are documented in the main Node.js
 * [ ] 3\. **Assigning Severity and Writing Team Summary:**
   * [ ] Assign a severity and write a team summary on HackerOne for the reports
     chosen in the `vulnerabilities.json`.
+  * [ ] If a report targets a Node.js dependency, such as `undici` or `llhttp`,
+    make sure to update the `DEPENDENCY` custom field on HackerOne.
   * Run `git node security --sync` to update severity and summary in
     `vulnerabilities.json`.
 
@@ -73,6 +80,13 @@ The current security stewards are documented in the main Node.js
   * Make sure to have a green CI before requesting a CVE.
   * Check if there is a need to issue a CVE for any version that became
     EOL after the last security release through [this issue](https://github.com/nodejs/security-wg/issues/1419).
+  * If `cve_source: openjs-cna` is set in `.ncurc`, the CVE ids are reserved
+    through the [OpenJS Foundation CNA][] instead of HackerOne. The HackerOne
+    report is updated with the id either way. On a supervised bucket the
+    reservation waits for a CNA coordinator; the command saves the pending
+    request in `vulnerabilities.json` and can be re-run to resume it.
+    Publication to MITRE then happens from the [security-release][]
+    repository, see [Post-Release](#post-release).
 
 * [ ] 5\. **Choosing or Updating Release Date:**
   * Get agreement on the planned date for the release.
@@ -113,10 +127,8 @@ The current security stewards are documented in the main Node.js
     Security release pre-alert:
 
     We will release new versions of <add versions> release lines on or shortly
-    after Day Month Date, Year in order to address:
-
-    * # high severity issues
-    * # moderate severity issues
+    after Day Month Date, Year in order to address security vulnerabilities.
+    The highest severity issue fixed in this release is <add max severity>.
 
     https://nodejs.org/en/blog/vulnerability/month-year-security-releases/
     ```
@@ -141,20 +153,14 @@ security announcements for more information.
 
 ## Release day
 
-* [ ] 1\. **Lock down the CI:**
-  * Lock down the CI to prevent public access to the CI machines, ping a member of `@nodejs/jenkins-admins`.
-
-* [ ] 2\. **Release:**
+* [ ] 1\. **Release:**
   * Verify the CI is green on all release proposals (test-V8, CITGM, etc).
   * Follow the [release process](https://github.com/nodejs/node/blob/main/doc/contributing/releases.md).
 
-* [ ] 3\. **Unlock the CI:**
-  * Unlock the CI to allow public access to the CI machines, ping a member of `@nodejs/jenkins-admins`.
-
-* [ ] 4\. **Publish Post-Release Blog Post:**
+* [ ] 2\. **Publish Post-Release Blog Post:**
   * Publish the post-release blog post on the `nodejs/nodejs.org` repository.
 
-* [ ] 5\. **Notify the community:**
+* [ ] 3\. **Notify the community:**
   * Notify the community that the security release has gone out:
     * [ ] Slack: `#nodejs-social`
     * [ ] [docker-node](https://github.com/nodejs/docker-node/issues)
@@ -171,7 +177,8 @@ security announcements for more information.
   * Close HackerOne reports:
     * Close Resolved
     * Request Disclosure
-    * Request publication of H1 CVE requests
+    * Request publication of H1 CVE requests _(skip when the CVEs were
+      reserved through the OpenJS Foundation CNA, see the next step)_
     * In case the reporter doesn't accept the disclosure follow this process:
       Remove the original report reference within the reference text box and
       insert the public URL you would like to be attached to this CVE.
@@ -181,6 +188,22 @@ security announcements for more information.
   * PR machine-readable JSON descriptions of the vulnerabilities to the [core](https://github.com/nodejs/security-wg/tree/HEAD/vuln/core)
     vulnerability DB.
   * [ ] Add yourself as a steward in the [Security Release Stewards](https://github.com/nodejs/node/blob/HEAD/doc/contributing/security-release-process.md#security-release-stewards)
+
+* [ ] 2\. **Publish CVEs to MITRE (OpenJS Foundation CNA path only):**
+  * Skip this step if `cve_source` is `hackerone` (the default): HackerOne
+    publishes to MITRE automatically during disclosure.
+  * Merging the security release pull request in the [security-release][]
+    repository triggers its `Publish CVEs` workflow. It publishes every
+    reserved CVE listed in `vulnerabilities.json` through the OpenJS
+    Foundation CNA. Nothing has to be run by hand.
+  * The workflow refuses to publish until every patched version is available
+    on <https://nodejs.org/dist/>, so do not expect records before the
+    release is out, and do not merge the pull request earlier than usual.
+  * [ ] Check the workflow run summary. A failed run opens an issue in the
+    `security-release` repository assigned to the CNA coordinator and to the
+    person who merged, with the per-CVE details to forward to the OpenJS CNA.
+  * Records appear on <https://www.cve.org/> about 15 minutes after a
+    successful run.
 
 ## Adding a security revert option
 
@@ -242,7 +265,7 @@ then we later change the `fixed in` value for the CVE.
 
 ### Updating CVEs
 
-The steps to correct CVE information are:
+For CVEs issued by HackerOne, the steps to correct CVE information are:
 
 * Go to the “CVE IDs” section in your program
   sections (<https://hackerone.com/nodejs/cve_requests>)
@@ -251,4 +274,9 @@ The steps to correct CVE information are:
 * Include all the details that need updating within the form
 * Submit the request
 
+For CVEs issued by the OpenJS Foundation CNA, fix `vulnerabilities.json` in
+the [security-release][] repository and ask the OpenJS CNA coordinators to
+update the record. Automatic updates are planned, see the repository README.
+
+[OpenJS Foundation CNA]: https://github.com/openjs-foundation/security-advisories
 [security-release]: https://github.com/nodejs-private/security-release

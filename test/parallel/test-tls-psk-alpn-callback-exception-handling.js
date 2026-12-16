@@ -10,16 +10,20 @@
 // throw exceptions during validation.
 
 const common = require('../common');
+const { isBoringSSL } = require('../common/crypto');
 
 if (!common.hasCrypto)
   common.skip('missing crypto');
 
 const assert = require('assert');
 const { describe, it } = require('node:test');
+const https = require('node:https');
 const tls = require('tls');
 const fixtures = require('../common/fixtures');
 
 const CIPHERS = 'PSK+HIGH';
+// BoringSSL's PSK callbacks support the certificate-less setup under TLS 1.2.
+const pskOptions = isBoringSSL ? { maxVersion: 'TLSv1.2' } : {};
 const TEST_TIMEOUT = 5000;
 
 // Helper to create a promise that rejects on uncaughtException or timeout
@@ -68,6 +72,7 @@ describe('TLS callback exception handling', () => {
   it('pskCallback returning invalid type emits tlsClientError', async (t) => {
     const server = tls.createServer({
       ciphers: CIPHERS,
+      ...pskOptions,
       pskCallback: () => {
         // Return invalid type (string instead of object/Buffer)
         return 'invalid-should-be-object-or-buffer';
@@ -89,10 +94,7 @@ describe('TLS callback exception handling', () => {
         reject(e);
       }
     }));
-
-    server.on('secureConnection', () => {
-      reject(new Error('secureConnection should not fire'));
-    });
+    server.on('secureConnection', common.mustNotCall('secureConnection listener'));
 
     await new Promise((res) => server.listen(0, res));
 
@@ -107,15 +109,180 @@ describe('TLS callback exception handling', () => {
       }),
     });
 
-    client.on('error', () => {});
+    client.on('error', common.mustCall());
 
     await promise;
+  });
+
+  it('newSession synchronous error destroys the socket', {
+    skip: isBoringSSL &&
+      'BoringSSL does not trigger the TLS 1.3 newSession callback in this test',
+  }, async (t) => {
+    const server = tls.createServer({
+      key: fixtures.readKey('agent2-key.pem'),
+      cert: fixtures.readKey('agent2-cert.pem'),
+      sessionTimeout: 3600,
+    });
+    t.after(() => {
+      server.close();
+    });
+
+    const { promise, resolve, reject } = createTestPromise();
+
+    const expectedError = new Error();
+    server.on('newSession', common.mustCallAtLeast(() => {
+      throw expectedError;
+    }));
+
+    server.on('secureConnection', common.mustCall((socket) => {
+      socket.on('error', common.mustCall((err) => {
+        try {
+          assert.strictEqual(err, expectedError);
+          assert.strictEqual(socket.destroyed, true);
+          resolve();
+        } catch (e) {
+          reject(e);
+        }
+      }));
+    }));
+
+    await new Promise((res) => server.listen(0, res));
+
+    const clientOptions = {
+      port: server.address().port,
+      host: '127.0.0.1',
+      rejectUnauthorized: false,
+    };
+    const socket = tls.connect(clientOptions, common.mustCall(() => {
+      socket.end();
+    }));
+
+    socket.on('error', common.mustNotCall());
+
+    socket.on('close', common.mustCall());
+
+    await promise;
+  });
+
+  it('OCSPRequest listener synchronous error emits tlsClientError', async (t) => {
+    const server = tls.createServer({
+      key: fixtures.readKey('agent2-key.pem'),
+      cert: fixtures.readKey('agent2-cert.pem'),
+      requestOCSP: true,
+    });
+
+    t.after(() => server.close());
+
+    const { promise, resolve, reject } = createTestPromise();
+
+    const expectedError = new Error();
+    server.on('OCSPRequest', (cert, issuer, cb) => {
+      throw expectedError;
+    });
+
+    server.on('tlsClientError', common.mustCall((err, socket) => {
+      try {
+        assert.strictEqual(err, expectedError);
+        socket.destroy();
+        resolve();
+      } catch (e) {
+        reject(e);
+      }
+    }));
+    server.on('secureConnection', common.mustNotCall('secureConnection listener'));
+    server.on('error', common.mustNotCall('server error listener'));
+
+    await new Promise((res) => server.listen(0, res));
+
+    const client = tls.connect({
+      port: server.address().port,
+      host: '127.0.0.1',
+      rejectUnauthorized: false,
+      requestOCSP: true,
+    });
+
+    client.on('error', common.mustCall());
+
+    await promise;
+  });
+
+  it('resumeSession listener synchronous error emits tlsClientError', async (t) => {
+    const server = tls.createServer({
+      key: fixtures.readKey('agent2-key.pem'),
+      cert: fixtures.readKey('agent2-cert.pem'),
+      sessionTimeout: 3600,
+    });
+    const agent = new https.Agent({
+      keepAlive: true,
+      keepAliveMsecs: 10_000,
+      maxSockets: 5,
+    });
+
+    t.after(() => {
+      agent.destroy();
+      server.close();
+    });
+
+    const { promise, resolve, reject } = createTestPromise();
+
+    const expectedError = new Error();
+    server.on('resumeSession', (id, cb) => {
+      throw expectedError;
+    });
+
+    server.on('tlsClientError', common.mustCall((err, socket) => {
+      try {
+        assert.strictEqual(err, expectedError);
+        socket.destroy();
+        resolve();
+      } catch (e) {
+        reject(e);
+      }
+    }));
+    server.on('error', common.mustNotCall('server error listener'));
+
+    await new Promise((res) => server.listen(0, res));
+
+    const expectErrorOnResume = common.expectsError();
+
+    // We might need one or two requests to trigger the `resumeSession` event
+    let triggeredOnFirstRequest = true;
+    const reqOptions = {
+      port: server.address().port,
+      host: '127.0.0.1',
+      path: '/',
+      method: 'GET',
+      agent,
+      rejectUnauthorized: false,
+    };
+    const req = https.request(reqOptions, (res) => {
+      triggeredOnFirstRequest = false;
+      res.resume();
+      res.on('end', () => {
+        const req = https.request(reqOptions, (res) => {
+          res.resume();
+        });
+        req.on('error', expectErrorOnResume);
+        req.end();
+      });
+    });
+
+    req.on('error', expectErrorOnResume);
+    req.end();
+
+    await promise;
+
+    if (!triggeredOnFirstRequest) {
+      // The second request would have received the error instead.
+      req.off('error', expectErrorOnResume);
+    }
   });
 
   // Test 2: PSK server callback throwing should emit tlsClientError
   it('pskCallback throwing emits tlsClientError', async (t) => {
     const server = tls.createServer({
       ciphers: CIPHERS,
+      ...pskOptions,
       pskCallback: () => {
         throw new Error('Intentional callback error');
       },
@@ -137,9 +304,6 @@ describe('TLS callback exception handling', () => {
       }
     }));
 
-    server.on('secureConnection', () => {
-      reject(new Error('secureConnection should not fire'));
-    });
 
     await new Promise((res) => server.listen(0, res));
 
@@ -154,7 +318,7 @@ describe('TLS callback exception handling', () => {
       }),
     });
 
-    client.on('error', () => {});
+    client.on('error', common.mustCall());
 
     await promise;
   });
@@ -184,10 +348,7 @@ describe('TLS callback exception handling', () => {
         reject(e);
       }
     }));
-
-    server.on('secureConnection', () => {
-      reject(new Error('secureConnection should not fire'));
-    });
+    server.on('secureConnection', common.mustNotCall('secureConnection listener'));
 
     await new Promise((res) => server.listen(0, res));
 
@@ -198,7 +359,7 @@ describe('TLS callback exception handling', () => {
       ALPNProtocols: ['http/1.1', 'h2'],
     });
 
-    client.on('error', () => {});
+    client.on('error', common.mustCall());
 
     await promise;
   });
@@ -227,10 +388,7 @@ describe('TLS callback exception handling', () => {
         reject(e);
       }
     }));
-
-    server.on('secureConnection', () => {
-      reject(new Error('secureConnection should not fire'));
-    });
+    server.on('secureConnection', common.mustNotCall('secureConnection listener'));
 
     await new Promise((res) => server.listen(0, res));
 
@@ -241,7 +399,7 @@ describe('TLS callback exception handling', () => {
       ALPNProtocols: ['http/1.1'],
     });
 
-    client.on('error', () => {});
+    client.on('error', common.mustCall());
 
     await promise;
   });
@@ -252,6 +410,7 @@ describe('TLS callback exception handling', () => {
 
     const server = tls.createServer({
       ciphers: CIPHERS,
+      ...pskOptions,
       pskCallback: () => PSK,
       pskIdentityHint: 'test-hint',
     });
@@ -260,9 +419,7 @@ describe('TLS callback exception handling', () => {
 
     const { promise, resolve, reject } = createTestPromise();
 
-    server.on('secureConnection', () => {
-      reject(new Error('secureConnection should not fire'));
-    });
+    server.on('secureConnection', common.mustNotCall('secureConnection listener'));
 
     await new Promise((res) => server.listen(0, res));
 
@@ -296,6 +453,7 @@ describe('TLS callback exception handling', () => {
 
     const server = tls.createServer({
       ciphers: CIPHERS,
+      ...pskOptions,
       pskCallback: () => PSK,
       pskIdentityHint: 'test-hint',
     });
@@ -304,9 +462,7 @@ describe('TLS callback exception handling', () => {
 
     const { promise, resolve, reject } = createTestPromise();
 
-    server.on('secureConnection', () => {
-      reject(new Error('secureConnection should not fire'));
-    });
+    server.on('secureConnection', common.mustNotCall('secureConnection listener'));
 
     await new Promise((res) => server.listen(0, res));
 
@@ -329,6 +485,90 @@ describe('TLS callback exception handling', () => {
         reject(e);
       }
     }));
+
+    await promise;
+  });
+
+  // Test 7: SNI callback throwing should emit tlsClientError
+  it('SNICallback throwing emits tlsClientError', async (t) => {
+    const server = tls.createServer({
+      key: fixtures.readKey('agent2-key.pem'),
+      cert: fixtures.readKey('agent2-cert.pem'),
+      SNICallback: (servername, cb) => {
+        throw new Error('Intentional SNI callback error');
+      },
+    });
+
+    t.after(() => server.close());
+
+    const { promise, resolve, reject } = createTestPromise();
+
+    server.on('tlsClientError', common.mustCall((err, socket) => {
+      try {
+        assert.ok(err instanceof Error);
+        assert.strictEqual(err.message, 'Intentional SNI callback error');
+        socket.destroy();
+        resolve();
+      } catch (e) {
+        reject(e);
+      }
+    }));
+    server.on('secureConnection', common.mustNotCall('secureConnection listener'));
+
+    await new Promise((res) => server.listen(0, res));
+
+    const client = tls.connect({
+      port: server.address().port,
+      host: '127.0.0.1',
+      servername: 'evil.attacker.com',
+      rejectUnauthorized: false,
+    });
+
+    client.on('error', common.mustCall());
+
+    await promise;
+  });
+
+  // Test 8: SNI callback with validation error should emit tlsClientError
+  it('SNICallback validation error emits tlsClientError', async (t) => {
+    const server = tls.createServer({
+      key: fixtures.readKey('agent2-key.pem'),
+      cert: fixtures.readKey('agent2-cert.pem'),
+      SNICallback: (servername, cb) => {
+        // Simulate common developer pattern: throw on unknown servername
+        if (servername !== 'expected.example.com') {
+          throw new Error(`Unknown servername: ${servername}`);
+        }
+        cb(null, null);
+      },
+    });
+
+    t.after(() => server.close());
+
+    const { promise, resolve, reject } = createTestPromise();
+
+    server.on('tlsClientError', common.mustCall((err, socket) => {
+      try {
+        assert.ok(err instanceof Error);
+        assert.ok(err.message.includes('Unknown servername'));
+        socket.destroy();
+        resolve();
+      } catch (e) {
+        reject(e);
+      }
+    }));
+    server.on('secureConnection', common.mustNotCall('secureConnection listener'));
+
+    await new Promise((res) => server.listen(0, res));
+
+    const client = tls.connect({
+      port: server.address().port,
+      host: '127.0.0.1',
+      servername: 'unexpected.domain.com',
+      rejectUnauthorized: false,
+    });
+
+    client.on('error', common.mustCall());
 
     await promise;
   });

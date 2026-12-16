@@ -8,19 +8,18 @@
 #include "src/objects/slots.h"
 // Include the non-inl header before the rest of the headers.
 
+#include <algorithm>
+
 #include "include/v8-internal.h"
 #include "src/base/atomic-utils.h"
 #include "src/common/globals.h"
 #include "src/common/ptr-compr-inl.h"
-#include "src/objects/compressed-slots.h"
+#include "src/objects/casting.h"
 #include "src/objects/heap-object.h"
 #include "src/objects/map.h"
-#include "src/objects/maybe-object.h"
-#include "src/objects/objects.h"
 #include "src/objects/tagged.h"
-#include "src/sandbox/cppheap-pointer-inl.h"
-#include "src/sandbox/indirect-pointer-inl.h"
 #include "src/sandbox/isolate-inl.h"
+#include "src/sandbox/trusted-pointer-table-inl.h"
 #include "src/utils/memcopy.h"
 
 namespace v8 {
@@ -240,6 +239,9 @@ Address ExternalPointerSlot::load(IsolateForSandbox isolate) {
       isolate.GetExternalPointerTableFor(tag_range_);
   ExternalPointerHandle handle = Relaxed_LoadHandle();
   return table.Get(handle, tag_range_);
+#elif !defined(V8_COMPRESS_POINTERS)
+  return static_cast<Address>(base::AsAtomicPointer::Acquire_Load(
+      reinterpret_cast<Address*>(address())));
 #else
   return ReadMaybeUnalignedValue<Address>(address());
 #endif  // V8_ENABLE_SANDBOX
@@ -312,8 +314,14 @@ uint32_t ExternalPointerSlot::GetContentAsIndexAfterDeserialization(
 }
 
 #ifdef V8_COMPRESS_POINTERS
+
 CppHeapPointerHandle CppHeapPointerSlot::Relaxed_LoadHandle() const {
   return base::AsAtomic32::Relaxed_Load(location());
+}
+
+void CppHeapPointerSlot::Release_StoreHandle(
+    CppHeapPointerHandle handle) const {
+  return base::AsAtomic32::Release_Store(location(), handle);
 }
 
 void CppHeapPointerSlot::Relaxed_StoreHandle(
@@ -321,33 +329,17 @@ void CppHeapPointerSlot::Relaxed_StoreHandle(
   return base::AsAtomic32::Relaxed_Store(location(), handle);
 }
 
-void CppHeapPointerSlot::Release_StoreHandle(
-    CppHeapPointerHandle handle) const {
-  return base::AsAtomic32::Release_Store(location(), handle);
+#else
+
+void CppHeapPointerSlot::store(Address value) const {
+  base::AsAtomicPointer::Release_Store(location(), value);
 }
+
+Address CppHeapPointerSlot::load() const {
+  return static_cast<Address>(base::AsAtomicPointer::Acquire_Load(location()));
+}
+
 #endif  // V8_COMPRESS_POINTERS
-
-Address CppHeapPointerSlot::try_load(IsolateForPointerCompression isolate,
-                                     CppHeapPointerTagRange tag_range) const {
-#ifdef V8_COMPRESS_POINTERS
-  const CppHeapPointerTable& table = isolate.GetCppHeapPointerTable();
-  CppHeapPointerHandle handle = Relaxed_LoadHandle();
-  return table.Get(handle, tag_range);
-#else   // !V8_COMPRESS_POINTERS
-  return static_cast<Address>(base::AsAtomicPointer::Relaxed_Load(location()));
-#endif  // !V8_COMPRESS_POINTERS
-}
-
-void CppHeapPointerSlot::store(IsolateForPointerCompression isolate,
-                               Address value, CppHeapPointerTag tag) const {
-#ifdef V8_COMPRESS_POINTERS
-  CppHeapPointerTable& table = isolate.GetCppHeapPointerTable();
-  CppHeapPointerHandle handle = Relaxed_LoadHandle();
-  table.Set(handle, value, tag);
-#else   // !V8_COMPRESS_POINTERS
-  base::AsAtomicPointer::Relaxed_Store(location(), value);
-#endif  // !V8_COMPRESS_POINTERS
-}
 
 void CppHeapPointerSlot::init() const {
 #ifdef V8_COMPRESS_POINTERS
@@ -357,122 +349,126 @@ void CppHeapPointerSlot::init() const {
 #endif  // !V8_COMPRESS_POINTERS
 }
 
-Tagged<Object> IndirectPointerSlot::load(IsolateForSandbox isolate) const {
+CppHeapPointerSlot::RawContent
+CppHeapPointerSlot::GetAndClearContentForSerialization(
+    const DisallowGarbageCollection& no_gc) {
+#ifdef V8_COMPRESS_POINTERS
+  CppHeapPointerHandle content = Relaxed_LoadHandle();
+  Release_StoreHandle(kNullCppHeapPointerHandle);
+#else
+  Address content = ReadMaybeUnalignedValue<Address>(address());
+  WriteMaybeUnalignedValue<Address>(address(), kNullAddress);
+#endif  // V8_COMPRESS_POINTERS
+  return content;
+}
+
+void CppHeapPointerSlot::RestoreContentAfterSerialization(
+    CppHeapPointerSlot::RawContent content,
+    const DisallowGarbageCollection& no_gc) {
+#ifdef V8_COMPRESS_POINTERS
+  Release_StoreHandle(content);
+#else
+  WriteMaybeUnalignedValue<Address>(address(), content);
+#endif  // V8_COMPRESS_POINTERS
+}
+
+Tagged<Object> TrustedPointerSlot::load(IsolateForSandbox isolate) const {
   return Relaxed_Load(isolate);
 }
 
-void IndirectPointerSlot::store(Tagged<ExposedTrustedObject> value) const {
-  return Relaxed_Store(value);
+void TrustedPointerSlot::store(Tagged<ExposedTrustedObject> value) const {
+  return Release_Store(value);
 }
 
-Tagged<Object> IndirectPointerSlot::Relaxed_Load(
+Tagged<Object> TrustedPointerSlot::Relaxed_Load(
     IsolateForSandbox isolate) const {
-  IndirectPointerHandle handle = Relaxed_LoadHandle();
+  TrustedPointerHandle handle = Relaxed_LoadHandle();
   return ResolveHandle(handle, isolate);
 }
 
-Tagged<Object> IndirectPointerSlot::Relaxed_Load_AllowUnpublished(
+Tagged<Object> TrustedPointerSlot::Relaxed_Load_AllowUnpublished(
     IsolateForSandbox isolate) const {
-  IndirectPointerHandle handle = Relaxed_LoadHandle();
+  TrustedPointerHandle handle = Relaxed_LoadHandle();
   return ResolveHandle<kAllowUnpublishedEntries>(handle, isolate);
 }
 
-Tagged<Object> IndirectPointerSlot::Acquire_Load(
+Tagged<Object> TrustedPointerSlot::Acquire_Load(
     IsolateForSandbox isolate) const {
-  IndirectPointerHandle handle = Acquire_LoadHandle();
+  TrustedPointerHandle handle = Acquire_LoadHandle();
   return ResolveHandle(handle, isolate);
 }
 
-void IndirectPointerSlot::Relaxed_Store(
+void TrustedPointerSlot::Relaxed_Store(
     Tagged<ExposedTrustedObject> value) const {
 #ifdef V8_ENABLE_SANDBOX
-  IndirectPointerHandle handle = value->ReadField<IndirectPointerHandle>(
-      ExposedTrustedObject::kSelfIndirectPointerOffset);
-  DCHECK_NE(handle, kNullIndirectPointerHandle);
+  TrustedPointerHandle handle = value->ReadField<TrustedPointerHandle>(
+      offsetof(ExposedTrustedObject, self_trusted_pointer_));
+  DCHECK_NE(handle, kNullTrustedPointerHandle);
   Relaxed_StoreHandle(handle);
 #else
   UNREACHABLE();
 #endif  // V8_ENABLE_SANDBOX
 }
 
-void IndirectPointerSlot::Release_Store(
+void TrustedPointerSlot::Release_Store(
     Tagged<ExposedTrustedObject> value) const {
 #ifdef V8_ENABLE_SANDBOX
-  IndirectPointerHandle handle = value->ReadField<IndirectPointerHandle>(
-      ExposedTrustedObject::kSelfIndirectPointerOffset);
+  TrustedPointerHandle handle = value->ReadField<TrustedPointerHandle>(
+      offsetof(ExposedTrustedObject, self_trusted_pointer_));
+  DCHECK_NE(handle, kNullTrustedPointerHandle);
   Release_StoreHandle(handle);
 #else
   UNREACHABLE();
 #endif  // V8_ENABLE_SANDBOX
 }
 
-IndirectPointerHandle IndirectPointerSlot::Relaxed_LoadHandle() const {
+TrustedPointerHandle TrustedPointerSlot::Relaxed_LoadHandle() const {
   return base::AsAtomic32::Relaxed_Load(location());
 }
 
-IndirectPointerHandle IndirectPointerSlot::Acquire_LoadHandle() const {
+TrustedPointerHandle TrustedPointerSlot::Acquire_LoadHandle() const {
   return base::AsAtomic32::Acquire_Load(location());
 }
 
-void IndirectPointerSlot::Relaxed_StoreHandle(
-    IndirectPointerHandle handle) const {
+void TrustedPointerSlot::Relaxed_StoreHandle(
+    TrustedPointerHandle handle) const {
   return base::AsAtomic32::Relaxed_Store(location(), handle);
 }
 
-void IndirectPointerSlot::Release_StoreHandle(
-    IndirectPointerHandle handle) const {
+void TrustedPointerSlot::Release_StoreHandle(
+    TrustedPointerHandle handle) const {
   return base::AsAtomic32::Release_Store(location(), handle);
 }
 
-bool IndirectPointerSlot::IsEmpty() const {
-  return Relaxed_LoadHandle() == kNullIndirectPointerHandle;
+bool TrustedPointerSlot::IsEmpty() const {
+  return Relaxed_LoadHandle() == kNullTrustedPointerHandle;
 }
 
-template <IndirectPointerSlot::TagCheckStrictness allow_unpublished>
-Tagged<Object> IndirectPointerSlot::ResolveHandle(
-    IndirectPointerHandle handle, IsolateForSandbox isolate) const {
+template <TrustedPointerSlot::TagCheckStrictness allow_unpublished>
+Tagged<Object> TrustedPointerSlot::ResolveHandle(
+    TrustedPointerHandle handle, IsolateForSandbox isolate) const {
 #ifdef V8_ENABLE_SANDBOX
   // TODO(saelo) Maybe come up with a different entry encoding scheme that
   // returns Smi::zero for kNullCodePointerHandle?
   if (!handle) return Smi::zero();
 
-  // Resolve the handle. The tag implies the pointer table to use.
-  if (tag_ == kUnknownIndirectPointerTag) {
-    // In this case we have to rely on the handle marking to determine which
-    // pointer table to use.
-    if (handle & kCodePointerHandleMarker) {
-      return ResolveCodePointerHandle(handle);
-    } else {
-      return ResolveTrustedPointerHandle<allow_unpublished>(handle, isolate);
-    }
-  } else if (tag_ == kCodeIndirectPointerTag) {
-    return ResolveCodePointerHandle(handle);
-  } else {
-    return ResolveTrustedPointerHandle<allow_unpublished>(handle, isolate);
-  }
+  return ResolveTrustedPointerHandle<allow_unpublished>(handle, isolate);
 #else
   UNREACHABLE();
 #endif  // V8_ENABLE_SANDBOX
 }
 
 #ifdef V8_ENABLE_SANDBOX
-template <IndirectPointerSlot::TagCheckStrictness allow_unpublished>
-Tagged<Object> IndirectPointerSlot::ResolveTrustedPointerHandle(
-    IndirectPointerHandle handle, IsolateForSandbox isolate) const {
-  DCHECK_NE(handle, kNullIndirectPointerHandle);
-  const TrustedPointerTable& table = isolate.GetTrustedPointerTableFor(tag_);
+template <TrustedPointerSlot::TagCheckStrictness allow_unpublished>
+Tagged<Object> TrustedPointerSlot::ResolveTrustedPointerHandle(
+    TrustedPointerHandle handle, IsolateForSandbox isolate) const {
+  DCHECK_NE(handle, kNullTrustedPointerHandle);
+  const TrustedPointerTable& table =
+      isolate.GetTrustedPointerTableFor(tag_range_);
   if constexpr (allow_unpublished == kAllowUnpublishedEntries) {
-    return Tagged<Object>(table.GetMaybeUnpublished(handle, tag_));
+    return Tagged<Object>(table.GetMaybeUnpublished(handle, tag_range_));
   }
-  return Tagged<Object>(table.Get(handle, tag_));
-}
-
-Tagged<Object> IndirectPointerSlot::ResolveCodePointerHandle(
-    IndirectPointerHandle handle) const {
-  DCHECK_NE(handle, kNullIndirectPointerHandle);
-  Address addr =
-      IsolateGroup::current()->code_pointer_table()->GetCodeObject(handle);
-  return Tagged<Object>(addr);
+  return Tagged<Object>(table.Get(handle, tag_range_));
 }
 #endif  // V8_ENABLE_SANDBOX
 
@@ -489,7 +485,7 @@ inline void MemsetTagged(Tagged_t* start, Tagged<MaybeObject> value,
 #else
   Tagged_t raw_value = value.ptr();
 #endif
-  Memset(start, raw_value, count);
+  std::fill_n(start, count, raw_value);
 }
 
 inline void Relaxed_MemsetTagged(Tagged_t* start, Tagged<MaybeObject> value,
@@ -516,7 +512,7 @@ inline void Relaxed_MemsetTagged(SlotBase<T, Tagged_t> start,
 }
 
 void MemsetPointer(FullObjectSlot start, Tagged<Object> value, size_t count) {
-  Memset(start.location(), value.ptr(), count);
+  std::fill_n(start.location(), count, value.ptr());
 }
 
 }  // namespace internal

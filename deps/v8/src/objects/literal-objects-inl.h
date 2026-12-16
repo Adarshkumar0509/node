@@ -10,14 +10,14 @@
 
 #include <optional>
 
+#include "src/objects/heap-object-set-map-inl.h"
 #include "src/objects/objects-inl.h"
+#include "src/objects/trusted-object-inl.h"
 
 // Has to be the last include (doesn't have include guards):
 #include "src/objects/object-macros.h"
 
 namespace v8::internal {
-
-#include "torque-generated/src/objects/literal-objects-tq-inl.inc"
 
 //
 // ObjectBoilerplateDescription
@@ -26,18 +26,10 @@ namespace v8::internal {
 // static
 template <class IsolateT>
 Handle<ObjectBoilerplateDescription> ObjectBoilerplateDescription::New(
-    IsolateT* isolate, int boilerplate, int all_properties, int index_keys,
-    bool has_seen_proto, AllocationType allocation) {
-  DCHECK_GE(boilerplate, 0);
-  DCHECK_GE(all_properties, index_keys);
-  DCHECK_GE(index_keys, 0);
-
-  int capacity = boilerplate * kElementsPerEntry;
-  CHECK_LE(static_cast<unsigned>(capacity), kMaxCapacity);
-
-  int backing_store_size =
-      all_properties - index_keys - (has_seen_proto ? 1 : 0);
-  DCHECK_GE(backing_store_size, 0);
+    IsolateT* isolate, uint32_t boilerplate, uint32_t backing_store_size,
+    AllocationType allocation) {
+  const uint32_t capacity = boilerplate * kElementsPerEntry;
+  CHECK_LE(capacity, kMaxCapacity);
 
   // Note we explicitly do NOT canonicalize to the
   // empty_object_boilerplate_description here since `flags` may be modified
@@ -66,73 +58,152 @@ void ObjectBoilerplateDescription::set_flags(int value) {
   flags_.store(this, Smi::FromInt(value));
 }
 
-Tagged<Object> ObjectBoilerplateDescription::name(int index) const {
-  return get(NameIndex(index));
+Tagged<ObjectBoilerplateDescription::KeyT> ObjectBoilerplateDescription::name(
+    int index) const {
+  return Cast<ObjectBoilerplateDescription::KeyT>(get(NameIndex(index)));
 }
 
 Tagged<Object> ObjectBoilerplateDescription::value(int index) const {
   return get(ValueIndex(index));
 }
 
-void ObjectBoilerplateDescription::set_key_value(int index, Tagged<Object> key,
-                                                 Tagged<Object> value) {
+void ObjectBoilerplateDescription::set_key_value(
+    int index, Tagged<ObjectBoilerplateDescription::KeyT> key,
+    Tagged<Object> value) {
   DCHECK_LT(static_cast<unsigned>(index), boilerplate_properties_count());
   set(NameIndex(index), key);
   set(ValueIndex(index), value);
 }
 
+void ObjectBoilerplateDescription::set_value(int index, Tagged<Object> value) {
+  DCHECK_LT(static_cast<unsigned>(index), boilerplate_properties_count());
+  set(ValueIndex(index), value);
+}
+
+// TODO(375937549): Convert to uint32_t.
 int ObjectBoilerplateDescription::boilerplate_properties_count() const {
-  DCHECK_EQ(0, capacity() % kElementsPerEntry);
-  return capacity() / kElementsPerEntry;
+  const uint32_t cap = capacity().value();
+  DCHECK_EQ(0, cap % kElementsPerEntry);
+  return static_cast<int>(cap / kElementsPerEntry);
 }
 
 //
 // ClassBoilerplate
 //
 
-OBJECT_CONSTRUCTORS_IMPL(ClassBoilerplate, Struct)
+ClassBoilerplate::ClassBoilerplate(
+    const AllocationWitness& witness, int arguments_count,
+    Tagged<Object> static_properties_template,
+    Tagged<Object> static_elements_template,
+    Tagged<FixedArray> static_computed_properties,
+    Tagged<Object> instance_properties_template,
+    Tagged<Object> instance_elements_template,
+    Tagged<FixedArray> instance_computed_properties)
+    : Struct(witness.roots().class_boilerplate_map()),
+      arguments_count_(Smi::FromInt(arguments_count)),
+      static_properties_template_(witness, static_properties_template),
+      static_elements_template_(witness, static_elements_template),
+      static_computed_properties_(witness, static_computed_properties),
+      instance_properties_template_(witness, instance_properties_template),
+      instance_elements_template_(witness, instance_elements_template),
+      instance_computed_properties_(witness, instance_computed_properties) {}
 
-SMI_ACCESSORS(ClassBoilerplate, arguments_count, kArgumentsCountOffset)
-ACCESSORS(ClassBoilerplate, static_properties_template, Tagged<Object>,
-          kStaticPropertiesTemplateOffset)
-ACCESSORS(ClassBoilerplate, static_elements_template, Tagged<Object>,
-          kStaticElementsTemplateOffset)
-ACCESSORS(ClassBoilerplate, static_computed_properties, Tagged<FixedArray>,
-          kStaticComputedPropertiesOffset)
-ACCESSORS(ClassBoilerplate, instance_properties_template, Tagged<Object>,
-          kInstancePropertiesTemplateOffset)
-ACCESSORS(ClassBoilerplate, instance_elements_template, Tagged<Object>,
-          kInstanceElementsTemplateOffset)
-ACCESSORS(ClassBoilerplate, instance_computed_properties, Tagged<FixedArray>,
-          kInstanceComputedPropertiesOffset)
+int ClassBoilerplate::arguments_count() const {
+  return arguments_count_.load().value();
+}
+
+Tagged<Object> ClassBoilerplate::static_properties_template() const {
+  return static_properties_template_.load();
+}
+
+Tagged<Object> ClassBoilerplate::static_elements_template() const {
+  return static_elements_template_.load();
+}
+
+Tagged<FixedArray> ClassBoilerplate::static_computed_properties() const {
+  return static_computed_properties_.load();
+}
+
+Tagged<Object> ClassBoilerplate::instance_properties_template() const {
+  return instance_properties_template_.load();
+}
+
+Tagged<Object> ClassBoilerplate::instance_elements_template() const {
+  return instance_elements_template_.load();
+}
+
+Tagged<FixedArray> ClassBoilerplate::instance_computed_properties() const {
+  return instance_computed_properties_.load();
+}
 
 //
 // ArrayBoilerplateDescription
 //
 
-TQ_OBJECT_CONSTRUCTORS_IMPL(ArrayBoilerplateDescription)
+ArrayBoilerplateDescription::ArrayBoilerplateDescription(
+    const AllocationWitness& witness, ElementsKind elements_kind,
+    Tagged<FixedArrayBase> constant_values)
+    : Struct(witness.roots().array_boilerplate_description_map()),
+      flags_(Smi::FromInt(elements_kind)),
+      constant_elements_(witness, constant_values) {}
 
-ElementsKind ArrayBoilerplateDescription::elements_kind() const {
-  return static_cast<ElementsKind>(flags());
+Tagged<Smi> ArrayBoilerplateDescription::flags() const { return flags_.load(); }
+
+Tagged<FixedArrayBase> ArrayBoilerplateDescription::constant_elements() const {
+  return constant_elements_.load();
 }
 
-void ArrayBoilerplateDescription::set_elements_kind(ElementsKind kind) {
-  set_flags(kind);
+ElementsKind ArrayBoilerplateDescription::elements_kind() const {
+  return static_cast<ElementsKind>(flags().value());
 }
 
 bool ArrayBoilerplateDescription::is_empty() const {
-  return constant_elements()->length() == 0;
+  return constant_elements()->ulength().value() == 0;
 }
 
 //
 // RegExpBoilerplateDescription
 //
 
-OBJECT_CONSTRUCTORS_IMPL(RegExpBoilerplateDescription, Struct)
-TRUSTED_POINTER_ACCESSORS(RegExpBoilerplateDescription, data, RegExpData,
-                          kDataOffset, kRegExpDataIndirectPointerTag)
-ACCESSORS(RegExpBoilerplateDescription, source, Tagged<String>, kSourceOffset)
-SMI_ACCESSORS(RegExpBoilerplateDescription, flags, kFlagsOffset)
+RegExpBoilerplateDescription::RegExpBoilerplateDescription(
+    const AllocationWitness& witness, Tagged<RegExpData> data,
+    Tagged<Smi> flags)
+    : Struct(witness.roots().regexp_boilerplate_description_map()),
+      data_(witness, data),
+      flags_(flags) {}
+
+Tagged<RegExpData> RegExpBoilerplateDescription::data(
+    IsolateForSandbox isolate) const {
+  return data_.load(isolate);
+}
+
+int RegExpBoilerplateDescription::flags() const {
+  return flags_.load().value();
+}
+
+PrototypeSharedClosureInfo::PrototypeSharedClosureInfo(
+    const AllocationWitness& witness,
+    Tagged<ObjectBoilerplateDescription> boilerplate_description,
+    Tagged<ClosureFeedbackCellArray> closure_feedback_cell_array,
+    Tagged<Context> context)
+    : Struct(witness.roots().prototype_shared_closure_info_map()),
+      boilerplate_description_(witness, boilerplate_description),
+      closure_feedback_cell_array_(witness, closure_feedback_cell_array),
+      context_(witness, context) {}
+
+Tagged<ObjectBoilerplateDescription>
+PrototypeSharedClosureInfo::boilerplate_description() const {
+  return boilerplate_description_.load();
+}
+
+Tagged<ClosureFeedbackCellArray>
+PrototypeSharedClosureInfo::closure_feedback_cell_array() const {
+  return closure_feedback_cell_array_.load();
+}
+
+Tagged<Context> PrototypeSharedClosureInfo::context() const {
+  return context_.load();
+}
 
 }  // namespace v8::internal
 

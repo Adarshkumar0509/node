@@ -5,6 +5,7 @@
 
 #include "async_wrap-inl.h"
 #include "base_object-inl.h"
+#include "memory_tracker-inl.h"
 #include "node.h"
 #include "stream_base.h"
 #include "v8.h"
@@ -98,25 +99,20 @@ StreamBase::StreamBase(Environment* env) : env_(env) {
   PushStreamListener(&default_listener_);
 }
 
-template <typename OtherBase>
+template <std::derived_from<AsyncWrap> OtherBase>
 SimpleShutdownWrap<OtherBase>::SimpleShutdownWrap(
-    StreamBase* stream,
-    v8::Local<v8::Object> req_wrap_obj)
-  : ShutdownWrap(stream, req_wrap_obj),
-    OtherBase(stream->stream_env(),
-              req_wrap_obj,
-              AsyncWrap::PROVIDER_SHUTDOWNWRAP) {
-}
+    StreamBase* stream, v8::Local<v8::Object> req_wrap_obj)
+    : ShutdownWrap(stream, req_wrap_obj),
+      OtherBase(stream->stream_env(),
+                req_wrap_obj,
+                AsyncWrap::PROVIDER_SHUTDOWNWRAP) {}
 
-template <typename OtherBase>
-SimpleWriteWrap<OtherBase>::SimpleWriteWrap(
-    StreamBase* stream,
-    v8::Local<v8::Object> req_wrap_obj)
-  : WriteWrap(stream, req_wrap_obj),
-    OtherBase(stream->stream_env(),
-              req_wrap_obj,
-              AsyncWrap::PROVIDER_WRITEWRAP) {
-}
+template <std::derived_from<AsyncWrap> OtherBase>
+SimpleWriteWrap<OtherBase>::SimpleWriteWrap(StreamBase* stream,
+                                            v8::Local<v8::Object> req_wrap_obj)
+    : WriteWrap(stream, req_wrap_obj),
+      OtherBase(
+          stream->stream_env(), req_wrap_obj, AsyncWrap::PROVIDER_WRITEWRAP) {}
 
 void StreamBase::AttachToObject(v8::Local<v8::Object> obj) {
   obj->SetAlignedPointerInInternalField(
@@ -157,6 +153,25 @@ ShutdownWrap* ShutdownWrap::FromObject(
 void WriteWrap::SetBackingStore(std::unique_ptr<v8::BackingStore> bs) {
   CHECK(!backing_store_);
   backing_store_ = std::move(bs);
+}
+
+void WriteWrap::RetainBackingStore(std::shared_ptr<v8::BackingStore> bs) {
+  if (bs) retained_backing_stores_.push_back(std::move(bs));
+}
+
+void WriteWrap::ReserveRetainedBackingStores(size_t count) {
+  retained_backing_stores_.reserve(count);
+}
+
+void WriteWrap::TrackBackingStores(MemoryTracker* tracker) const {
+  tracker->TrackField("backing_store", backing_store_);
+  size_t retained_size = 0;
+  for (const auto& bs : retained_backing_stores_)
+    retained_size += bs->ByteLength();
+  if (retained_size > 0) {
+    tracker->TrackFieldWithSize(
+        "retained_backing_stores", retained_size, "BackingStore");
+  }
 }
 
 void StreamReq::ResetObject(v8::Local<v8::Object> obj) {

@@ -55,6 +55,7 @@
 #include "src/codegen/riscv/extension-riscv-f.h"
 #include "src/codegen/riscv/extension-riscv-m.h"
 #include "src/codegen/riscv/extension-riscv-v.h"
+#include "src/codegen/riscv/extension-riscv-zfa.h"
 #include "src/codegen/riscv/extension-riscv-zfh.h"
 #include "src/codegen/riscv/extension-riscv-zicond.h"
 #include "src/codegen/riscv/extension-riscv-zicsr.h"
@@ -67,6 +68,10 @@
 
 namespace v8 {
 namespace internal {
+
+namespace regexp {
+class RegExpMacroAssemblerRISCV;
+}
 
 // -----------------------------------------------------------------------------
 // Machine instruction Operands.
@@ -180,6 +185,7 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase,
                                     public AssemblerRISCVZicond,
                                     public AssemblerRISCVZicfiss,
                                     public AssemblerRISCVZfh,
+                                    public AssemblerRISCVZfa,
                                     public AssemblerRISCVV {
  public:
   // Create an assembler. Instructions and relocation information are emitted
@@ -306,10 +312,10 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase,
   void EmitPoolGuard();
 
   bool pools_blocked() const { return pools_blocked_nesting_ > 0; }
-  void StartBlockPools(ConstantPoolEmission cpe, int margin);
+  void StartBlockPools(int margin);
   void EndBlockPools();
 
-  void FinishCode() { constpool_.Check(Emission::kForced, Jump::kOmitted); }
+  void FinishCode() { constpool_.Emit(); }
 
 #if defined(V8_TARGET_ARCH_RISCV64)
   static void set_target_value_at(
@@ -484,11 +490,8 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase,
     static constexpr int kGap = kTrampolineSlotsSize * 16;
 
     explicit BlockPoolsScope(Assembler* assem, int margin = 0)
-        : BlockPoolsScope(assem, ConstantPoolEmission::kCheck, margin) {}
-
-    BlockPoolsScope(Assembler* assem, ConstantPoolEmission cpe, int margin = 0)
         : assem_(assem), margin_(margin) {
-      assem->StartBlockPools(cpe, margin);
+      assem->StartBlockPools(margin);
       start_offset_ = assem->pc_offset();
     }
 
@@ -573,13 +576,14 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase,
   friend class VectorUnit;
   class VectorUnit {
    public:
-    inline int32_t sew() const { return 1 << (sew_ + 3); }
+    inline VSew sew() const { return sew_; }
+    inline int32_t sew_bits() const { return 1 << (sew_ + 3); }
 
     inline int32_t vlmax() const {
       if ((lmul_ & 0b100) != 0) {
-        return (CpuFeatures::vlen() / sew()) >> (lmul_ & 0b11);
+        return (CpuFeatures::vlen() / sew_bits()) >> (lmul_ & 0b11);
       } else {
-        return ((CpuFeatures::vlen() << lmul_) / sew());
+        return ((CpuFeatures::vlen() << lmul_) / sew_bits());
       }
     }
 
@@ -592,18 +596,22 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase,
     // change it back to RNE before it finishes.
     void set(FPURoundingMode mode) {
       if (mode_ != mode) {
-        assm_->addi(kScratchReg, zero_reg, mode << kFcsrFrmShift);
-        assm_->fscsr(kScratchReg);
+        if (mode == 0) {
+          assm_->fsrm(zero_reg);
+        } else {
+          assm_->fsrm(mode);
+        }
         mode_ = mode;
       }
     }
 
     void set(int32_t avl, VSew sew, Vlmul lmul, TailAgnosticType tail = ta) {
       DCHECK(is_uint5(avl));
-      if (avl != avl_ || sew != sew_ || lmul != lmul_) {
+      if (avl != avl_ || sew != sew_ || lmul != lmul_ || tail != tail_) {
         avl_ = avl;
         sew_ = sew;
         lmul_ = lmul;
+        tail_ = tail;
         assm_->vsetivli(zero_reg, static_cast<uint8_t>(avl), sew_, lmul_, tail);
       }
     }
@@ -614,19 +622,33 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase,
       avl_ = -1;
       sew_ = sew;
       lmul_ = lmul;
+      tail_ = tail;
+    }
+
+    bool IsConfiguredForSimd128() const {
+      int32_t expected_avl = 128 / sew_bits();
+      return (avl_ == expected_avl);
     }
 
     void SetSimd128(VSew sew, TailAgnosticType tail = ta) {
       Vlmul lmul;
+      // Just support riscv zve64x now.
+      // ELEN * LMUL >= SEW
+      //  --> 2^(elen + 3) * 2^(-n) >= 2^(sew + 3)
+      //  --> elen >= sew + n
+      // mf2 -> n is 1.
+      // mf4 -> n is 2.
+      // mf8 -> n is 3.
+      DCHECK_EQ(kRvvELEN, 64);
       switch (CpuFeatures::vlen()) {
         case 128:
           lmul = m1;
           break;
         case 256:
-          lmul = mf2;
+          lmul = (sew + 1) > E64 ? m1 : mf2;
           break;
         case 512:
-          lmul = mf4;
+          lmul = (sew + 2) > E64 ? m1 : mf4;
           break;
         default:
           static_assert(kMaxRvvVLEN <= 512, "Unsupported VLEN");
@@ -647,15 +669,16 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase,
 
     void SetSimd128Half(VSew sew, TailAgnosticType tail = ta) {
       Vlmul lmul;
+      DCHECK_EQ(kRvvELEN, 64);
       switch (CpuFeatures::vlen()) {
         case 128:
-          lmul = mf2;
+          lmul = (sew + 1) > E64 ? m1 : mf2;
           break;
         case 256:
-          lmul = mf4;
+          lmul = (sew + 2) > E64 ? (sew == E32 ? mf2 : m1) : mf4;
           break;
         case 512:
-          lmul = mf8;
+          lmul = (sew + 3) > E64 ? (sew <= E32 ? mf2 : m1) : mf8;
           break;
         default:
           static_assert(kMaxRvvVLEN <= 512, "Unsupported VLEN");
@@ -676,6 +699,7 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase,
 
     void SetSimd128x2(VSew sew, TailAgnosticType tail = ta) {
       Vlmul lmul;
+      DCHECK_EQ(kRvvELEN, 64);
       switch (CpuFeatures::vlen()) {
         case 128:
           lmul = m2;
@@ -684,7 +708,7 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase,
           lmul = m1;
           break;
         case 512:
-          lmul = mf2;
+          lmul = (sew + 1) > E64 ? m1 : mf2;
           break;
         default:
           static_assert(kMaxRvvVLEN <= 512, "Unsupported VLEN");
@@ -709,12 +733,14 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase,
       avl_ = -1;
       sew_ = kVsInvalid;
       lmul_ = kVlInvalid;
+      tail_ = ta;
     }
 
    private:
     int32_t avl_ = -1;
     VSew sew_ = kVsInvalid;
     Vlmul lmul_ = kVlInvalid;
+    TailAgnosticType tail_ = ta;
     Assembler* assm_;
     FPURoundingMode mode_ = RNE;
   };
@@ -768,14 +794,6 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase,
     pc_offset_for_safepoint_ = pc_offset;
   }
 
-  // Check if the const pool needs to be emitted while pretending that {margin}
-  // more bytes of instructions have already been emitted. This variant is used
-  // at unreachable positions in the code, such as right after an unconditional
-  // transfer of control (jump, return).
-  void EmitConstPoolWithoutJumpIfNeeded() {
-    constpool_.Check(Emission::kIfNeeded, Jump::kOmitted);
-  }
-
   RelocInfoStatus RecordEntry64(uint64_t data, RelocInfo::Mode rmode) {
     return constpool_.RecordEntry64(data, rmode);
   }
@@ -785,9 +803,6 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase,
   bool is_trampoline_emitted() const { return trampoline_check_ == kMaxInt; }
 
  private:
-  // Avoid overflows for displacements etc.
-  static const int kMaximalBufferSize = 512 * MB;
-
   // The relocation writer's position is at least kGap bytes below the end of
   // the generated instructions. This is so that multi-instruction sequences do
   // not have to check for overflow. The same is true for writes of large
@@ -877,7 +892,6 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase,
 
   void CheckTrampolinePool();
   inline void CheckTrampolinePoolQuick(int margin);
-  inline void CheckConstantPoolQuick(int margin);
   int32_t GetTrampolineEntry(int32_t pos);
 
   // We keep track of the position of all internal reference uses of labels,
@@ -902,7 +916,7 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase,
   friend class EnsureSpace;
   friend class ConstantPool;
   friend class RelocInfo;
-  friend class RegExpMacroAssemblerRISCV;
+  friend class regexp::RegExpMacroAssemblerRISCV;
 };
 
 class EnsureSpace {

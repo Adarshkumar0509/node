@@ -69,10 +69,12 @@ Builtin* DeclarationVisitor::CreateBuiltin(
                                    : varargs ? Builtin::kVarArgsJavaScript
                                              : Builtin::kFixedArgsJavaScript;
   bool has_custom_interface_descriptor = false;
+  bool supports_tsa = false;
   if (decl->kind == AstNode::Kind::kTorqueBuiltinDeclaration) {
     has_custom_interface_descriptor =
         static_cast<TorqueBuiltinDeclaration*>(decl)
             ->has_custom_interface_descriptor;
+    supports_tsa = static_cast<TorqueBuiltinDeclaration*>(decl)->supports_tsa;
   }
 
   if (varargs && !javascript) {
@@ -145,8 +147,10 @@ Builtin* DeclarationVisitor::CreateBuiltin(
   }
 
   Builtin::Flags flags = Builtin::Flag::kNone;
-  if (has_custom_interface_descriptor)
+  if (has_custom_interface_descriptor) {
     flags |= Builtin::Flag::kCustomInterfaceDescriptor;
+  }
+  if (supports_tsa) flags |= Builtin::Flag::kSupportsTSA;
   Builtin* builtin = Declarations::CreateBuiltin(
       std::move(external_name), std::move(readable_name), kind, flags,
       std::move(signature), std::move(use_counter_name), body);
@@ -229,6 +233,9 @@ void DeclarationVisitor::Visit(TorqueBuiltinDeclaration* decl) {
                                signature, decl->use_counter_name, decl->body);
   builtin->SetIdentifierPosition(decl->name->pos);
   builtin->SetPosition(decl->pos);
+  if (GlobalContext::collect_kythe_data()) {
+    KytheData::AddFunctionDefinition(builtin);
+  }
   Declarations::Declare(decl->name->value, builtin);
 }
 
@@ -238,6 +245,7 @@ void DeclarationVisitor::Visit(TorqueMacroDeclaration* decl) {
       TypeVisitor::MakeSignature(decl), decl->body, decl->op);
   macro->SetIdentifierPosition(decl->name->pos);
   macro->SetPosition(decl->pos);
+  if (decl->supports_tsa) macro->SetSupportsTSA(true);
   if (GlobalContext::collect_kythe_data()) {
     KytheData::AddFunctionDefinition(macro);
   }
@@ -337,7 +345,7 @@ void DeclarationVisitor::Visit(ExternConstDeclaration* decl) {
 }
 
 void DeclarationVisitor::Visit(CppIncludeDeclaration* decl) {
-  GlobalContext::AddCppInclude(decl->include_path);
+  GlobalContext::AddCppInclude(decl->include_path, decl->include_selector);
 }
 
 void DeclarationVisitor::DeclareSpecializedTypes(
@@ -450,6 +458,13 @@ Callable* DeclarationVisitor::Specialize(
     callable = CreateBuiltin(
         builtin, GlobalContext::MakeUniqueName(generated_name),
         readable_name.str(), type_signature, use_counter_name, *body);
+  }
+  callable->SetIdentifierPosition(explicit_specialization
+                                      ? (*explicit_specialization)->name->pos
+                                      : declaration->name->pos);
+  if (GlobalContext::collect_kythe_data() &&
+      Intrinsic::DynamicCast(callable) == nullptr) {
+    KytheData::AddFunctionDefinition(callable);
   }
   key.generic->AddSpecialization(key.specialized_types, callable);
   return callable;

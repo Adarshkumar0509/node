@@ -7,6 +7,7 @@
 #include <iomanip>
 
 #include "src/base/flags.h"
+#include "src/base/logging.h"
 #include "src/codegen/tick-counter.h"
 #include "src/compiler/common-operator.h"
 #include "src/compiler/graph-reducer.h"
@@ -126,7 +127,7 @@ class Typer::Visitor : public Reducer {
       SIMPLIFIED_CHECKED_OP_LIST(DECLARE_IMPOSSIBLE_CASE)
       IF_WASM(SIMPLIFIED_WASM_OP_LIST, DECLARE_IMPOSSIBLE_CASE)
       MACHINE_SIMD128_OP_LIST(DECLARE_IMPOSSIBLE_CASE)
-      IF_WASM(MACHINE_SIMD256_OP_LIST, DECLARE_IMPOSSIBLE_CASE)
+      IF_SIMD256(MACHINE_SIMD256_OP_LIST, DECLARE_IMPOSSIBLE_CASE)
       MACHINE_UNOP_32_LIST(DECLARE_IMPOSSIBLE_CASE)
       DECLARE_IMPOSSIBLE_CASE(Word32Xor)
       DECLARE_IMPOSSIBLE_CASE(Word32Sar)
@@ -174,11 +175,12 @@ class Typer::Visitor : public Reducer {
       MACHINE_ATOMIC_OP_LIST(DECLARE_IMPOSSIBLE_CASE)
       DECLARE_IMPOSSIBLE_CASE(AbortCSADcheck)
       DECLARE_IMPOSSIBLE_CASE(DebugBreak)
+      IF_HARDWARE_SANDBOX(DECLARE_IMPOSSIBLE_CASE, SwitchSandboxMode)
       DECLARE_IMPOSSIBLE_CASE(Comment)
       DECLARE_IMPOSSIBLE_CASE(LoadImmutable)
       DECLARE_IMPOSSIBLE_CASE(StorePair)
       DECLARE_IMPOSSIBLE_CASE(Store)
-      DECLARE_IMPOSSIBLE_CASE(StoreIndirectPointer)
+      DECLARE_IMPOSSIBLE_CASE(StoreTrustedPointer)
       DECLARE_IMPOSSIBLE_CASE(StackSlot)
       DECLARE_IMPOSSIBLE_CASE(Word32Popcnt)
       DECLARE_IMPOSSIBLE_CASE(Word64Popcnt)
@@ -253,8 +255,8 @@ class Typer::Visitor : public Reducer {
       DECLARE_IMPOSSIBLE_CASE(Word32PairShl)
       DECLARE_IMPOSSIBLE_CASE(Word32PairShr)
       DECLARE_IMPOSSIBLE_CASE(Word32PairSar)
-      DECLARE_IMPOSSIBLE_CASE(ProtectedLoad)
-      DECLARE_IMPOSSIBLE_CASE(ProtectedStore)
+      DECLARE_IMPOSSIBLE_CASE(TrappingLoad)
+      DECLARE_IMPOSSIBLE_CASE(TrappingStore)
       DECLARE_IMPOSSIBLE_CASE(LoadTrapOnNull)
       DECLARE_IMPOSSIBLE_CASE(StoreTrapOnNull)
       DECLARE_IMPOSSIBLE_CASE(MemoryBarrier)
@@ -269,6 +271,7 @@ class Typer::Visitor : public Reducer {
 #undef DECLARE_IMPOSSIBLE_CASE
       UNREACHABLE();
     }
+    UNREACHABLE();
   }
 
   Type TypeConstant(Handle<Object> value);
@@ -868,7 +871,8 @@ Type Typer::Visitor::TypeParameter(Node* node) {
   } else if (index == start.ContextParameterIndex()) {
     return Type::OtherInternal();
   }
-  return Type::NonInternal();
+  // Maglev parameter elision can insert kOptimizedOut holes.
+  return Type::Union(Type::NonInternal(), Type::Hole(), typer_->zone());
 }
 
 Type Typer::Visitor::TypeOsrValue(Node* node) {
@@ -1111,21 +1115,21 @@ bool Typer::Visitor::InductionVariablePhiTypeIsPrefixedPoint(
     // Apply ordinary typing to the "increment" operation.
     // clang-format off
     switch (arith->opcode()) {
-#define CASE(x)                             \
+#define OPCODE_CASE(x)                        \
       case IrOpcode::k##x:                    \
         type = Type##x(type, increment_type); \
         break;
-      CASE(JSAdd)
-      CASE(JSSubtract)
-      CASE(NumberAdd)
-      CASE(NumberSubtract)
-      CASE(SpeculativeNumberAdd)
-      CASE(SpeculativeNumberSubtract)
-      CASE(SpeculativeAdditiveSafeIntegerAdd)
-      CASE(SpeculativeAdditiveSafeIntegerSubtract)
-      CASE(SpeculativeSmallIntegerAdd)
-      CASE(SpeculativeSmallIntegerSubtract)
-#undef CASE
+      OPCODE_CASE(JSAdd)
+      OPCODE_CASE(JSSubtract)
+      OPCODE_CASE(NumberAdd)
+      OPCODE_CASE(NumberSubtract)
+      OPCODE_CASE(SpeculativeNumberAdd)
+      OPCODE_CASE(SpeculativeNumberSubtract)
+      OPCODE_CASE(SpeculativeAdditiveSafeIntegerAdd)
+      OPCODE_CASE(SpeculativeAdditiveSafeIntegerSubtract)
+      OPCODE_CASE(SpeculativeSmallIntegerAdd)
+      OPCODE_CASE(SpeculativeSmallIntegerSubtract)
+#undef OPCODE_CASE
       default:
         UNREACHABLE();
     }
@@ -1239,6 +1243,7 @@ Type Typer::Visitor::TypeFastApiCall(Node* node) {
     case CTypeInfo::Type::kVoid:
       return Type::Any();
   }
+  UNREACHABLE();
 }
 
 #ifdef V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA
@@ -1288,7 +1293,13 @@ Type Typer::Visitor::TypeDeadValue(Node* node) { return Type::None(); }
 Type Typer::Visitor::TypeUnreachable(Node* node) { return Type::None(); }
 
 Type Typer::Visitor::TypePlug(Node* node) { UNREACHABLE(); }
+Type Typer::Visitor::TypeMajorGCForCompilerTesting(Node* node) {
+  UNREACHABLE();
+}
 Type Typer::Visitor::TypeStaticAssert(Node* node) { UNREACHABLE(); }
+#if V8_ENABLE_SANDBOX
+Type Typer::Visitor::TypeLoadTrustedPointer(Node* node) { UNREACHABLE(); }
+#endif
 Type Typer::Visitor::TypeSLVerifierHint(Node* node) { UNREACHABLE(); }
 
 // JS comparison operators.
@@ -1518,8 +1529,7 @@ Type Typer::Visitor::TypeJSCreateGeneratorObject(Node* node) {
 }
 
 Type Typer::Visitor::TypeJSCreateClosure(Node* node) {
-  SharedFunctionInfoRef shared =
-      JSCreateClosureNode{node}.Parameters().shared_info();
+  SharedFunctionInfoRef shared = JSCreateClosureNode{node}.shared_info();
   if (IsClassConstructor(shared.kind())) {
     return Type::ClassConstructor();
   } else {
@@ -2165,6 +2175,7 @@ Type Typer::Visitor::TypeJSCallWithSpread(Node* node) {
 Type Typer::Visitor::TypeJSCallRuntime(Node* node) {
   switch (CallRuntimeParametersOf(node->op()).id()) {
     case Runtime::kInlineCreateIterResultObject:
+    case Runtime::kInlineGeneratorYieldResult:
       return Type::OtherObject();
     case Runtime::kHasInPrototypeChain:
       return Type::Boolean();
@@ -2196,9 +2207,7 @@ Type Typer::Visitor::TypeJSForInPrepare(Node* node) {
   return Type::Tuple(cache_type, cache_array, cache_length, zone());
 }
 
-Type Typer::Visitor::TypeJSForOfNext(Node* node) {
-  return Type::Tuple(Type::Any(), Type::Any(), zone());
-}
+Type Typer::Visitor::TypeJSForOfNext(Node* node) { return Type::Any(); }
 
 Type Typer::Visitor::TypeJSLoadMessage(Node* node) { return Type::Any(); }
 
@@ -2231,6 +2240,10 @@ Type Typer::Visitor::TypeJSGeneratorRestoreInputOrDebugPos(Node* node) {
 Type Typer::Visitor::TypeJSStackCheck(Node* node) { return Type::Any(); }
 
 Type Typer::Visitor::TypeJSDebugger(Node* node) { return Type::Any(); }
+
+Type Typer::Visitor::TypeJSAsyncFunctionAwait(Node* node) {
+  return Type::OtherObject();
+}
 
 Type Typer::Visitor::TypeJSAsyncFunctionEnter(Node* node) {
   return Type::OtherObject();
@@ -2407,6 +2420,13 @@ Type Typer::Visitor::TypeStringToUpperCaseIntl(Node* node) {
   return Type::String();
 }
 
+Type Typer::Visitor::TypeStringLocaleCompareIntl(Node* node) {
+  // ECMA-402 only requires negative/zero/positive; the tighter type
+  // relies on V8's implementation always returning ICU's UCollationResult
+  // enum {-1, 0, 1}. See DCHECKs in builtins-intl.cc.
+  return typer_->cache_->kMinusOneOrZeroOrOne;
+}
+
 Type Typer::Visitor::TypeStringCharCodeAt(Node* node) {
   return typer_->cache_->kUint16;
 }
@@ -2459,6 +2479,8 @@ Type Typer::Visitor::TypeCheckInternalizedString(Node* node) {
 }
 
 Type Typer::Visitor::TypeCheckMaps(Node* node) { UNREACHABLE(); }
+
+Type Typer::Visitor::TypeCheckHomomorphic(Node* node) { UNREACHABLE(); }
 
 Type Typer::Visitor::TypeCompareMaps(Node* node) { return Type::Boolean(); }
 
@@ -2567,6 +2589,10 @@ Type Typer::Visitor::TypeAllocate(Node* node) {
 Type Typer::Visitor::TypeAllocateRaw(Node* node) { UNREACHABLE(); }
 
 Type Typer::Visitor::TypeLoadFieldByIndex(Node* node) {
+  return Type::NonInternal();
+}
+
+Type Typer::Visitor::TypeLoadDictionaryField(Node* node) {
   return Type::NonInternal();
 }
 
@@ -2759,6 +2785,8 @@ Type Typer::Visitor::TypeFindOrderedHashMapEntryForInt32Key(Node* node) {
 Type Typer::Visitor::TypeFindOrderedHashSetEntry(Node* node) {
   return Type::Range(-1.0, FixedArray::kMaxLength, zone());
 }
+
+Type Typer::Visitor::TypeWeakCollectionGet(Node* node) { return Type::Any(); }
 
 Type Typer::Visitor::TypeRuntimeAbort(Node* node) { UNREACHABLE(); }
 

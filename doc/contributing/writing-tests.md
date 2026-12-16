@@ -38,12 +38,20 @@ so that when it fails, other contributors can fix it with the full context
 of its intention, and be able to modify it in good confidence when the context
 changes.
 
+A good test should avoid using flags such as `--expose-internals` to access internals
+that are not part of the public API unless there's a strong justification for doing so.
+If it's absolutely necessary to use internals, try to make the test flexible enough to
+not test more than what it really tries to verify, so that when irrelevant changes
+are made to the internals, the test still passes. Avoid V8 flags meant for testing V8
+itself, such as `--allow-natives-syntax`. Tests that rely on them depend on V8 internal
+behavior, such as when a function gets optimized or how a string is represented internally,
+which can change in any V8 upgrade and is outside of our control.
+
 ## Test structure
 
 Let's analyze this basic test from the Node.js test suite:
 
 ```js
-'use strict';                                                          // 1
 const common = require('../common');                                   // 2
 const fixtures = require('../common/fixtures');                        // 3
 
@@ -71,7 +79,6 @@ server.listen(0, () => {                                               // 14
 ### **Lines 1-3**
 
 ```js
-'use strict';
 const common = require('../common');
 const fixtures = require('../common/fixtures');
 ```
@@ -184,7 +191,6 @@ avoid the use of extra variables and the corresponding assertions. Let's
 explain this with a real test from the test suite.
 
 ```js
-'use strict';
 require('../common');
 const assert = require('node:assert');
 const http = require('node:http');
@@ -218,7 +224,6 @@ const server = http.createServer((req, res) => {
 This test could be greatly simplified by using `common.mustCall` like this:
 
 ```js
-'use strict';
 const common = require('../common');
 const http = require('node:http');
 
@@ -240,6 +245,33 @@ const server = http.createServer(common.mustCall((req, res) => {
 argument. It is not a good idea to simply pass `common.mustCall()` to those
 because `common.mustCall()` will ignore the error. Use `common.mustSucceed()`
 instead.
+
+#### Temporary files
+
+Whenever test has to write files or directories, use the common
+[tmpdir module](https://github.com/nodejs/node/tree/HEAD/test/common#tmpdir-module)
+which handles creating and cleaning test-specific temporary directory. Do not
+create files under OS's temporary directory (`os.tmpdir()`) or anywhere else
+outside of the test-specific `tmpdir.path`.
+
+```js
+const tmpdir = require('../common/tmpdir');
+tmpdir.refresh();
+
+const tempFile = tmpdir.resolve('fileForWriteTest');
+```
+
+If test spawns child processes that can not utilize this module but might
+create files in OS's tmpdir, change the `TMPDIR` environment variable for them:
+
+```js
+spawnSync('/usr/bin/sort', [tempFile], {
+  env: { ...process.env, TMPDIR: tmpdir.path },
+});
+
+// or simply
+process.env.TMPDIR = tmpdir.path;
+```
 
 #### Countdown module
 
@@ -288,8 +320,6 @@ test followed by the flags. For example, to allow a test to require some of the
 A test that would require `internal/freelist` could start like this:
 
 ```js
-'use strict';
-
 // Flags: --expose-internals
 
 require('../common');
@@ -351,7 +381,7 @@ when troubleshooting tests that timeout in CI. With no log statements, we have
 no idea where the test got hung up.
 
 There have been cases where tests fail without `console.log()`, and then pass
-when its added, so be cautious about its use, particularly in tests of the I/O
+when it's added, so be cautious about its use, particularly in tests of the I/O
 and streaming APIs.
 
 Excessive use of console output is discouraged as it can overwhelm the display,
@@ -436,19 +466,21 @@ static void at_exit_callback(void* arg) {
 }
 ```
 
-Next add the test to the `sources` in the `cctest` target in node.gyp:
+There is no need to list the file anywhere: `configure.py` collects every `.cc`
+and `.h` file under `test/cctest` into the `node_cctest_sources` variable that
+the `cctest` target in node.gyp builds.
 
-```console
-'sources': [
-  'test/cctest/test_env.cc',
-  ...
-],
-```
+If the test can only be built when a given feature is enabled, add it to the
+matching variable in node.gyp so that it is excluded from the build otherwise:
 
-The only sources that should be included in the cctest target are
-actual test or helper source files. There might be a need to include specific
-object files that are compiled by the `node` target and this can be done by
-adding them to the `libraries` section in the cctest target.
+* `node_cctest_openssl_sources` for tests that require crypto support
+* `node_cctest_quic_sources` for tests that require QUIC support
+* `node_cctest_inspector_sources` for tests that require the inspector
+
+The only sources that should be placed in `test/cctest` are actual test or
+helper source files. There might be a need to include specific object files
+that are compiled by the `node` target and this can be done by adding them to
+the `libraries` section in the cctest target.
 
 The test can be executed by running the `cctest` target:
 

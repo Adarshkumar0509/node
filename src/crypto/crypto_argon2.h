@@ -3,10 +3,11 @@
 
 #if defined(NODE_WANT_INTERNALS) && NODE_WANT_INTERNALS
 
+#include "crypto/crypto_keys.h"
 #include "crypto/crypto_util.h"
 
 namespace node::crypto {
-#if !defined(OPENSSL_NO_ARGON2) && OPENSSL_VERSION_NUMBER >= 0x30200000L
+#if defined(OSSL_KDF_PARAM_ARGON2_LANES)
 
 // Argon2 is a password-based key derivation algorithm
 // defined in https://datatracker.ietf.org/doc/html/rfc9106
@@ -21,7 +22,7 @@ namespace node::crypto {
 // at least 16 bytes in length.
 
 struct Argon2Config final : public MemoryRetainer {
-  CryptoJobMode mode;
+  KeyObjectData key;
   ByteSource pass;
   ByteSource salt;
   ByteSource secret;
@@ -34,10 +35,8 @@ struct Argon2Config final : public MemoryRetainer {
   uint32_t keylen;
 
   Argon2Config() = default;
-
-  explicit Argon2Config(Argon2Config&& other) noexcept;
-
-  Argon2Config& operator=(Argon2Config&& other) noexcept;
+  Argon2Config(Argon2Config&& other) noexcept = default;
+  Argon2Config& operator=(Argon2Config&& other) noexcept = default;
 
   void MemoryInfo(MemoryTracker* tracker) const override;
   SET_MEMORY_INFO_NAME(Argon2Config)
@@ -59,7 +58,8 @@ struct Argon2Traits final {
   static bool DeriveBits(Environment* env,
                          const Argon2Config& config,
                          ByteSource* out,
-                         CryptoJobMode mode);
+                         CryptoJobMode mode,
+                         CryptoErrorStore* errors);
 
   static v8::MaybeLocal<v8::Value> EncodeOutput(Environment* env,
                                                 const Argon2Config& config,
@@ -73,11 +73,6 @@ void Initialize(Environment* env, v8::Local<v8::Object> target);
 void RegisterExternalReferences(ExternalReferenceRegistry* registry);
 }  // namespace Argon2
 
-#else
-// If there is no Argon2 support, Argon2Job becomes a non-op
-struct Argon2Job {
-  static void Initialize(Environment* env, v8::Local<v8::Object> target) {}
-};
 #endif
 
 }  // namespace node::crypto

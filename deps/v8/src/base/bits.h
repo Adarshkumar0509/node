@@ -210,64 +210,6 @@ inline constexpr int WhichPowerOfTwo(T value)
 #endif
 }
 
-// RoundUpToPowerOfTwo32(value) returns the smallest power of two which is
-// greater than or equal to |value|. If you pass in a |value| that is already a
-// power of two, it is returned as is. |value| must be less than or equal to
-// 0x80000000u. Uses computation based on leading zeros if we have compiler
-// support for that. Falls back to the implementation from "Hacker's Delight" by
-// Henry S. Warren, Jr., figure 3-3, page 48, where the function is called clp2.
-V8_BASE_EXPORT constexpr uint32_t RoundUpToPowerOfTwo32(uint32_t value) {
-  DCHECK_LE(value, uint32_t{1} << 31);
-  if (value) --value;
-// Use computation based on leading zeros if we have compiler support for that.
-#if V8_HAS_BUILTIN_CLZ || V8_CC_MSVC
-  return 1u << (32 - CountLeadingZeros(value));
-#else
-  value |= value >> 1;
-  value |= value >> 2;
-  value |= value >> 4;
-  value |= value >> 8;
-  value |= value >> 16;
-  return value + 1;
-#endif
-}
-// Same for 64 bit integers. |value| must be <= 2^63
-V8_BASE_EXPORT constexpr uint64_t RoundUpToPowerOfTwo64(uint64_t value) {
-  DCHECK_LE(value, uint64_t{1} << 63);
-  if (value) --value;
-// Use computation based on leading zeros if we have compiler support for that.
-#if V8_HAS_BUILTIN_CLZ
-  return uint64_t{1} << (64 - CountLeadingZeros(value));
-#else
-  value |= value >> 1;
-  value |= value >> 2;
-  value |= value >> 4;
-  value |= value >> 8;
-  value |= value >> 16;
-  value |= value >> 32;
-  return value + 1;
-#endif
-}
-// Same for size_t integers.
-inline constexpr size_t RoundUpToPowerOfTwo(size_t value) {
-  if (sizeof(size_t) == sizeof(uint64_t)) {
-    return RoundUpToPowerOfTwo64(value);
-  } else {
-    // Without windows.h included this line triggers a truncation warning on
-    // 64-bit builds. Presumably windows.h disables the relevant warning.
-    return RoundUpToPowerOfTwo32(static_cast<uint32_t>(value));
-  }
-}
-
-// RoundDownToPowerOfTwo32(value) returns the greatest power of two which is
-// less than or equal to |value|. If you pass in a |value| that is already a
-// power of two, it is returned as is.
-inline constexpr uint32_t RoundDownToPowerOfTwo32(uint32_t value) {
-  if (value > 0x80000000u) return 0x80000000u;
-  uint32_t result = RoundUpToPowerOfTwo32(value);
-  if (result > value) result >>= 1;
-  return result;
-}
 
 // Precondition: 0 <= shift < 32
 inline constexpr uint32_t RotateRight32(uint32_t value, uint32_t shift) {
@@ -481,6 +423,37 @@ inline int32_t WraparoundAdd32(int32_t lhs, int32_t rhs) {
 
 inline int32_t WraparoundNeg32(int32_t x) {
   return static_cast<int32_t>(-static_cast<uint32_t>(x));
+}
+
+inline constexpr uint16_t ByteReverse16(uint16_t value) {
+#if V8_HAS_BUILTIN_BSWAP16
+  return __builtin_bswap16(value);
+#else
+  return value << 8 | (value >> 8 & 0x00FF);
+#endif
+}
+
+inline constexpr uint32_t ByteReverse32(uint32_t value) {
+#if V8_HAS_BUILTIN_BSWAP32
+  return __builtin_bswap32(value);
+#else
+  return value << 24 | ((value << 8) & 0x00FF0000) |
+         ((value >> 8) & 0x0000FF00) | ((value >> 24) & 0x00000FF);
+#endif
+}
+
+inline constexpr uint64_t ByteReverse64(uint64_t value) {
+#if V8_HAS_BUILTIN_BSWAP64
+  return __builtin_bswap64(value);
+#else
+  return value << 56 | ((value << 40) & 0x00FF000000000000) |
+         ((value << 24) & 0x0000FF0000000000) |
+         ((value << 8) & 0x000000FF00000000) |
+         ((value >> 8) & 0x00000000FF000000) |
+         ((value >> 24) & 0x0000000000FF0000) |
+         ((value >> 40) & 0x000000000000FF00) |
+         ((value >> 56) & 0x00000000000000FF);
+#endif
 }
 
 // SignedSaturatedAdd64(lhs, rhs) adds |lhs| and |rhs|,

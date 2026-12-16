@@ -1,5 +1,6 @@
 #include "network_agent.h"
 #include <string>
+#include "base_object-inl.h"
 #include "debug_utils-inl.h"
 #include "env-inl.h"
 #include "inspector/inspector_object_utils.h"
@@ -15,6 +16,8 @@
 namespace node {
 namespace inspector {
 
+using v8::FunctionCallbackInfo;
+using v8::FunctionTemplate;
 using v8::HandleScope;
 using v8::Isolate;
 using v8::Local;
@@ -24,15 +27,54 @@ using v8::Value;
 
 constexpr size_t kDefaultMaxTotalBufferSize = 100 * 1024 * 1024;  // 100MB
 
+NetworkInitiator::NetworkInitiator(
+    Environment* env,
+    Local<Object> object,
+    std::unique_ptr<v8_inspector::V8StackTrace> stack)
+    : BaseObject(env, object), stack_(std::move(stack)) {
+  MakeWeak();
+}
+
+void NetworkInitiator::New(const FunctionCallbackInfo<Value>& args) {
+  Environment* env = Environment::GetCurrent(args);
+  CHECK(args.IsConstructCall());
+  new NetworkInitiator(
+      env, args.This(), env->inspector_agent()->CaptureStackTrace());
+}
+
+Local<FunctionTemplate> NetworkInitiator::GetConstructorTemplate(
+    Environment* env) {
+  Local<FunctionTemplate> tmpl = env->network_initiator_constructor_template();
+  if (tmpl.IsEmpty()) {
+    Isolate* isolate = env->isolate();
+    tmpl = NewFunctionTemplate(isolate, New);
+    tmpl->SetClassName(FIXED_ONE_BYTE_STRING(isolate, "NetworkInitiator"));
+    tmpl->InstanceTemplate()->SetInternalFieldCount(kInternalFieldCount);
+    env->set_network_initiator_constructor_template(tmpl);
+  }
+  return tmpl;
+}
+
+NetworkInitiator* NetworkInitiator::FromObject(Environment* env,
+                                               Local<Object> object) {
+  if (!GetConstructorTemplate(env)->HasInstance(object)) {
+    return nullptr;
+  }
+  return BaseObject::FromJSObject<NetworkInitiator>(object);
+}
+
 // Create a protocol::Network::Headers from the v8 object.
-std::unique_ptr<protocol::Network::Headers> createHeadersFromObject(
-    v8::Local<v8::Context> context, Local<Object> headers_obj) {
+std::unique_ptr<protocol::Network::Headers>
+NetworkAgent::createHeadersFromObject(v8::Local<v8::Context> context,
+                                      Local<Object> headers_obj) {
   HandleScope handle_scope(Isolate::GetCurrent());
+  Isolate* isolate = env_->isolate();
 
   std::unique_ptr<protocol::DictionaryValue> dict =
       protocol::DictionaryValue::create();
   Local<v8::Array> property_names;
   if (!headers_obj->GetOwnPropertyNames(context).ToLocal(&property_names)) {
+    ThrowEventError(isolate, "Missing response headers in event");
     return {};
   }
 
@@ -40,12 +82,14 @@ std::unique_ptr<protocol::Network::Headers> createHeadersFromObject(
     Local<v8::Value> property_name_val;
     if (!property_names->Get(context, idx).ToLocal(&property_name_val) ||
         !property_name_val->IsString()) {
+      ThrowEventError(isolate, "Invalid header name in event");
       return {};
     }
     Local<v8::String> property_name = property_name_val.As<v8::String>();
     protocol::String property_value;
     if (!ObjectGetProtocolString(context, headers_obj, property_name)
              .To(&property_value)) {
+      ThrowEventError(isolate, "Invalid header value in event");
       return {};
     }
     dict->setString(ToProtocolString(Isolate::GetCurrent(), property_name),
@@ -56,19 +100,17 @@ std::unique_ptr<protocol::Network::Headers> createHeadersFromObject(
 }
 
 // Create a protocol::Network::Request from the v8 object.
-std::unique_ptr<protocol::Network::Request> createRequestFromObject(
-    v8::Local<v8::Context> context, Local<Object> request) {
+std::unique_ptr<protocol::Network::Request>
+NetworkAgent::createRequestFromObject(v8::Local<v8::Context> context,
+                                      Local<Object> request) {
   HandleScope handle_scope(Isolate::GetCurrent());
   protocol::String url;
-  if (!ObjectGetProtocolString(context, request, "url").To(&url)) {
-    return {};
-  }
   protocol::String method;
-  if (!ObjectGetProtocolString(context, request, "method").To(&method)) {
-    return {};
-  }
   Local<Object> headers_obj;
-  if (!ObjectGetObject(context, request, "headers").ToLocal(&headers_obj)) {
+  if (!ObjectGetRequired(context, request, "url", &url, "request.") ||
+      !ObjectGetRequired(context, request, "method", &method, "request.") ||
+      !ObjectGetRequired(
+          context, request, "headers", &headers_obj, "request.")) {
     return {};
   }
   std::unique_ptr<protocol::Network::Headers> headers =
@@ -88,24 +130,20 @@ std::unique_ptr<protocol::Network::Request> createRequestFromObject(
 }
 
 // Create a protocol::Network::Response from the v8 object.
-std::unique_ptr<protocol::Network::Response> createResponseFromObject(
-    v8::Local<v8::Context> context, Local<Object> response) {
+std::unique_ptr<protocol::Network::Response>
+NetworkAgent::createResponseFromObject(v8::Local<v8::Context> context,
+                                       Local<Object> response) {
   HandleScope handle_scope(Isolate::GetCurrent());
   protocol::String url;
-  if (!ObjectGetProtocolString(context, response, "url").To(&url)) {
-    return {};
-  }
   int status;
-  if (!ObjectGetInt(context, response, "status").To(&status)) {
-    return {};
-  }
   protocol::String statusText;
-  if (!ObjectGetProtocolString(context, response, "statusText")
-           .To(&statusText)) {
-    return {};
-  }
   Local<Object> headers_obj;
-  if (!ObjectGetObject(context, response, "headers").ToLocal(&headers_obj)) {
+  if (!ObjectGetRequired(context, response, "url", &url, "response.") ||
+      !ObjectGetRequired(context, response, "status", &status, "response.") ||
+      !ObjectGetRequired(
+          context, response, "statusText", &statusText, "response.") ||
+      !ObjectGetRequired(
+          context, response, "headers", &headers_obj, "response.")) {
     return {};
   }
   std::unique_ptr<protocol::Network::Headers> headers =
@@ -129,20 +167,18 @@ std::unique_ptr<protocol::Network::Response> createResponseFromObject(
       .build();
 }
 
-std::unique_ptr<protocol::Network::WebSocketResponse> createWebSocketResponse(
-    v8::Local<v8::Context> context, Local<Object> response) {
+std::unique_ptr<protocol::Network::WebSocketResponse>
+NetworkAgent::createWebSocketResponse(v8::Local<v8::Context> context,
+                                      Local<Object> response) {
   HandleScope handle_scope(Isolate::GetCurrent());
   int status;
-  if (!ObjectGetInt(context, response, "status").To(&status)) {
-    return {};
-  }
   protocol::String statusText;
-  if (!ObjectGetProtocolString(context, response, "statusText")
-           .To(&statusText)) {
-    return {};
-  }
   Local<Object> headers_obj;
-  if (!ObjectGetObject(context, response, "headers").ToLocal(&headers_obj)) {
+  if (!ObjectGetRequired(context, response, "status", &status, "response.") ||
+      !ObjectGetRequired(
+          context, response, "statusText", &statusText, "response.") ||
+      !ObjectGetRequired(
+          context, response, "headers", &headers_obj, "response.")) {
     return {};
   }
   std::unique_ptr<protocol::Network::Headers> headers =
@@ -183,11 +219,9 @@ NetworkAgent::NetworkAgent(
 void NetworkAgent::webSocketCreated(v8::Local<v8::Context> context,
                                     v8::Local<v8::Object> params) {
   protocol::String request_id;
-  if (!ObjectGetProtocolString(context, params, "requestId").To(&request_id)) {
-    return;
-  }
   protocol::String url;
-  if (!ObjectGetProtocolString(context, params, "url").To(&url)) {
+  if (!ObjectGetRequired(context, params, "requestId", &request_id) ||
+      !ObjectGetRequired(context, params, "url", &url)) {
     return;
   }
   std::unique_ptr<protocol::Network::Initiator> initiator =
@@ -202,11 +236,9 @@ void NetworkAgent::webSocketCreated(v8::Local<v8::Context> context,
 void NetworkAgent::webSocketClosed(v8::Local<v8::Context> context,
                                    v8::Local<v8::Object> params) {
   protocol::String request_id;
-  if (!ObjectGetProtocolString(context, params, "requestId").To(&request_id)) {
-    return;
-  }
   double timestamp;
-  if (!ObjectGetDouble(context, params, "timestamp").To(&timestamp)) {
+  if (!ObjectGetRequired(context, params, "requestId", &request_id) ||
+      !ObjectGetRequired(context, params, "timestamp", &timestamp)) {
     return;
   }
   frontend_->webSocketClosed(request_id, timestamp);
@@ -215,15 +247,11 @@ void NetworkAgent::webSocketClosed(v8::Local<v8::Context> context,
 void NetworkAgent::webSocketHandshakeResponseReceived(
     v8::Local<v8::Context> context, v8::Local<v8::Object> params) {
   protocol::String request_id;
-  if (!ObjectGetProtocolString(context, params, "requestId").To(&request_id)) {
-    return;
-  }
   double timestamp;
-  if (!ObjectGetDouble(context, params, "timestamp").To(&timestamp)) {
-    return;
-  }
   Local<Object> response_obj;
-  if (!ObjectGetObject(context, params, "response").ToLocal(&response_obj)) {
+  if (!ObjectGetRequired(context, params, "requestId", &request_id) ||
+      !ObjectGetRequired(context, params, "timestamp", &timestamp) ||
+      !ObjectGetRequired(context, params, "response", &response_obj)) {
     return;
   }
   auto response = createWebSocketResponse(context, response_obj);
@@ -396,21 +424,17 @@ protocol::DispatchResponse NetworkAgent::loadNetworkResource(
 void NetworkAgent::requestWillBeSent(v8::Local<v8::Context> context,
                                      v8::Local<v8::Object> params) {
   protocol::String request_id;
-  if (!ObjectGetProtocolString(context, params, "requestId").To(&request_id)) {
-    return;
-  }
   double timestamp;
-  if (!ObjectGetDouble(context, params, "timestamp").To(&timestamp)) {
-    return;
-  }
   double wall_time;
-  if (!ObjectGetDouble(context, params, "wallTime").To(&wall_time)) {
+  if (!ObjectGetRequired(context, params, "requestId", &request_id) ||
+      !ObjectGetRequired(context, params, "timestamp", &timestamp) ||
+      !ObjectGetRequired(context, params, "wallTime", &wall_time)) {
     return;
   }
   protocol::String charset =
       ObjectGetProtocolString(context, params, "charset").FromMaybe("");
   Local<v8::Object> request_obj;
-  if (!ObjectGetObject(context, params, "request").ToLocal(&request_obj)) {
+  if (!ObjectGetRequired(context, params, "request", &request_obj)) {
     return;
   }
   std::unique_ptr<protocol::Network::Request> request =
@@ -419,11 +443,19 @@ void NetworkAgent::requestWillBeSent(v8::Local<v8::Context> context,
     return;
   }
 
+  const v8_inspector::V8StackTrace* stack = nullptr;
+  Local<Object> initiator_obj;
+  if (ObjectGetObject(context, params, "initiator").ToLocal(&initiator_obj)) {
+    if (auto* captured = NetworkInitiator::FromObject(env_, initiator_obj)) {
+      stack = captured->stack();
+    }
+  }
   std::unique_ptr<protocol::Network::Initiator> initiator =
       protocol::Network::Initiator::create()
           .setType(protocol::Network::Initiator::TypeEnum::Script)
-          .setStack(
-              v8_inspector_->captureStackTrace(true)->buildInspectorObject(0))
+          .setStack(stack ? stack->buildInspectorObject(0)
+                          : v8_inspector_->captureStackTrace(true)
+                                ->buildInspectorObject(0))
           .build();
 
   if (requests_.contains(request_id)) {
@@ -447,19 +479,13 @@ void NetworkAgent::requestWillBeSent(v8::Local<v8::Context> context,
 void NetworkAgent::responseReceived(v8::Local<v8::Context> context,
                                     v8::Local<v8::Object> params) {
   protocol::String request_id;
-  if (!ObjectGetProtocolString(context, params, "requestId").To(&request_id)) {
-    return;
-  }
   double timestamp;
-  if (!ObjectGetDouble(context, params, "timestamp").To(&timestamp)) {
-    return;
-  }
   protocol::String type;
-  if (!ObjectGetProtocolString(context, params, "type").To(&type)) {
-    return;
-  }
   Local<Object> response_obj;
-  if (!ObjectGetObject(context, params, "response").ToLocal(&response_obj)) {
+  if (!ObjectGetRequired(context, params, "requestId", &request_id) ||
+      !ObjectGetRequired(context, params, "timestamp", &timestamp) ||
+      !ObjectGetRequired(context, params, "type", &type) ||
+      !ObjectGetRequired(context, params, "response", &response_obj)) {
     return;
   }
   auto response = createResponseFromObject(context, response_obj);
@@ -480,19 +506,13 @@ void NetworkAgent::responseReceived(v8::Local<v8::Context> context,
 void NetworkAgent::loadingFailed(v8::Local<v8::Context> context,
                                  v8::Local<v8::Object> params) {
   protocol::String request_id;
-  if (!ObjectGetProtocolString(context, params, "requestId").To(&request_id)) {
-    return;
-  }
   double timestamp;
-  if (!ObjectGetDouble(context, params, "timestamp").To(&timestamp)) {
-    return;
-  }
   protocol::String type;
-  if (!ObjectGetProtocolString(context, params, "type").To(&type)) {
-    return;
-  }
   protocol::String error_text;
-  if (!ObjectGetProtocolString(context, params, "errorText").To(&error_text)) {
+  if (!ObjectGetRequired(context, params, "requestId", &request_id) ||
+      !ObjectGetRequired(context, params, "timestamp", &timestamp) ||
+      !ObjectGetRequired(context, params, "type", &type) ||
+      !ObjectGetRequired(context, params, "errorText", &error_text)) {
     return;
   }
 
@@ -504,11 +524,9 @@ void NetworkAgent::loadingFailed(v8::Local<v8::Context> context,
 void NetworkAgent::loadingFinished(v8::Local<v8::Context> context,
                                    Local<v8::Object> params) {
   protocol::String request_id;
-  if (!ObjectGetProtocolString(context, params, "requestId").To(&request_id)) {
-    return;
-  }
   double timestamp;
-  if (!ObjectGetDouble(context, params, "timestamp").To(&timestamp)) {
+  if (!ObjectGetRequired(context, params, "requestId", &request_id) ||
+      !ObjectGetRequired(context, params, "timestamp", &timestamp)) {
     return;
   }
 
@@ -530,8 +548,9 @@ void NetworkAgent::loadingFinished(v8::Local<v8::Context> context,
 
 void NetworkAgent::dataSent(v8::Local<v8::Context> context,
                             v8::Local<v8::Object> params) {
+  Isolate* isolate = env_->isolate();
   protocol::String request_id;
-  if (!ObjectGetProtocolString(context, params, "requestId").To(&request_id)) {
+  if (!ObjectGetRequired(context, params, "requestId", &request_id)) {
     return;
   }
 
@@ -549,18 +568,15 @@ void NetworkAgent::dataSent(v8::Local<v8::Context> context,
   }
 
   double timestamp;
-  if (!ObjectGetDouble(context, params, "timestamp").To(&timestamp)) {
-    return;
-  }
   int data_length;
-  if (!ObjectGetInt(context, params, "dataLength").To(&data_length)) {
-    return;
-  }
   Local<Object> data_obj;
-  if (!ObjectGetObject(context, params, "data").ToLocal(&data_obj)) {
+  if (!ObjectGetRequired(context, params, "timestamp", &timestamp) ||
+      !ObjectGetRequired(context, params, "dataLength", &data_length) ||
+      !ObjectGetRequired(context, params, "data", &data_obj)) {
     return;
   }
   if (!data_obj->IsUint8Array()) {
+    ThrowEventError(isolate, "Expected data to be Uint8Array in event");
     return;
   }
   Local<Uint8Array> data = data_obj.As<Uint8Array>();
@@ -570,28 +586,22 @@ void NetworkAgent::dataSent(v8::Local<v8::Context> context,
 
 void NetworkAgent::dataReceived(v8::Local<v8::Context> context,
                                 v8::Local<v8::Object> params) {
+  Isolate* isolate = env_->isolate();
   protocol::String request_id;
-  if (!ObjectGetProtocolString(context, params, "requestId").To(&request_id)) {
-    return;
-  }
   double timestamp;
-  if (!ObjectGetDouble(context, params, "timestamp").To(&timestamp)) {
-    return;
-  }
   int data_length;
-  if (!ObjectGetInt(context, params, "dataLength").To(&data_length)) {
-    return;
-  }
   int encoded_data_length;
-  if (!ObjectGetInt(context, params, "encodedDataLength")
-           .To(&encoded_data_length)) {
-    return;
-  }
   Local<Object> data_obj;
-  if (!ObjectGetObject(context, params, "data").ToLocal(&data_obj)) {
+  if (!ObjectGetRequired(context, params, "requestId", &request_id) ||
+      !ObjectGetRequired(context, params, "timestamp", &timestamp) ||
+      !ObjectGetRequired(context, params, "dataLength", &data_length) ||
+      !ObjectGetRequired(
+          context, params, "encodedDataLength", &encoded_data_length) ||
+      !ObjectGetRequired(context, params, "data", &data_obj)) {
     return;
   }
   if (!data_obj->IsUint8Array()) {
+    ThrowEventError(isolate, "Expected data to be Uint8Array in event");
     return;
   }
   Local<Uint8Array> data = data_obj.As<Uint8Array>();

@@ -6,13 +6,13 @@
 #include "include/v8-exception.h"
 #include "include/v8-isolate.h"
 #include "include/v8-local-handle.h"
+#include "src/base/unique-array.h"
 #include "src/base/vector.h"
 #include "src/execution/isolate.h"
 #include "src/objects/property-descriptor.h"
 #include "src/wasm/compilation-environment-inl.h"
 #include "src/wasm/fuzzing/random-module-generation.h"
 #include "src/wasm/wasm-engine.h"
-#include "src/wasm/wasm-feature-flags.h"
 #include "src/wasm/wasm-module.h"
 #include "src/wasm/wasm-objects-inl.h"
 #include "src/wasm/wasm-subtyping.h"
@@ -112,7 +112,7 @@ void FuzzIt(base::Vector<const uint8_t> data) {
   MaybeDirectHandle<WasmModuleObject> compiled_module =
       GetWasmEngine()->SyncCompile(i_isolate, enabled_features,
                                    CompileTimeImportsForFuzzing(), &thrower,
-                                   base::OwnedCopyOf(bytes));
+                                   base::UniqueCopyOf(bytes));
   CHECK(!compiled_module.is_null());
   CHECK(!thrower.error());
   thrower.Reset();
@@ -120,10 +120,12 @@ void FuzzIt(base::Vector<const uint8_t> data) {
 
   DirectHandle<WasmModuleObject> module_object =
       compiled_module.ToHandleChecked();
-  const WasmModule* module = module_object->native_module()->module();
+  CppGCManaged<wasm::NativeModule>::Ptr native_module =
+      module_object->native_module();
+  const WasmModule* module = native_module->module();
   DirectHandle<WasmInstanceObject> instance =
       GetWasmEngine()
-          ->SyncInstantiate(i_isolate, &thrower, module_object, {}, {})
+          ->SyncInstantiate(i_isolate, &thrower, module_object, {})
           .ToHandleChecked();
   CHECK_EQ(expression_count, module->num_declared_functions);
 
@@ -140,7 +142,7 @@ void FuzzIt(base::Vector<const uint8_t> data) {
     snprintf(buffer, sizeof buffer, "g%zu", i);
     auto global =
         Cast<WasmGlobalObject>(GetExport(i_isolate, instance, buffer));
-    switch (global->type().kind()) {
+    switch (global->unsafe_type().kind()) {
       case ValueKind::kF32: {
         float global_val = global->GetF32();
         float func_val;
@@ -201,7 +203,7 @@ void FuzzIt(base::Vector<const uint8_t> data) {
         CHECK_EQ(IsNullOrWasmNull(*global_val),
                  IsNullOrWasmNull(*function_result));
         if (!IsNullOrWasmNull(*global_val)) {
-          if (IsSubtypeOf(global->type(), kWasmFuncRef, module)) {
+          if (IsSubtypeOf(global->unsafe_type(), kWasmFuncRef, module)) {
             // For any function the global should be an internal function
             // whose external function equals the call result. (The call goes
             // through JS conversions while the global is accessed directly.)
@@ -214,9 +216,10 @@ void FuzzIt(base::Vector<const uint8_t> data) {
           } else {
             // On arrays and structs, perform a deep comparison.
             DisallowGarbageCollection no_gc;
-            WasmValue global_value =
-                instance->trusted_data(i_isolate)->GetGlobalValue(
-                    i_isolate, instance->module()->globals[i]);
+            Tagged<WasmTrustedInstanceData> trusted_instance_data =
+                instance->trusted_data(i_isolate);
+            WasmValue global_value = trusted_instance_data->GetGlobalValue(
+                i_isolate, trusted_instance_data->module()->globals[i]);
             WasmValue func_value(function_result, global_value.type());
             if (!ValuesEquivalent(global_value, func_value, i_isolate)) {
               std::stringstream str;
@@ -246,6 +249,12 @@ V8_SYMBOL_USED extern "C" int LLVMFuzzerInitialize(int* argc, char*** argv) {
 }
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+  // Libfuzzer allows to specify a limit on the input size, which is set to 500
+  // bytes. Centipede ignores this though, so check explicitly against a
+  // slightly larger limit.
+  // Returning -1 tells the fuzzer to drop this input.
+  if (size > 512) return -1;
+
   FuzzIt({data, size});
   return 0;
 }

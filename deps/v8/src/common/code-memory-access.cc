@@ -51,7 +51,7 @@ bool ThreadIsolation::Enabled() {
 template <typename T, typename... Args>
 void ThreadIsolation::ConstructNew(T** ptr, Args&&... args) {
   if (Enabled()) {
-    *ptr = reinterpret_cast<T*>(trusted_data_.allocator->Allocate(sizeof(T)));
+    *ptr = reinterpret_cast<T*>(trusted_data_.allocator_->Allocate(sizeof(T)));
     if (!*ptr) return;
     new (*ptr) T(std::forward<Args>(args)...);
   } else {
@@ -64,7 +64,7 @@ template <typename T>
 void ThreadIsolation::Delete(T* ptr) {
   if (Enabled()) {
     ptr->~T();
-    trusted_data_.allocator->Free(ptr);
+    trusted_data_.allocator_->Free(ptr);
   } else {
     delete ptr;
   }
@@ -73,9 +73,7 @@ void ThreadIsolation::Delete(T* ptr) {
 // static
 void ThreadIsolation::Initialize(
     ThreadIsolatedAllocator* thread_isolated_allocator) {
-#if DEBUG
-  trusted_data_.initialized = true;
-#endif
+  trusted_data_.initialized_ = true;
 
   bool enable = thread_isolated_allocator != nullptr;
 
@@ -106,16 +104,16 @@ void ThreadIsolation::Initialize(
 #endif
 
   if (enable) {
-    trusted_data_.allocator = thread_isolated_allocator;
+    trusted_data_.allocator_ = thread_isolated_allocator;
 #if V8_HAS_PKU_JIT_WRITE_PROTECT
-    trusted_data_.pkey = trusted_data_.allocator->Pkey();
+    trusted_data_.pkey_ = trusted_data_.allocator_->Pkey();
 
     // We need to inform our MemoryProtectionKey class that there was an
     // externally-allocated pkey that we will be using. This is necessary for
     // signal handlers to have access to memory protected with this key. For
     // more details see https://crbug.com/416209124.
     base::MemoryProtectionKey::RegisterExternallyAllocatedKey(
-        trusted_data_.pkey);
+        trusted_data_.pkey_);
 #endif
   }
 
@@ -148,6 +146,24 @@ void ThreadIsolation::Initialize(
 }
 
 // static
+void ThreadIsolation::TearDown() {
+  CHECK(initialized());
+#if V8_HAS_PKU_JIT_WRITE_PROTECT
+  if (Enabled()) {
+    CHECK(base::MemoryProtectionKey::SetPermissionsAndKey(
+        {reinterpret_cast<Address>(&trusted_data_), sizeof(trusted_data_)},
+        PagePermissions::kReadWrite,
+        base::MemoryProtectionKey::kDefaultProtectionKey));
+  }
+#endif
+  CHECK_NOT_NULL(trusted_data_.jit_pages_);
+  CHECK(trusted_data_.jit_pages_->empty());
+  Delete(trusted_data_.jit_pages_);
+  CHECK_NOT_NULL(trusted_data_.jit_pages_mutex_);
+  Delete(trusted_data_.jit_pages_mutex_);
+}
+
+// static
 ThreadIsolation::JitPageReference ThreadIsolation::LookupJitPageLocked(
     Address addr, size_t size) {
   trusted_data_.jit_pages_mutex_->AssertHeld();
@@ -174,6 +190,42 @@ std::optional<ThreadIsolation::JitPageReference>
 ThreadIsolation::TryLookupJitPage(Address addr, size_t size) {
   base::MutexGuard guard(trusted_data_.jit_pages_mutex_);
   return TryLookupJitPageLocked(addr, size);
+}
+
+// static
+std::optional<ThreadIsolation::JitPageReference>
+ThreadIsolation::TryLookupJitPageWithoutBlocking(Address addr) {
+  // Try to lock the pages mutex and the mutex of the page itself to prevent
+  // potential deadlocks. The profiler can try to do a lookup from a signal
+  // handler. If that signal handler runs while the thread locked one of these
+  // mutexes, it would result in a deadlock.
+  std::optional<base::MutexGuard> guard =
+      base::MutexGuard::TryLock(trusted_data_.jit_pages_mutex_);
+  if (!guard) {
+    return {};
+  }
+
+  // upper_bound gives us an iterator to the position after address.
+  auto it = trusted_data_.jit_pages_->upper_bound(addr);
+
+  // The previous page should be the one we're looking for.
+  if (it == trusted_data_.jit_pages_->begin()) {
+    return {};
+  }
+  it--;
+
+  std::optional<JitPageReference> jit_page =
+      JitPageReference::TryLock(it->second, it->first);
+  if (!jit_page) {
+    return {};
+  }
+
+  // If the address is not in the range of the jit page, return.
+  if (jit_page->End() <= addr) {
+    return {};
+  }
+
+  return jit_page;
 }
 
 // static
@@ -282,6 +334,25 @@ bool AllocationIsBehindRange(Address range_start, Address range_size,
 ThreadIsolation::JitPageReference::JitPageReference(class JitPage* jit_page,
                                                     base::Address address)
     : page_lock_(&jit_page->mutex_), jit_page_(jit_page), address_(address) {}
+
+ThreadIsolation::JitPageReference::JitPageReference(
+    base::MutexGuard&& page_lock, class JitPage* jit_page,
+    base::Address address)
+    : page_lock_(std::move(page_lock)),
+      jit_page_(jit_page),
+      address_(address) {}
+
+// static
+std::optional<ThreadIsolation::JitPageReference>
+ThreadIsolation::JitPageReference::TryLock(class JitPage* jit_page,
+                                           base::Address address) {
+  std::optional<base::MutexGuard> page_lock =
+      base::MutexGuard::TryLock(&jit_page->mutex_);
+  if (!page_lock) {
+    return {};
+  }
+  return JitPageReference(std::move(*page_lock), jit_page, address);
+}
 
 ThreadIsolation::JitPage::~JitPage() {
   // TODO(sroettger): check that the page is not in use (scan shadow stacks).
@@ -399,9 +470,19 @@ void ThreadIsolation::JitPageReference::UnregisterAllocationsExcept(
   jit_page_->allocations_.swap(keep_allocations);
 }
 
-base::Address ThreadIsolation::JitPageReference::StartOfAllocationAt(
-    base::Address inner_pointer) {
-  return AllocationContaining(inner_pointer).first;
+std::optional<base::Address>
+ThreadIsolation::JitPageReference::StartOfAllocationAt(
+    base::Address inner_pointer, JitAllocationType type) {
+  auto it = jit_page_->allocations_.upper_bound(inner_pointer);
+  if (it == jit_page_->allocations_.begin()) {
+    return {};
+  }
+  it--;
+  size_t offset = inner_pointer - it->first;
+  if (it->second.Size() <= offset || it->second.Type() != type) {
+    return {};
+  }
+  return it->first;
 }
 
 std::pair<base::Address, ThreadIsolation::JitAllocation&>
@@ -413,6 +494,14 @@ ThreadIsolation::JitPageReference::AllocationContaining(
   size_t offset = inner_pointer - it->first;
   CHECK_GT(it->second.Size(), offset);
   return {it->first, it->second};
+}
+
+base::Address ThreadIsolation::JitPageReference::EndOfLastAllocation() {
+  if (jit_page_->allocations_.empty()) {
+    return address_;
+  }
+  auto last = jit_page_->allocations_.rbegin();
+  return last->first + last->second.Size();
 }
 
 // static
@@ -528,9 +617,9 @@ void ThreadIsolation::RegisterJitAllocations(Address start,
   }
 }
 
-void ThreadIsolation::RegisterJitAllocationForTesting(Address obj,
-                                                      size_t size) {
-  RegisterJitAllocation(obj, size, JitAllocationType::kInstructionStream);
+void ThreadIsolation::RegisterJitAllocationForTesting(Address obj, size_t size,
+                                                      JitAllocationType type) {
+  RegisterJitAllocation(obj, size, type);
 }
 
 // static
@@ -570,6 +659,8 @@ ThreadIsolation::JitPageReference ThreadIsolation::SplitJitPageLocked(
     JitPage* mid;
     ConstructNew(&mid, size);
     jit_page.Shrink(mid);
+    // Defense in depth: the cut should not be in the middle of a code object.
+    CHECK(jit_page.EndOfLastAllocation() <= jit_page.End());
     trusted_data_.jit_pages_->emplace(addr, mid);
     return JitPageReference(mid, addr);
   }
@@ -594,13 +685,13 @@ ThreadIsolation::SplitJitPages(Address addr1, size_t size1, Address addr2,
 
 // static
 std::optional<Address> ThreadIsolation::StartOfJitAllocationAt(
-    Address inner_pointer) {
+    Address inner_pointer, JitAllocationType type) {
   CFIMetadataWriteScope write_scope("StartOfJitAllocationAt");
   std::optional<JitPageReference> page = TryLookupJitPage(inner_pointer, 1);
   if (!page) {
     return {};
   }
-  return page->StartOfAllocationAt(inner_pointer);
+  return page->StartOfAllocationAt(inner_pointer, type);
 }
 
 // static
@@ -618,53 +709,16 @@ bool ThreadIsolation::WriteProtectMemory(
 #endif
 }
 
-namespace {
-
-class MutexUnlocker {
- public:
-  explicit MutexUnlocker(base::Mutex& mutex) : mutex_(mutex) {
-    mutex_.AssertHeld();
-  }
-
-  ~MutexUnlocker() {
-    mutex_.AssertHeld();
-    mutex_.Unlock();
-  }
-
- private:
-  base::Mutex& mutex_;
-};
-
-}  // namespace
-
 // static
-bool ThreadIsolation::CanLookupStartOfJitAllocationAt(Address inner_pointer) {
-  CFIMetadataWriteScope write_scope("CanLookupStartOfJitAllocationAt");
-
-  // Try to lock the pages mutex and the mutex of the page itself to prevent
-  // potential dead locks. The profiler can try to do a lookup from a signal
-  // handler. If that signal handler runs while the thread locked one of these
-  // mutexes, it would result in a dead lock.
-  if (!trusted_data_.jit_pages_mutex_->TryLock()) {
-    return false;
-  }
-  MutexUnlocker pages_mutex_unlocker(*trusted_data_.jit_pages_mutex_);
-
-  // upper_bound gives us an iterator to the position after address.
-  auto it = trusted_data_.jit_pages_->upper_bound(inner_pointer);
-
-  // The previous page should be the one we're looking for.
-  if (it == trusted_data_.jit_pages_->begin()) {
+std::optional<Address> ThreadIsolation::TryLookupStartOfJitAllocationAt(
+    Address inner_pointer, JitAllocationType type) {
+  CFIMetadataWriteScope write_scope("TryLookupStartOfJitAllocationAt");
+  std::optional<JitPageReference> page =
+      TryLookupJitPageWithoutBlocking(inner_pointer);
+  if (!page) {
     return {};
   }
-  it--;
-
-  JitPage* jit_page = it->second;
-  if (jit_page->mutex_.TryLock()) {
-    jit_page->mutex_.Unlock();
-    return true;
-  }
-  return false;
+  return page->StartOfAllocationAt(inner_pointer, type);
 }
 
 // static
@@ -740,11 +794,6 @@ template void WritableFreeSpace::ClearTagged<2 * kTaggedSize>(
     size_t count) const;
 
 #if DEBUG
-
-// static
-void ThreadIsolation::CheckTrackedMemoryEmpty() {
-  DCHECK(trusted_data_.jit_pages_->empty());
-}
 
 #endif  // DEBUG
 

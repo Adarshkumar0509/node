@@ -4,7 +4,7 @@
 
 #include "src/builtins/builtins.h"
 
-#include "src/api/api-inl.h"
+#include "src/base/logging.h"
 #include "src/builtins/builtins-descriptors.h"
 #include "src/builtins/builtins-inl.h"
 #include "src/builtins/data-view-ops.h"
@@ -14,6 +14,7 @@
 #include "src/codegen/macro-assembler.h"
 #include "src/diagnostics/code-tracer.h"
 #include "src/execution/isolate.h"
+#include "src/handles/handle-scope-implementer-inl.h"
 #include "src/heap/combined-heap.h"
 #include "src/interpreter/bytecodes.h"
 #include "src/logging/code-events.h"  // For CodeCreateEvent.
@@ -41,8 +42,21 @@ struct BuiltinMetadata {
   Builtins::Kind kind;
 
   struct BytecodeAndScale {
-    interpreter::Bytecode bytecode : 8;
-    interpreter::OperandScale scale : 8;
+    using BytecodeField = base::BitField<interpreter::Bytecode, 0, 8, uint16_t>;
+    using ScaleField = BytecodeField::Next<interpreter::OperandScale, 8>;
+
+    constexpr BytecodeAndScale(interpreter::Bytecode bytecode,
+                               interpreter::OperandScale scale)
+        : data_(BytecodeField::encode(bytecode) | ScaleField::encode(scale)) {}
+
+    constexpr interpreter::Bytecode bytecode() const {
+      return BytecodeField::decode(data_);
+    }
+    constexpr interpreter::OperandScale scale() const {
+      return ScaleField::decode(data_);
+    }
+
+    uint16_t data_;
   };
 
   static_assert(sizeof(interpreter::Bytecode) == 1);
@@ -330,8 +344,8 @@ void Builtins::PrintBuiltinCode() {
   for (Builtin builtin = Builtins::kFirst; builtin <= Builtins::kLast;
        ++builtin) {
     const char* builtin_name = name(builtin);
-    if (PassesFilter(base::CStrVector(builtin_name),
-                     base::CStrVector(v8_flags.print_builtin_code_filter))) {
+    if (PassesFilter(builtin_name,
+                     v8_flags.print_builtin_code_filter.value())) {
       CodeTracer::Scope trace_scope(isolate_->GetCodeTracer());
       OFStream os(trace_scope.file());
       Tagged<Code> builtin_code = code(builtin);
@@ -433,9 +447,9 @@ void Builtins::EmitCodeCreateEvents(Isolate* isolate) {
     auto builtin_code = DirectHandle<Code>::FromSlot(&builtins[i]);
     DirectHandle<AbstractCode> code = Cast<AbstractCode>(builtin_code);
     interpreter::Bytecode bytecode =
-        builtin_metadata[i].data.bytecode_and_scale.bytecode;
+        builtin_metadata[i].data.bytecode_and_scale.bytecode();
     interpreter::OperandScale scale =
-        builtin_metadata[i].data.bytecode_and_scale.scale;
+        builtin_metadata[i].data.bytecode_and_scale.scale();
     PROFILE(isolate,
             CodeCreateEvent(
                 LogEventListener::CodeTag::kBytecodeHandler, code,
@@ -568,6 +582,7 @@ CodeSandboxingMode Builtins::SandboxingModeOf(Builtin builtin) {
     case ASM:
       return CallInterfaceDescriptorFor(builtin).sandboxing_mode();
   }
+  UNREACHABLE();
 }
 
 // static
@@ -616,9 +631,16 @@ Builtins::JSBuiltinStateFlags Builtins::GetJSBuiltinState(Builtin builtin) {
   }
 
   switch (builtin) {
+    case Builtin::kConstructFunction:
+      // Technically ConstructFunction belongs in the section below (helper
+      // builtin with JS calling convention never supposed to be called directly
+      // from user JS code).
+      // We classify it as (unconditionally) flag dependent just for testing.
+      // See test/mjsunit/sandbox/regress/regress-435630464-disabled.js
+      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(false);
+
     // Helper builtins with JS calling convention which are not supposed to be
     // called directly from user JS code.
-    case Builtin::kConstructFunction:
     case Builtin::kConstructBoundFunction:
     case Builtin::kConstructedNonConstructable:
     case Builtin::kConstructProxy:
@@ -639,6 +661,7 @@ Builtins::JSBuiltinStateFlags Builtins::GetJSBuiltinState(Builtin builtin) {
     case Builtin::kFunctionLogNextExecution:
     case Builtin::kMarkReoptimizeLazyDeoptimized:
     case Builtin::kMarkLazyDeoptimized:
+    case Builtin::kMarkFlushed:
     // All *DeoptContinuation builtins.
     case Builtin::kArrayEveryLoopEagerDeoptContinuation:
     case Builtin::kArrayEveryLoopLazyDeoptContinuation:
@@ -652,6 +675,8 @@ Builtins::JSBuiltinStateFlags Builtins::GetJSBuiltinState(Builtin builtin) {
     case Builtin::kArrayFindIndexLoopAfterCallbackLazyDeoptContinuation:
     case Builtin::kArrayForEachLoopEagerDeoptContinuation:
     case Builtin::kArrayForEachLoopLazyDeoptContinuation:
+    case Builtin::kArraySortContinueFromSnapshotEagerDeoptContinuation:
+    case Builtin::kArraySortContinueFromSnapshotLazyDeoptContinuation:
     case Builtin::kArrayMapPreLoopLazyDeoptContinuation:
     case Builtin::kArrayMapLoopEagerDeoptContinuation:
     case Builtin::kArrayMapLoopLazyDeoptContinuation:
@@ -665,6 +690,7 @@ Builtins::JSBuiltinStateFlags Builtins::GetJSBuiltinState(Builtin builtin) {
     case Builtin::kArraySomeLoopLazyDeoptContinuation:
     case Builtin::kStringCreateLazyDeoptContinuation:
     case Builtin::kGenericLazyDeoptContinuation:
+    case Builtin::kGeneratorPrototypeNextLazyDeoptContinuation:
     case Builtin::kPromiseConstructorLazyDeoptContinuation:
       return JSBuiltinStateFlag::kDisabledJSBuiltin;
 
@@ -673,8 +699,12 @@ Builtins::JSBuiltinStateFlags Builtins::GetJSBuiltinState(Builtin builtin) {
     case Builtin::kCompileLazy:
     case Builtin::kDebugBreakTrampoline:
     case Builtin::kHandleApiCallOrConstruct:
-    case Builtin::kInstantiateAsmJs:
     case Builtin::kInterpreterEntryTrampoline:
+      return JSBuiltinStateFlag::kJSTrampoline;
+
+    // This is rather not a JS trampoline but a crash pad which is allowed
+    // to be installed into any JSFunction because it doesn't return.
+    case Builtin::kIllegal:
       return JSBuiltinStateFlag::kJSTrampoline;
 
     // These are core JS builtins which are instantiated lazily.
@@ -717,11 +747,9 @@ Builtins::JSBuiltinStateFlags Builtins::GetJSBuiltinState(Builtin builtin) {
     // These builtins with JS calling convention are not JS language builtins
     // but are allowed to be installed into JSFunctions.
     case Builtin::kJSToWasmWrapper:
-    case Builtin::kJSToJSWrapper:
-    case Builtin::kJSToJSWrapperInvalidSig:
     case Builtin::kWasmPromising:
 #if V8_ENABLE_DRUMBRAKE
-    case Builtin::kGenericJSToWasmInterpreterWrapper:
+    case Builtin::kJSToWasmInterpreterWrapper:
 #endif
     case Builtin::kWasmStressSwitch:
       return JSBuiltinStateFlag::kJSTrampoline;
@@ -735,12 +763,19 @@ Builtins::JSBuiltinStateFlags Builtins::GetJSBuiltinState(Builtin builtin) {
     case Builtin::kWebAssemblyStringCast:
     case Builtin::kWebAssemblyStringTest:
     case Builtin::kWebAssemblyStringFromWtf16Array:
+    case Builtin::kWebAssemblyStringFromWtf16ArrayShared:
     case Builtin::kWebAssemblyStringFromUtf8Array:
+    case Builtin::kWebAssemblyStringFromUtf8ArrayShared:
     case Builtin::kWebAssemblyStringIntoUtf8Array:
+    case Builtin::kWebAssemblyStringIntoUtf8ArrayShared:
     case Builtin::kWebAssemblyStringToUtf8Array:
+    case Builtin::kWebAssemblyStringToUtf8ArrayShared:
     case Builtin::kWebAssemblyStringToWtf16Array:
+    case Builtin::kWebAssemblyStringToWtf16ArrayShared:
     case Builtin::kWebAssemblyStringFromCharCode:
+    case Builtin::kWebAssemblyStringFromCharCodeShared:
     case Builtin::kWebAssemblyStringFromCodePoint:
+    case Builtin::kWebAssemblyStringFromCodePointShared:
     case Builtin::kWebAssemblyStringCodePointAt:
     case Builtin::kWebAssemblyStringCharCodeAt:
     case Builtin::kWebAssemblyStringLength:
@@ -764,18 +799,6 @@ Builtins::JSBuiltinStateFlags Builtins::GetJSBuiltinState(Builtin builtin) {
     case Builtin::kV8BreakIteratorInternalFirst:
     case Builtin::kV8BreakIteratorInternalNext:
       return JSBuiltinStateFlag::kCoreJSLazy;
-
-    // --harmony_remove_intl_locale_info_getters
-    case Builtin::kLocalePrototypeCalendars:
-    case Builtin::kLocalePrototypeCollations:
-    case Builtin::kLocalePrototypeHourCycles:
-    case Builtin::kLocalePrototypeNumberingSystems:
-    case Builtin::kLocalePrototypeTextInfo:
-    case Builtin::kLocalePrototypeTimeZones:
-    case Builtin::kLocalePrototypeWeekInfo:
-      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(
-          !v8_flags.harmony_remove_intl_locale_info_getters);
-
 #endif  // V8_INTL_SUPPORT
 
 #ifdef V8_TEMPORAL_SUPPORT
@@ -788,12 +811,6 @@ Builtins::JSBuiltinStateFlags Builtins::GetJSBuiltinState(Builtin builtin) {
       //
       // Various feature-dependent builtins.
       //
-
-#if V8_ENABLE_WEBASSEMBLY
-    case Builtin::kWebAssemblyFunctionPrototypeBind:
-      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(
-          wasm::WasmEnabledFeatures::FromFlags().has_type_reflection());
-#endif  // V8_ENABLE_WEBASSEMBLY
 
     // --enable-experimental-regexp-engine
     case Builtin::kRegExpPrototypeLinearGetter:
@@ -820,88 +837,36 @@ Builtins::JSBuiltinStateFlags Builtins::GetJSBuiltinState(Builtin builtin) {
     case Builtin::kSharedStructTypeIsSharedStruct:
     case Builtin::kSharedArrayConstructor:
     case Builtin::kSharedArrayIsSharedArray:
-    case Builtin::kAtomicsMutexConstructor:
-    case Builtin::kAtomicsMutexLock:
-    case Builtin::kAtomicsMutexLockWithTimeout:
-    case Builtin::kAtomicsMutexTryLock:
-    case Builtin::kAtomicsMutexIsMutex:
-    case Builtin::kAtomicsMutexLockAsync:
-    case Builtin::kAtomicsConditionConstructor:
-    case Builtin::kAtomicsConditionWait:
-    case Builtin::kAtomicsConditionNotify:
-    case Builtin::kAtomicsConditionIsCondition:
-    case Builtin::kAtomicsConditionWaitAsync:
       RETURN_FLAG_DEPENDENT_BUILTIN_STATE(v8_flags.harmony_struct);
     case Builtin::kSharedStructConstructor:
-    case Builtin::kAtomicsMutexAsyncUnlockResolveHandler:
-    case Builtin::kAtomicsMutexAsyncUnlockRejectHandler:
-    case Builtin::kAtomicsConditionAcquireLock:
       RETURN_FLAG_DEPENDENT_LAZY_BUILTIN_STATE(v8_flags.harmony_struct);
 
-    // --js-promise-try
-    case Builtin::kPromiseTry:
-      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(v8_flags.js_promise_try);
+    // --js-iterator-sequencing:
+    case Builtin::kIteratorConcat:
+      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(v8_flags.js_iterator_sequencing);
 
-    // --js-atomics-pause
-    case Builtin::kAtomicsPause:
-      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(v8_flags.js_atomics_pause);
+    // --js-joint-iteration:
+    case Builtin::kIteratorZip:
+    case Builtin::kIteratorZipKeyed:
+      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(v8_flags.js_joint_iteration);
 
-    // --js-error-iserror
-    case Builtin::kErrorIsError:
-      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(v8_flags.js_error_iserror);
+    // --js-immutable-arraybuffer
+    case Builtin::kArrayBufferPrototypeGetImmutable:
+    case Builtin::kArrayBufferPrototypeTransferToImmutable:
+    case Builtin::kArrayBufferPrototypeSliceToImmutable:
+      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(v8_flags.js_immutable_arraybuffer);
 
-    // --js-regexp-escape
-    case Builtin::kRegExpEscape:
-      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(v8_flags.js_regexp_escape);
+    // --enable-queue-microtask
+    case Builtin::kGlobalQueueMicrotask:
+      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(v8_flags.enable_queue_microtask);
 
-    // --js-explicit-resource-management
-    case Builtin::kSuppressedErrorConstructor:
-    case Builtin::kDisposableStackConstructor:
-    case Builtin::kDisposableStackPrototypeUse:
-    case Builtin::kDisposableStackPrototypeDispose:
-    case Builtin::kDisposableStackPrototypeAdopt:
-    case Builtin::kDisposableStackPrototypeDefer:
-    case Builtin::kDisposableStackPrototypeMove:
-    case Builtin::kDisposableStackPrototypeGetDisposed:
-    case Builtin::kAsyncDisposableStackConstructor:
-    case Builtin::kAsyncDisposableStackPrototypeUse:
-    case Builtin::kAsyncDisposableStackPrototypeDisposeAsync:
-    case Builtin::kAsyncDisposableStackPrototypeAdopt:
-    case Builtin::kAsyncDisposableStackPrototypeDefer:
-    case Builtin::kAsyncDisposableStackPrototypeMove:
-    case Builtin::kAsyncDisposableStackPrototypeGetDisposed:
-    case Builtin::kIteratorPrototypeDispose:
-    case Builtin::kAsyncIteratorPrototypeAsyncDispose:
-      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(
-          v8_flags.js_explicit_resource_management);
+    // --js-iterator-join
+    case Builtin::kIteratorPrototypeJoin:
+      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(v8_flags.js_iterator_join);
 
-    // --js-float16array
-    case Builtin::kMathF16round:
-    case Builtin::kDataViewPrototypeGetFloat16:
-    case Builtin::kDataViewPrototypeSetFloat16:
-      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(v8_flags.js_float16array);
-
-    // --js-base-64
-    case Builtin::kUint8ArrayFromBase64:
-    case Builtin::kUint8ArrayFromHex:
-    case Builtin::kUint8ArrayPrototypeToBase64:
-    case Builtin::kUint8ArrayPrototypeSetFromBase64:
-    case Builtin::kUint8ArrayPrototypeToHex:
-    case Builtin::kUint8ArrayPrototypeSetFromHex:
-      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(v8_flags.js_base_64);
-
-    // --js-upsert
-    case Builtin::kMapPrototypeGetOrInsert:
-    case Builtin::kMapPrototypeGetOrInsertComputed:
-    case Builtin::kWeakMapPrototypeGetOrInsert:
-    case Builtin::kWeakMapPrototypeGetOrInsertComputed:
-      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(v8_flags.js_upsert);
-
-#ifdef V8_INTL_SUPPORT
-    // --js-intl-locale-variants
-    case Builtin::kLocalePrototypeVariants:
-      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(v8_flags.js_intl_locale_variants);
-#endif  // V8_INTL_SUPPORT
+    // --js-iterator-includes
+    case Builtin::kIteratorPrototypeIncludes:
+      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(v8_flags.js_iterator_includes);
 
     default: {
       // Treat all other JS builtins as mandatory core JS language builtins.
@@ -933,7 +898,7 @@ void Builtins::VerifyGetJSBuiltinState(bool allow_non_initial_state) {
   // JSFunctions.
   for (Tagged<HeapObject> obj = iterator.Next(); !obj.is_null();
        obj = iterator.Next()) {
-    if (IsAnyHole(obj)) continue;
+    if (IsInaccessible(obj)) continue;
 
     Tagged<JSFunction> func;
     if (!TryCast(obj, &func)) continue;

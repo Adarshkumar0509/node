@@ -163,30 +163,49 @@ enum PropertyAttribute {
 };
 
 /**
- * Accessor[Getter|Setter] are used as callback functions when setting|getting
- * a particular data property. See Object::SetNativeDataProperty and
+ * This callback function is called when getting a particular data property
+ * (i.e. when performing [[Get]] operation).
+ *
+ * The callback returns the result by calling `info.GetReturnValue().Set(..)`.
+ *
+ * \param property The name of the property being requested.
+ * \param info Information about the intercepted request, such as
+ * isolate, object holding the property, return value. See
+ * `PropertyCallbackInfo`.
+ *
+ * See Object::SetNativeDataProperty and
  * ObjectTemplate::SetNativeDataProperty methods.
  */
 using AccessorNameGetterCallback =
     void (*)(Local<Name> property, const PropertyCallbackInfo<Value>& info);
 
-using AccessorNameSetterCallback =
-    void (*)(Local<Name> property, Local<Value> value,
-             const PropertyCallbackInfo<void>& info);
-
 /**
- * Access control specifications.
+ * This callback function is called when setting a particular data property
+ * (i.e. when performing [[Set]] operation).
  *
- * Some accessors should be accessible across contexts. These
- * accessors have an explicit access control parameter which specifies
- * the kind of cross-context access that should be allowed.
+ * In case of operation failure the callback should
+ *  - call `info.GetReturnValue().Set(false)`,
+ *  - (optionally) upon operation failure and info.ShouldThrowOnError()
+ *    is true (indicating execution in `'use strict'` mode) the callback can
+ *    throw TypeError if the error message needs to include more details than
+ *    a TypeError thrown by V8 in this case.
  *
+ * \param property The name of the property being requested.
+ * \param info Information about the intercepted request, such as
+ * isolate, object holding the property, return value, or whether running in
+ * `'use strict'` mode. See `PropertyCallbackInfo`.
+ *
+ * See Object::SetNativeDataProperty and
+ * ObjectTemplate::SetNativeDataProperty methods.
  */
-enum V8_DEPRECATED(
-    "This enum is no longer used and will be removed in V8 14.3.")
-    AccessControl {
-      DEFAULT V8_ENUM_DEPRECATED("not used") = 0,
-    };
+using AccessorNameSetterCallbackV2 =
+    void (*)(Local<Name> property, Local<Value> value,
+             const PropertyCallbackInfo<Boolean>& info);
+// TODO(https://crbug.com/348660658): deprecate and remove.
+using AccessorNameSetterCallback  //
+    V8_DEPRECATED("Use AccessorNameSetterCallbackV2 instead.") =
+        void (*)(Local<Name> property, Local<Value> value,
+                 const PropertyCallbackInfo<void>& info);
 
 /**
  * Property filter bits. They can be or'ed to build a composite filter.
@@ -319,12 +338,44 @@ class V8_EXPORT Object : public Value {
                                               uint32_t index);
 
   /**
+   * Like Get(), but only succeeds if the property can be read without side
+   * effects, i.e. without running JavaScript or any embedder callback that may
+   * have side effects.
+   *
+   * Returns the value if reading the property is determined to have no side
+   * effects, or an empty handle without throwing otherwise.
+   *
+   * For example, this can succeed if the lookup ends at a data property or a
+   * native data property whose getter is declared as
+   * SideEffectType::kHasNoSideEffect. It will return an empty handle if reading
+   * the property would require calling an accessor getter, an interceptor, or a
+   * Proxy trap, or if the lookup fails an access check.
+   */
+  V8_WARN_UNUSED_RESULT MaybeLocal<Value> TryGetWithNoSideEffects(
+      Local<Context> context, Local<Name> key);
+
+  /**
    * Gets the property attributes of a property which can be None or
    * any combination of ReadOnly, DontEnum and DontDelete. Returns
    * None when the property doesn't exist.
+   *
+   * This method will be deprecated soon, since it doesn't provide a way
+   * to return "property does not exist" result. Use GetPropertyAttributes with
+   * PropertyAttribute* instead.
    */
   V8_WARN_UNUSED_RESULT Maybe<PropertyAttribute> GetPropertyAttributes(
       Local<Context> context, Local<Value> key);
+  /**
+   * Gets the property attributes of a property which can be None or
+   * any combination of ReadOnly, DontEnum and DontDelete.
+   *
+   * Returns true and sets *out_attributes if the property exists, false if
+   * not or empty Maybe if an exception is thrown. In the latter two cases,
+   * the value of *out_attributes is not modified.
+   */
+  V8_WARN_UNUSED_RESULT Maybe<bool> GetPropertyAttributes(
+      Local<Context> context, Local<Value> key,
+      PropertyAttribute* out_attributes);
 
   /**
    * Implements Object.getOwnPropertyDescriptor(O, P), see
@@ -374,8 +425,8 @@ class V8_EXPORT Object : public Value {
   V8_WARN_UNUSED_RESULT Maybe<bool> SetNativeDataProperty(
       Local<Context> context, Local<Name> name,
       AccessorNameGetterCallback getter,
-      AccessorNameSetterCallback setter = nullptr,
-      Local<Value> data = Local<Value>(), PropertyAttribute attributes = None,
+      AccessorNameSetterCallbackV2 setter = nullptr,
+      Local<Data> data = Local<Data>(), PropertyAttribute attributes = None,
       SideEffectType getter_side_effect_type = SideEffectType::kHasSideEffect,
       SideEffectType setter_side_effect_type = SideEffectType::kHasSideEffect);
 
@@ -440,17 +491,15 @@ class V8_EXPORT Object : public Value {
   /**
    * Get the prototype object (same as calling Object.getPrototypeOf(..)).
    * This does not consult the security handler.
-   * TODO(http://crbug.com/333672197): rename back to GetPrototype().
    */
-  Local<Value> GetPrototypeV2();
+  Local<Value> GetPrototype();
 
   /**
    * Set the prototype object (same as calling Object.setPrototypeOf(..)).
    * This does not consult the security handler.
-   * TODO(http://crbug.com/333672197): rename back to SetPrototype().
    */
-  V8_WARN_UNUSED_RESULT Maybe<bool> SetPrototypeV2(Local<Context> context,
-                                                   Local<Value> prototype);
+  V8_WARN_UNUSED_RESULT Maybe<bool> SetPrototype(Local<Context> context,
+                                                 Local<Value> prototype);
 
   /**
    * Finds an instance of the given function template in the prototype
@@ -517,38 +566,12 @@ class V8_EXPORT Object : public Value {
                                                      int index,
                                                      EmbedderDataTypeTag tag);
 
-  V8_DEPRECATE_SOON(
-      "Use GetAlignedPointerFromInternalField with EmbedderDataTypeTag "
-      "parameter instead.")
-  V8_INLINE void* GetAlignedPointerFromInternalField(int index) {
-    return GetAlignedPointerFromInternalField(index,
-                                              kEmbedderDataTypeTagDefault);
-  }
-
-  V8_DEPRECATE_SOON(
-      "Use GetAlignedPointerFromInternalField with EmbedderDataTypeTag "
-      "parameter instead.")
-  V8_INLINE void* GetAlignedPointerFromInternalField(v8::Isolate* isolate,
-                                                     int index) {
-    return GetAlignedPointerFromInternalField(isolate, index,
-                                              kEmbedderDataTypeTagDefault);
-  }
-
   /** Same as above, but works for PersistentBase. */
   V8_INLINE static void* GetAlignedPointerFromInternalField(
       const PersistentBase<Object>& object, int index,
       EmbedderDataTypeTag tag) {
     return object.template value<Object>()->GetAlignedPointerFromInternalField(
         index, tag);
-  }
-
-  V8_DEPRECATE_SOON(
-      "Use GetAlignedPointerFromInternalField with EmbedderDataTypeTag "
-      "parameter instead.")
-  V8_INLINE static void* GetAlignedPointerFromInternalField(
-      const PersistentBase<Object>& object, int index) {
-    return object.template value<Object>()->GetAlignedPointerFromInternalField(
-        index);
   }
 
   /** Same as above, but works for TracedReference. */
@@ -559,15 +582,6 @@ class V8_EXPORT Object : public Value {
         index, tag);
   }
 
-  V8_DEPRECATE_SOON(
-      "Use GetAlignedPointerFromInternalField with EmbedderDataTypeTag "
-      "parameter instead.")
-  V8_INLINE static void* GetAlignedPointerFromInternalField(
-      const BasicTracedReference<Object>& object, int index) {
-    return object.template value<Object>()->GetAlignedPointerFromInternalField(
-        index);
-  }
-
   /**
    * Sets a 2-byte-aligned native pointer in an internal field. To retrieve such
    * a field, GetAlignedPointerFromInternalField must be used, everything else
@@ -575,19 +589,6 @@ class V8_EXPORT Object : public Value {
    */
   void SetAlignedPointerInInternalField(int index, void* value,
                                         EmbedderDataTypeTag tag);
-
-  V8_DEPRECATE_SOON(
-      "Use SetAlignedPointerInInternalField with EmbedderDataTypeTag parameter "
-      "instead.")
-  void SetAlignedPointerInInternalField(int index, void* value) {
-    SetAlignedPointerInInternalField(index, value, kEmbedderDataTypeTagDefault);
-  }
-
-  V8_DEPRECATE_SOON(
-      "Use SetAlignedPointerInInternalField with EmbedderDataTypeTag "
-      "parameter instead.")
-  void SetAlignedPointerInInternalFields(int argc, int indices[],
-                                         void* values[]);
 
   // Type information for a Wrappable object that got wrapped with
   // `v8::Object::Wrap()`.
@@ -815,29 +816,19 @@ class V8_EXPORT Object : public Value {
    *
    * Prefer using version with Isolate parameter if you have an Isolate,
    * otherwise use the other one.
+   *
+   * The type tag has to match the type tag used for storing the value in the
+   * embedder field.
+   * If type tags are not used in the embedder, the default value
+   * `kEmbedderDataTypeTagDefault` can be used.
    */
   void* GetAlignedPointerFromEmbedderDataInCreationContext(
       v8::Isolate* isolate, int index, EmbedderDataTypeTag tag);
   void* GetAlignedPointerFromEmbedderDataInCreationContext(
       int index, EmbedderDataTypeTag tag);
 
-  V8_DEPRECATE_SOON(
-      "Use GetAlignedPointerFromEmbedderDataInCreationContext with "
-      "EmbedderDataTypeTag parameter instead.")
-  void* GetAlignedPointerFromEmbedderDataInCreationContext(v8::Isolate* isolate,
-                                                           int index) {
-    return GetAlignedPointerFromEmbedderDataInCreationContext(
-        isolate, index, kEmbedderDataTypeTagDefault);
-  }
-
-  V8_DEPRECATE_SOON(
-      "Use GetAlignedPointerFromEmbedderDataInCreationContext with "
-      "EmbedderDataTypeTag parameter instead.")
-  void* GetAlignedPointerFromEmbedderDataInCreationContext(int index) {
-    return GetAlignedPointerFromEmbedderDataInCreationContext(
-        index, kEmbedderDataTypeTagDefault);
-  }
-
+  void* GetAlignedPointerFromEmbedderDataInCreationContext(
+      v8::Isolate* isolate, int index, CppHeapPointerTag tag);
   /**
    * Checks whether a callback is set by the
    * ObjectTemplate::SetCallAsFunctionHandler method.
@@ -952,11 +943,15 @@ Local<Data> Object::GetInternalField(int index) {
   if (I::CanHaveInternalField(instance_type)) {
     int offset = I::kJSAPIObjectWithEmbedderSlotsHeaderSize +
                  (I::kEmbedderDataSlotSize * index);
-    A value = I::ReadRawField<A>(obj, offset);
 #ifdef V8_COMPRESS_POINTERS
-    // We read the full pointer value and then decompress it in order to avoid
-    // dealing with potential endianness issues.
-    value = I::DecompressTaggedField(obj, static_cast<uint32_t>(value));
+    // The tagged payload lives in the low kTaggedSize half of the slot (at
+    // kTaggedPayloadOffset == 0). Read it as a 32-bit field so the correct half
+    // is picked on both little and big endian targets. A full width read plus
+    // truncation would return the CppHeap pointer half on big endian.
+    uint32_t compressed = I::ReadRawField<uint32_t>(obj, offset);
+    A value = I::DecompressTaggedField(obj, compressed);
+#else
+    A value = I::ReadRawField<A>(obj, offset);
 #endif
 
     auto* isolate = I::GetCurrentIsolate();
@@ -969,44 +964,11 @@ Local<Data> Object::GetInternalField(int index) {
 void* Object::GetAlignedPointerFromInternalField(v8::Isolate* isolate,
                                                  int index,
                                                  EmbedderDataTypeTag tag) {
-#if !defined(V8_ENABLE_CHECKS)
-  using A = internal::Address;
-  using I = internal::Internals;
-  A obj = internal::ValueHelper::ValueAsAddress(this);
-  // Fast path: If the object is a plain JSObject, which is the common case, we
-  // know where to find the internal fields and can return the value directly.
-  auto instance_type = I::GetInstanceType(obj);
-  if (V8_LIKELY(I::CanHaveInternalField(instance_type))) {
-    int offset = I::kJSAPIObjectWithEmbedderSlotsHeaderSize +
-                 (I::kEmbedderDataSlotSize * index) +
-                 I::kEmbedderDataSlotExternalPointerOffset;
-    A value = I::ReadExternalPointerField(isolate, obj, offset,
-                                          ToExternalPointerTag(tag));
-    return reinterpret_cast<void*>(value);
-  }
-#endif
   return SlowGetAlignedPointerFromInternalField(isolate, index, tag);
 }
 
 void* Object::GetAlignedPointerFromInternalField(int index,
                                                  EmbedderDataTypeTag tag) {
-#if !defined(V8_ENABLE_CHECKS)
-  using A = internal::Address;
-  using I = internal::Internals;
-  A obj = internal::ValueHelper::ValueAsAddress(this);
-  // Fast path: If the object is a plain JSObject, which is the common case, we
-  // know where to find the internal fields and can return the value directly.
-  auto instance_type = I::GetInstanceType(obj);
-  if (V8_LIKELY(I::CanHaveInternalField(instance_type))) {
-    int offset = I::kJSAPIObjectWithEmbedderSlotsHeaderSize +
-                 (I::kEmbedderDataSlotSize * index) +
-                 I::kEmbedderDataSlotExternalPointerOffset;
-    Isolate* isolate = I::GetCurrentIsolateForSandbox();
-    A value = I::ReadExternalPointerField(isolate, obj, offset,
-                                          ToExternalPointerTag(tag));
-    return reinterpret_cast<void*>(value);
-  }
-#endif
   return SlowGetAlignedPointerFromInternalField(index, tag);
 }
 
@@ -1099,6 +1061,8 @@ T* Object::Unwrap(v8::Isolate* isolate,
 template <CppHeapPointerTag tag>
 void Object::Wrap(v8::Isolate* isolate, const v8::Local<v8::Object>& wrapper,
                   v8::Object::Wrappable* wrappable) {
+  static_assert(kObjectWrappableTagRange.Contains(tag),
+                "CppHeapPointerTag must be within kObjectWrappableTagRange");
   auto obj = internal::ValueHelper::ValueAsAddress(*wrapper);
   Wrap(isolate, obj, tag, wrappable);
 }
@@ -1107,6 +1071,8 @@ void Object::Wrap(v8::Isolate* isolate, const v8::Local<v8::Object>& wrapper,
 template <CppHeapPointerTag tag>
 void Object::Wrap(v8::Isolate* isolate, const PersistentBase<Object>& wrapper,
                   v8::Object::Wrappable* wrappable) {
+  static_assert(kObjectWrappableTagRange.Contains(tag),
+                "CppHeapPointerTag must be within kObjectWrappableTagRange");
   auto obj =
       internal::ValueHelper::ValueAsAddress(wrapper.template value<Object>());
   Wrap(isolate, obj, tag, wrappable);
@@ -1117,6 +1083,8 @@ template <CppHeapPointerTag tag>
 void Object::Wrap(v8::Isolate* isolate,
                   const BasicTracedReference<Object>& wrapper,
                   v8::Object::Wrappable* wrappable) {
+  static_assert(kObjectWrappableTagRange.Contains(tag),
+                "CppHeapPointerTag must be within kObjectWrappableTagRange");
   auto obj =
       internal::ValueHelper::ValueAsAddress(wrapper.template value<Object>());
   Wrap(isolate, obj, tag, wrappable);

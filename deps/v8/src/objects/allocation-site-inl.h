@@ -14,6 +14,7 @@
 #include "src/heap/heap-write-barrier-inl.h"
 #include "src/objects/dependent-code-inl.h"
 #include "src/objects/js-objects-inl.h"
+#include "src/objects/object-conversions-inl.h"
 
 // Has to be the last include (doesn't have include guards):
 #include "src/objects/object-macros.h"
@@ -21,8 +22,6 @@
 
 namespace v8 {
 namespace internal {
-
-#include "torque-generated/src/objects/allocation-site-tq-inl.inc"
 
 inline Tagged<UnionOf<Smi, JSObject>>
 AllocationSite::transition_info_or_boilerplate() const {
@@ -101,22 +100,12 @@ inline void AllocationSite::Initialize() {
                      SKIP_WRITE_BARRIER);
 }
 
-inline bool AllocationSite::IsZombie() const {
-  return pretenure_decision() == kZombie;
-}
-
 inline bool AllocationSite::IsMaybeTenure() const {
   return pretenure_decision() == kMaybeTenure;
 }
 
 inline bool AllocationSite::PretenuringDecisionMade() const {
   return pretenure_decision() != kUndecided;
-}
-
-inline void AllocationSite::MarkZombie() {
-  DCHECK(!IsZombie());
-  Initialize();
-  set_pretenure_decision(kZombie);
 }
 
 inline ElementsKind AllocationSite::GetElementsKind() const {
@@ -141,12 +130,11 @@ inline bool AllocationSite::PointsToLiteral() const {
   return !IsSmi(raw_value);
 }
 
-// Heuristic: We only need to create allocation site info if the boilerplate
-// elements kind is the initial elements kind.
+// We only need to create allocation site info if the boilerplate elements kind
+// can transition to a more general fast elements kind.
 inline bool AllocationSite::ShouldTrack(
     ElementsKind boilerplate_elements_kind) {
-  if (!V8_ALLOCATION_SITE_TRACKING_BOOL) return false;
-  return IsSmiElementsKind(boilerplate_elements_kind);
+  return ShouldTrack(boilerplate_elements_kind, TERMINAL_FAST_ELEMENTS_KIND);
 }
 
 inline bool AllocationSite::CanTrack(InstanceType type) {
@@ -205,8 +193,6 @@ inline void AllocationSite::set_memento_create_count(int count) {
 }
 
 int AllocationSite::IncrementMementoFoundCount(int increment) {
-  DCHECK(!IsZombie());
-
   int new_value = memento_found_count() + increment;
   set_memento_found_count(new_value);
   return new_value;
@@ -228,16 +214,11 @@ inline void AllocationSiteWithWeakNext::set_weak_next(
   weak_next_.store(this, value, mode);
 }
 
-inline bool AllocationMemento::IsValid() const {
-  return !allocation_site_.load()->IsZombie();
-}
-
 void AllocationMemento::set_allocation_site(Tagged<AllocationSite> value,
                                             WriteBarrierMode mode) {
   allocation_site_.store(this, value, mode);
 }
 inline Tagged<AllocationSite> AllocationMemento::GetAllocationSite() const {
-  DCHECK(IsValid());
   return allocation_site_.load();
 }
 

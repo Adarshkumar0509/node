@@ -4,17 +4,23 @@
 #include "amaro_version.h"
 #include "ares.h"
 #include "brotli/encode.h"
-#include "cjs_module_lexer_version.h"
+#if HAVE_YAML
+#include "igname/igname.hpp"
+#endif  // HAVE_YAML
 #include "llhttp.h"
+#include "merve.h"
 #include "nbytes.h"
 #include "nghttp2/nghttp2ver.h"
 #include "node.h"
+#include "quic/guard.h"
 #include "simdjson.h"
 #include "simdutf.h"
 #if HAVE_SQLITE
-#include "quic/guard.h"
 #include "sqlite3.h"
 #endif  // HAVE_SQLITE
+#if HAVE_FFI
+#include "ffi.h"
+#endif  // HAVE_FFI
 #include "undici_version.h"
 #include "util.h"
 #include "uv.h"
@@ -39,7 +45,7 @@
 #ifndef OPENSSL_NO_QUIC
 #include <ngtcp2/version.h>
 #include <nghttp3/version.h>
-#endif
+#endif  // OPENSSL_NO_QUIC
 
 #ifdef NODE_HAVE_I18N_SUPPORT
 #include <unicode/timezone.h>
@@ -65,7 +71,7 @@ static constexpr size_t search(const char* s, char c, size_t n = 0) {
 
 static inline std::string GetOpenSSLVersion() {
   // sample openssl version string format
-  // for reference: "OpenSSL 1.1.0i 14 Aug 2018"
+  // for reference: "OpenSSL 3.5.7 9 Jun 2026"
   const char* version = OpenSSL_version(OPENSSL_VERSION);
   const size_t first_space = search(version, ' ');
 
@@ -139,7 +145,11 @@ Metadata::Versions::Versions() {
 #endif
 
   acorn = ACORN_VERSION;
-  cjs_module_lexer = CJS_MODULE_LEXER_VERSION;
+  merve = MERVE_VERSION;
+#if HAVE_YAML
+  igname = NODE_STRINGIFY(IGNAME_VERSION_MAJOR) "." NODE_STRINGIFY(
+      IGNAME_VERSION_MINOR) "." NODE_STRINGIFY(IGNAME_VERSION_PATCH);
+#endif  // HAVE_YAML
   uvwasi = UVWASI_VERSION_STRING;
   zstd = ZSTD_VERSION_STRING;
 
@@ -162,13 +172,16 @@ Metadata::Versions::Versions() {
 #ifndef OPENSSL_NO_QUIC
   ngtcp2 = NGTCP2_VERSION;
   nghttp3 = NGHTTP3_VERSION;
-#endif
+#endif  // OPENSSL_NO_QUIC
 
   simdjson = SIMDJSON_VERSION;
   simdutf = SIMDUTF_VERSION;
 #if HAVE_SQLITE
   sqlite = SQLITE_VERSION;
 #endif  // HAVE_SQLITE
+#if HAVE_FFI
+  libffi = FFI_VERSION_STRING;
+#endif  // HAVE_FFI
   ada = ADA_VERSION;
   nbytes = NBYTES_VERSION;
 }

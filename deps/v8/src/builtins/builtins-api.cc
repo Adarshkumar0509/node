@@ -43,7 +43,7 @@ bool IsCompatibleReceiver(Isolate* isolate, Tagged<FunctionTemplateInfo> info,
   // The JSGlobalProxy might have a hidden prototype.
   if (V8_UNLIKELY(IsJSGlobalProxy(js_obj_receiver))) {
     Tagged<HeapObject> prototype = js_obj_receiver->map()->prototype();
-    if (!IsNull(prototype, isolate)) {
+    if (!IsNull(prototype)) {
       Tagged<JSObject> js_obj_prototype = Cast<JSObject>(prototype);
       if (signature->IsTemplateFor(js_obj_prototype)) return true;
     }
@@ -54,15 +54,19 @@ bool IsCompatibleReceiver(Isolate* isolate, Tagged<FunctionTemplateInfo> info,
 // argv and argc are the same as those passed to FunctionCallbackInfo:
 // - argc is the number of arguments excluding the receiver
 // - argv is the array arguments. The receiver is stored at argv[-1].
-template <bool is_construct>
+template <bool is_construct, typename ArgT>
 V8_WARN_UNUSED_RESULT MaybeHandle<Object> HandleApiCallHelper(
     Isolate* isolate, DirectHandle<HeapObject> new_target,
     DirectHandle<FunctionTemplateInfo> fun_data, DirectHandle<Object> receiver,
-    Address* argv, int argc) {
+    const base::Vector<const ArgT>& args,
+    Address* receiver_location_on_stack = nullptr) {
+  static_assert(std::is_same_v<ArgT, DirectHandle<Object>> ||
+                std::is_same_v<ArgT, Address>);
+
   Handle<JSReceiver> js_receiver;
   if (is_construct) {
-    DCHECK(IsTheHole(*receiver, isolate));
-    if (IsUndefined(fun_data->GetInstanceTemplate(), isolate)) {
+    DCHECK(IsTdzHole(*receiver));
+    if (IsUndefined(fun_data->GetInstanceTemplate())) {
       v8::Local<ObjectTemplate> templ =
           ObjectTemplate::New(reinterpret_cast<v8::Isolate*>(isolate),
                               ToApiHandle<v8::FunctionTemplate>(fun_data));
@@ -75,7 +79,14 @@ V8_WARN_UNUSED_RESULT MaybeHandle<Object> HandleApiCallHelper(
         isolate, js_receiver,
         ApiNatives::InstantiateObject(isolate, instance_template,
                                       Cast<JSReceiver>(new_target)));
-    argv[BuiltinArguments::kReceiverArgsIndex] = js_receiver->ptr();
+
+    if constexpr (std::is_same_v<ArgT, Address>) {
+      // In case we get here via HandleApiConstruct, update receiver value
+      // on the stack in order to make sure that the stack trace Api could
+      // observe the actual value of the receiver.
+      *receiver_location_on_stack = js_receiver->ptr();
+    }
+
   } else {
     DCHECK(IsJSReceiver(*receiver));
     js_receiver = indirect_handle(Cast<JSReceiver>(receiver), isolate);
@@ -99,23 +110,18 @@ V8_WARN_UNUSED_RESULT MaybeHandle<Object> HandleApiCallHelper(
   }
 
   if (fun_data->has_callback(isolate)) {
-    FunctionCallbackArguments custom(isolate, *fun_data, *new_target, argv,
-                                     argc);
-    DirectHandle<Object> result =
-        custom.CallOrConstruct(*fun_data, is_construct);
-
-    RETURN_EXCEPTION_IF_EXCEPTION(isolate);
-    if (result.is_null()) {
-      if (is_construct) return js_receiver;
-      return isolate->factory()->undefined_value();
+    Tagged<JSAny> raw_result;
+    if (is_construct) {
+      FunctionCallbackArguments custom(isolate, *fun_data, *new_target,
+                                       *js_receiver, args);
+      raw_result = custom.CallOrConstruct(isolate, *fun_data, is_construct);
+    } else {
+      FunctionCallbackArguments custom(isolate, *fun_data, *js_receiver, args);
+      raw_result = custom.CallOrConstruct(isolate, *fun_data, is_construct);
     }
-    // Rebox the result.
-    {
-      DisallowGarbageCollection no_gc;
-      Tagged<Object> raw_result = *result;
-      DCHECK(Is<JSAny>(raw_result));
-      if (!is_construct || IsJSReceiver(raw_result))
-        return handle(raw_result, isolate);
+    RETURN_EXCEPTION_IF_EXCEPTION(isolate);
+    if (!is_construct || IsJSReceiver(raw_result)) {
+      return handle(raw_result, isolate);
     }
   }
 
@@ -128,47 +134,51 @@ BUILTIN(HandleApiConstruct) {
   HandleScope scope(isolate);
   DirectHandle<Object> receiver = args.receiver();
   DirectHandle<HeapObject> new_target = args.new_target();
-  DCHECK(!IsUndefined(*new_target, isolate));
+  DCHECK(!IsUndefined(*new_target));
   DirectHandle<FunctionTemplateInfo> fun_data(
       args.target()->shared()->api_func_data(), isolate);
-  int argc = args.length() - 1;
-  Address* argv = args.address_of_first_argument();
-  RETURN_RESULT_OR_FAILURE(
-      isolate, HandleApiCallHelper<true>(isolate, new_target, fun_data,
-                                         receiver, argv, argc));
+
+  // TODO(ishell, http://crbug.com/326505377): avoid double-copying of the
+  // arguments on this path by porting this builtin to assembly and letting
+  // it create the required frame structure.
+
+  RETURN_RESULT_OR_FAILURE(isolate, HandleApiCallHelper<true>(
+                                        isolate, new_target, fun_data, receiver,
+                                        base::VectorOf<const Address>(
+                                            args.address_of_first_argument(),
+                                            args.argc_without_receiver()),
+                                        args.address_of_receiver()));
 }
-
-namespace {
-
-class RelocatableArguments : public Relocatable {
- public:
-  RelocatableArguments(Isolate* isolate, size_t length, Address* arguments)
-      : Relocatable(isolate), length_(length), arguments_(arguments) {
-    DCHECK_LT(0, length_);
-  }
-
-  RelocatableArguments(const RelocatableArguments&) = delete;
-  RelocatableArguments& operator=(const RelocatableArguments&) = delete;
-
-  inline void IterateInstance(RootVisitor* v) override {
-    v->VisitRootPointers(Root::kRelocatable, nullptr,
-                         FullObjectSlot(&arguments_[0]),
-                         FullObjectSlot(&arguments_[length_]));
-  }
-
- private:
-  size_t length_;
-  Address* arguments_;
-};
-
-}  // namespace
 
 MaybeHandle<Object> Builtins::InvokeApiFunction(
     Isolate* isolate, bool is_construct,
     DirectHandle<FunctionTemplateInfo> function, DirectHandle<Object> receiver,
     base::Vector<const DirectHandle<Object>> args,
-    DirectHandle<HeapObject> new_target) {
+    DirectHandle<HeapObject> new_target,
+    SideEffectType overrider_side_effect_type) {
   RCS_SCOPE(isolate, RuntimeCallCounterId::kInvokeApiFunction);
+
+  if (!is_construct ||
+      (function->has_callback(isolate) && function->has_side_effects() &&
+       overrider_side_effect_type != SideEffectType::kHasNoSideEffect)) {
+    if (!AllowJavascriptExecution::IsAllowed(isolate)) {
+      GRACEFUL_FATAL("Invoke in DisallowJavascriptExecutionScope");
+    }
+    if (!ThrowOnJavascriptExecution::IsAllowed(isolate)) {
+      isolate->ThrowIllegalOperation();
+      return MaybeHandle<Object>();
+    }
+    if (!DumpOnJavascriptExecution::IsAllowed(isolate)) {
+      V8::GetCurrentPlatform()->DumpWithoutCrashing();
+      if (is_construct) {
+        // TODO(crbug.com/576333024): Fix callers to handle empty return values
+        // without a pending exception when DumpOnJavascriptExecution disallows
+        // execution.
+        return isolate->factory()->NewJSObject(isolate->object_function());
+      }
+      return isolate->factory()->undefined_value();
+    }
+  }
 
   // Do proper receiver conversion for non-strict mode api functions.
   if (!is_construct && !IsJSReceiver(*receiver)) {
@@ -180,20 +190,12 @@ MaybeHandle<Object> Builtins::InvokeApiFunction(
   // a break point on any API function.
   DCHECK(!Cast<FunctionTemplateInfo>(function)->BreakAtEntry(isolate));
 
-  int argc = static_cast<int>(args.size());
-  base::SmallVector<Address, 32> argv(argc + 1);
-  argv[0] = (*receiver).ptr();
-  for (int i = 0; i < argc; ++i) {
-    argv[i + 1] = (*args[i]).ptr();
-  }
-
-  RelocatableArguments arguments(isolate, argv.size(), argv.data());
   if (is_construct) {
     return HandleApiCallHelper<true>(isolate, new_target, function, receiver,
-                                     argv.data() + 1, argc);
+                                     args);
   }
   return HandleApiCallHelper<false>(isolate, new_target, function, receiver,
-                                    argv.data() + 1, argc);
+                                    args);
 }
 
 // Helper function to handle calls to non-function objects created through the
@@ -202,9 +204,8 @@ MaybeHandle<Object> Builtins::InvokeApiFunction(
 V8_WARN_UNUSED_RESULT static Tagged<Object>
 HandleApiCallAsFunctionOrConstructorDelegate(Isolate* isolate,
                                              bool is_construct_call,
-                                             BuiltinArguments args) {
-  DirectHandle<Object> receiver = args.receiver();
-
+                                             DirectHandle<JSAny> receiver,
+                                             base::Vector<const Address> args) {
   // Get the object called.
   Tagged<JSObject> obj = Cast<JSObject>(*receiver);
 
@@ -228,24 +229,22 @@ HandleApiCallAsFunctionOrConstructorDelegate(Isolate* isolate,
   DCHECK(constructor->shared()->IsApiFunction());
   Tagged<Object> handler =
       constructor->shared()->api_func_data()->GetInstanceCallHandler();
-  DCHECK(!IsUndefined(handler, isolate));
+  DCHECK(!IsUndefined(handler));
   Tagged<FunctionTemplateInfo> templ = Cast<FunctionTemplateInfo>(handler);
   DCHECK(templ->is_object_template_call_handler());
   DCHECK(templ->has_callback(isolate));
 
   // Get the data for the call and perform the callback.
-  Tagged<Object> result;
+  Tagged<JSAny> result;
   {
     HandleScope scope(isolate);
-    FunctionCallbackArguments custom(isolate, templ, new_target,
-                                     args.address_of_first_argument(),
-                                     args.length() - 1);
-    DirectHandle<Object> result_handle =
-        custom.CallOrConstruct(templ, is_construct_call);
-    if (result_handle.is_null()) {
-      result = ReadOnlyRoots(isolate).undefined_value();
+    if (is_construct_call) {
+      FunctionCallbackArguments custom(isolate, templ, new_target, *receiver,
+                                       args);
+      result = custom.CallOrConstruct(isolate, templ, is_construct_call);
     } else {
-      result = *result_handle;
+      FunctionCallbackArguments custom(isolate, templ, *receiver, args);
+      result = custom.CallOrConstruct(isolate, templ, is_construct_call);
     }
     // Check for exceptions and return result.
     RETURN_FAILURE_IF_EXCEPTION(isolate);
@@ -257,7 +256,10 @@ HandleApiCallAsFunctionOrConstructorDelegate(Isolate* isolate,
 // function is used when the call is a normal function call.
 BUILTIN(HandleApiCallAsFunctionDelegate) {
   isolate->CountUsage(v8::Isolate::UseCounterFeature::kDocumentAllLegacyCall);
-  return HandleApiCallAsFunctionOrConstructorDelegate(isolate, false, args);
+  return HandleApiCallAsFunctionOrConstructorDelegate(
+      isolate, false, args.receiver(),
+      base::VectorOf(args.address_of_first_argument(),
+                     args.argc_without_receiver()));
 }
 
 // Handle calls to non-function objects created through the API. This delegate
@@ -265,7 +267,10 @@ BUILTIN(HandleApiCallAsFunctionDelegate) {
 BUILTIN(HandleApiCallAsConstructorDelegate) {
   isolate->CountUsage(
       v8::Isolate::UseCounterFeature::kDocumentAllLegacyConstruct);
-  return HandleApiCallAsFunctionOrConstructorDelegate(isolate, true, args);
+  return HandleApiCallAsFunctionOrConstructorDelegate(
+      isolate, true, args.receiver(),
+      base::VectorOf(args.address_of_first_argument(),
+                     args.argc_without_receiver()));
 }
 
 }  // namespace internal

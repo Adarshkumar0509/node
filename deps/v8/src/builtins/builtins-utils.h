@@ -45,20 +45,31 @@ class BuiltinArguments : public JavaScriptArguments {
     *address_of_arg_at(index + kArgsIndex) = value.ptr();
   }
 
+  inline Address* address_of_receiver() const {
+    return address_of_arg_at(kReceiverIndex);
+  }
+
   // Note: this should return the address after the receiver,
   // even when length() == 1.
   inline Address* address_of_first_argument() const {
-    return address_of_arg_at(kFirstArgsIndex);
+    return address_of_arg_at_or_end(kFirstArgsIndex);
   }
 
   static constexpr int kNewTargetIndex = 0;
   static constexpr int kTargetIndex = 1;
   static constexpr int kArgcIndex = 2;
-  // TODO(ishell): this padding is required only on arm64.
-  static constexpr int kPaddingIndex = 3;
 
+  // This padding is required on arm64 (and x64 with 16-byte stack alignment) to
+  // keep the SP 16-byte aligned.
+  static constexpr int kOptionalPaddingIndex = 3;
+#if V8_TARGET_ARCH_ARM64 || \
+    (V8_TARGET_ARCH_X64 && V8_X64_16BYTE_STACK_ALIGNMENT_BOOL)
   static constexpr int kNumExtraArgs = 4;
-  static constexpr int kNumExtraArgsWithReceiver = 5;
+#else
+  static constexpr int kNumExtraArgs = 3;
+#endif
+
+  static constexpr int kNumExtraArgsWithReceiver = kNumExtraArgs + 1;
 
   static constexpr int kArgsIndex = kNumExtraArgs;
   static constexpr int kReceiverIndex = kArgsIndex;
@@ -76,6 +87,9 @@ class BuiltinArguments : public JavaScriptArguments {
   // Gets the total number of arguments including the receiver (but
   // excluding extra arguments).
   int length() const { return Arguments::length() - kNumExtraArgs; }
+  uint32_t ulength() const { return static_cast<uint32_t>(length()); }
+
+  uint32_t argc_without_receiver() const { return ulength() - 1; }
 };
 
 static_assert(BuiltinArguments::kNewTargetIndex ==
@@ -84,9 +98,8 @@ static_assert(BuiltinArguments::kTargetIndex ==
               BuiltinExitFrameConstants::kTargetIndex);
 static_assert(BuiltinArguments::kArgcIndex ==
               BuiltinExitFrameConstants::kArgcIndex);
-static_assert(BuiltinArguments::kPaddingIndex ==
-              BuiltinExitFrameConstants::kPaddingIndex);
-
+static_assert(BuiltinArguments::kOptionalPaddingIndex ==
+              BuiltinExitFrameConstants::kOptionalPaddingIndex);
 static_assert(BuiltinArguments::kNumExtraArgs ==
               BuiltinExitFrameConstants::kNumExtraArgs);
 static_assert(BuiltinArguments::kNumExtraArgsWithReceiver ==
@@ -180,7 +193,7 @@ static_assert(BuiltinArguments::kNumExtraArgsWithReceiver ==
 // or converts the receiver to a String otherwise and assigns it to a new var
 // with the given {name}.
 #define TO_THIS_STRING(name, method)                                          \
-  if (IsNullOrUndefined(*args.receiver(), isolate)) {                         \
+  if (IsNullOrUndefined(*args.receiver())) {                                  \
     THROW_NEW_ERROR_RETURN_FAILURE(                                           \
         isolate,                                                              \
         NewTypeError(MessageTemplate::kCalledOnNullOrUndefined,               \

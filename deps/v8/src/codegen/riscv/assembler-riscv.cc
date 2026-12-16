@@ -34,8 +34,10 @@
 
 #include "src/codegen/riscv/assembler-riscv.h"
 
+#include <array>
+
 #include "src/base/bits.h"
-#include "src/base/cpu.h"
+#include "src/base/cpu/cpu.h"
 #include "src/codegen/assembler-inl.h"
 #include "src/codegen/safepoint-table.h"
 #include "src/common/code-memory-access-inl.h"
@@ -46,78 +48,106 @@
 
 namespace v8 {
 namespace internal {
+
+#ifdef CAN_USE_RVA23U64_INSTRUCTIONS
+static const CpuFeatureSet kRVA23U64 =
+    CpuFeatureSet{} | RVC | ZFA | ZBB | ZBS | ZBA | ZICOND | ZCB;
+#endif
 // Get the CPU features enabled by the build. For cross compilation the
 // preprocessor symbols __riscv_f and __riscv_d
 // can be defined to enable FPU instructions when building the
 // snapshot.
-static unsigned CpuFeaturesImpliedByCompiler() {
-  unsigned answer = 0;
+constexpr CpuFeatureSet CpuFeaturesImpliedByCompiler() {
+  CpuFeatureSet features;
 #if defined(__riscv_f) && defined(__riscv_d)
-  answer |= 1u << FPU;
+  features.Add(FPU);
 #endif  // def __riscv_f
 
 #if (defined __riscv_vector) && (__riscv_v >= 1000000)
-  answer |= 1u << RISCV_SIMD;
+  features.Add(RVV);
 #endif  // def __riscv_vector && __riscv_v >= 1000000
 
+#ifdef CAN_USE_RVA23U64_INSTRUCTIONS
+  features.Add(kRVA23U64);
+#endif
+
 #if (defined __riscv_zba)
-  answer |= 1u << ZBA;
+  features.Add(ZBA);
 #endif  // def __riscv_zba
 
 #if (defined __riscv_zbb)
-  answer |= 1u << ZBB;
+  features.Add(ZBB);
 #endif  // def __riscv_zbb
 
 #if (defined __riscv_zbs)
-  answer |= 1u << ZBS;
+  features.Add(ZBS);
 #endif  // def __riscv_zbs
 
 #if (defined __riscv_zicond)
-  answer |= 1u << ZICOND;
+  features.Add(ZICOND);
 #endif  // def __riscv_zicond
-  return answer;
+
+#if (defined __riscv_zfa)
+  features.Add(ZFA);
+#endif  // def __riscv_zfa
+
+  return features;
 }
 
-#ifdef _RISCV_TARGET_SIMULATOR
-static unsigned SimulatorFeatures() {
-  unsigned answer = 0;
-  answer |= 1u << RISCV_SIMD;
-  answer |= 1u << ZBA;
-  answer |= 1u << ZBB;
-  answer |= 1u << ZBS;
-  answer |= 1u << ZICOND;
-  answer |= 1u << ZICFISS;
-  answer |= 1u << FPU;
-  return answer;
+#ifdef RISCV_TARGET_SIMULATOR
+static CpuFeatureSet SimulatorFeatures() {
+  CpuFeatureSet features;
+  features.Add(RVV);
+  features.Add(ZBA);
+  features.Add(ZBB);
+  features.Add(ZBS);
+  features.Add(ZICOND);
+  features.Add(ZICFISS);
+  features.Add(FPU);
+  features.Add(ZFH);
+  features.Add(ZVFH);
+  features.Add(ZFA);
+  features.Add(RVC);
+  features.Add(ZCB);
+  return features;
 }
 #endif
 
-bool CpuFeatures::SupportsWasmSimd128() { return IsSupported(RISCV_SIMD); }
+bool CpuFeatures::SupportsSimd128() {
+#if V8_ENABLE_SIMD128
+  return IsSupported(RVV);
+#else
+  return false;
+#endif  // V8_ENABLE_SIMD128
+}
 
 void CpuFeatures::ProbeImpl(bool cross_compile) {
   supported_ |= CpuFeaturesImpliedByCompiler();
 
-#ifdef _RISCV_TARGET_SIMULATOR
+#ifdef RISCV_TARGET_SIMULATOR
   supported_ |= SimulatorFeatures();
   vlen_ = kSimulatorRvvVLEN;
-#endif  // _RISCV_TARGET_SIMULATOR
+#endif  // RISCV_TARGET_SIMULATOR
   // Only use statically determined features for cross compile (snapshot).
   if (cross_compile) return;
   // Probe for additional features at runtime.
 
 #ifndef USE_SIMULATOR
   base::CPU cpu;
-  if (cpu.has_fpu()) supported_ |= 1u << FPU;
+  if (cpu.has_fpu()) supported_.Add(FPU);
   if (cpu.has_rvv()) {
-    supported_ |= 1u << RISCV_SIMD;
+    supported_.Add(RVV);
     vlen_ = cpu.vlen();
     DCHECK_NE(vlen_, base::CPU::kUnknownVlen);
   }
-  if (cpu.has_zba()) supported_ |= 1u << ZBA;
-  if (cpu.has_zbb()) supported_ |= 1u << ZBB;
-  if (cpu.has_zbs()) supported_ |= 1u << ZBS;
+  if (cpu.has_zba()) supported_.Add(ZBA);
+  if (cpu.has_zbb()) supported_.Add(ZBB);
+  if (cpu.has_zbs()) supported_.Add(ZBS);
+  if (cpu.has_zfa()) supported_.Add(ZFA);
   if (v8_flags.riscv_b_extension) {
-    supported_ |= (1u << ZBA) | (1u << ZBB) | (1u << ZBS);
+    supported_.Add(ZBA);
+    supported_.Add(ZBB);
+    supported_.Add(ZBS);
   }
 #ifdef V8_COMPRESS_POINTERS
   if (cpu.riscv_mmu() == base::CPU::RV_MMU_MODE::kRiscvSV57) {
@@ -130,19 +160,20 @@ void CpuFeatures::ProbeImpl(bool cross_compile) {
   // This variable is only used for certain archs to query SupportWasmSimd128()
   // at runtime in builtins using an extern ref. Other callers should use
   // CpuFeatures::SupportWasmSimd128().
-  CpuFeatures::supports_wasm_simd_128_ = CpuFeatures::SupportsWasmSimd128();
+  CpuFeatures::supports_simd_128_ = CpuFeatures::SupportsSimd128();
 }
 
-void CpuFeatures::PrintTarget() {}
-void CpuFeatures::PrintFeatures() {
-  printf("supports_wasm_simd_128=%d", CpuFeatures::SupportsWasmSimd128());
-  if (CpuFeatures::SupportsWasmSimd128()) {
+void CpuFeatures::PrintInformation() {
+  CpuFeatures::Probe(false);
+  printf("CPU features: supports_simd_128=%d", CpuFeatures::SupportsSimd128());
+  if (CpuFeatures::SupportsSimd128()) {
     printf(", vlen=%u", CpuFeatures::vlen());
   }
   printf("\n");
-  printf("RISC-V Extension zba=%d,zbb=%d,zbs=%d,ZICOND=%d\n",
+  printf("RISC-V Extension zba=%d,zbb=%d,zbs=%d,ZICOND=%d, ZFA=%d\n",
          CpuFeatures::IsSupported(ZBA), CpuFeatures::IsSupported(ZBB),
-         CpuFeatures::IsSupported(ZBS), CpuFeatures::IsSupported(ZICOND));
+         CpuFeatures::IsSupported(ZBS), CpuFeatures::IsSupported(ZICOND),
+         CpuFeatures::IsSupported(ZFA));
 }
 
 // -----------------------------------------------------------------------------
@@ -234,16 +265,12 @@ Assembler::Assembler(const AssemblerOptions& options,
   CHECK(!v8_flags.force_long_branches || is_trampoline_emitted());
 }
 
-void Assembler::StartBlockPools(ConstantPoolEmission cpe, int margin) {
+void Assembler::StartBlockPools(int margin) {
   int current = pools_blocked_nesting_;
   if (current == 0) {
-    if (cpe == ConstantPoolEmission::kCheck) {
-      CheckConstantPoolQuick(margin);
-    }
     CheckTrampolinePoolQuick(margin);
-    constpool_.DisableNextCheckIn();
     // TODO(kasperl): Once we can compute the next trampoline check
-    // reliably, we can also disable the trampoline checks here.
+    // reliably, we can disable the trampoline checks here.
   }
   pools_blocked_nesting_ = current + 1;
   DEBUG_PRINTF("\tStartBlockPools @ %d (nesting=%d)\n", pc_offset(),
@@ -256,9 +283,6 @@ void Assembler::EndBlockPools() {
                pools_blocked_nesting_);
   DCHECK_GE(pools_blocked_nesting_, 0);
   if (pools_blocked_nesting_ > 0) return;  // Still blocked.
-  DCHECK(constpool_.IsInRangeIfEmittedAt(Jump::kRequired, pc_offset()));
-  constpool_.EnableNextCheckIn();
-  CheckConstantPoolQuick(0);
   CheckTrampolinePoolQuick(0);
 }
 
@@ -272,9 +296,8 @@ void Assembler::GetCode(LocalIsolate* isolate, CodeDesc* desc,
                         SafepointTableBuilderBase* safepoint_table_builder,
                         int handler_table_offset) {
   // In most cases, the constant pool will already have been emitted when
-  // we get here - sometimes through a call to {FinishCode}. For now, it
-  // is safe to call this again, but it might be worth changing its name
-  // to make that clearer.
+  // we get here. For now, it is safe to call this again, but it might be
+  // worth changing its name to make that clearer.
   FinishCode();
   DCHECK(constpool_.IsEmpty());
 
@@ -519,10 +542,10 @@ void Assembler::DisassembleInstructionHelper(uint8_t* pc) {
   CHECK(v8_flags.riscv_debug);
   disasm::NameConverter converter;
   disasm::Disassembler disasm(converter);
-  base::EmbeddedVector<char, 128> disasm_buffer;
+  std::array<char, 128> disasm_buffer;
 
   disasm.InstructionDecode(disasm_buffer, pc);
-  DEBUG_PRINTF("%s\n", disasm_buffer.begin());
+  DEBUG_PRINTF("%s\n", disasm_buffer.data());
 }
 
 void Assembler::target_at_put(int pos, int target_pos, bool is_internal) {
@@ -785,7 +808,7 @@ int32_t Assembler::branch_long_offset(Label* L) {
     }
   }
   intptr_t offset = target_pos - pc_offset();
-  if (v8_flags.riscv_c_extension) {
+  if (CpuFeatures::IsSupported(RVC)) {
     DCHECK_EQ(offset & 1, 0);
   } else {
     DCHECK_EQ(offset & 3, 0);
@@ -808,7 +831,7 @@ int32_t Assembler::branch_offset_helper(Label* L, OffsetSize bits) {
 // Definitions for using compressed vs non compressed
 
 void Assembler::NOP() {
-  if (v8_flags.riscv_c_extension) {
+  if (CpuFeatures::IsSupported(RVC)) {
     c_nop();
   } else {
     nop();
@@ -816,7 +839,7 @@ void Assembler::NOP() {
 }
 
 void Assembler::EBREAK() {
-  if (v8_flags.riscv_c_extension) {
+  if (CpuFeatures::IsSupported(RVC)) {
     c_ebreak();
   } else {
     ebreak();
@@ -1242,13 +1265,7 @@ void Assembler::GrowBuffer() {
   DEBUG_PRINTF("GrowBuffer: %p -> ", buffer_start_);
   // Compute new buffer size.
   int old_size = buffer_->size();
-  int new_size = std::min(2 * old_size, old_size + 1 * MB);
-
-  // Some internal data structures overflow for very large buffers,
-  // they must ensure that kMaximalBufferSize is not too large.
-  if (new_size > kMaximalBufferSize) {
-    V8::FatalProcessOutOfMemory(nullptr, "Assembler::GrowBuffer");
-  }
+  int new_size = ComputeNewBufferSize(BufferGrowthStrategy::kDoubleCapped1MB);
 
   // Set up new buffer.
   std::unique_ptr<AssemblerBuffer> new_buffer = buffer_->Grow(new_size);
@@ -1371,7 +1388,7 @@ void Assembler::CheckTrampolinePool() {
     static_assert(kMaxBranchOffset <= kMaxJumpOffset - kTrampolineSlotsSize);
     int preamble_start = pc_offset();
     USE(preamble_start);  // Only used in DCHECK.
-    BlockPoolsScope block_pools(this, ConstantPoolEmission::kSkip, size);
+    BlockPoolsScope block_pools(this, size);
     j(size);
 
     int pool_start = pc_offset();
@@ -1667,7 +1684,6 @@ void Assembler::EmitHelper(T x, bool disassemble) {
   }
   pc_ = pc + sizeof(x);
   CheckBuffer();
-  CheckConstantPoolQuick(0);
   CheckTrampolinePoolQuick(0);
 }
 
@@ -2030,7 +2046,9 @@ int Assembler::GeneralLiCount(int64_t imm, bool is_get_temp_reg) {
 #endif
 
 RegList Assembler::DefaultTmpList() { return {t3, t5}; }
-DoubleRegList Assembler::DefaultFPTmpList() { return {kScratchDoubleReg}; }
+DoubleRegList Assembler::DefaultFPTmpList() {
+  return {kScratchDoubleReg, ft11};
+}
 
 }  // namespace internal
 }  // namespace v8

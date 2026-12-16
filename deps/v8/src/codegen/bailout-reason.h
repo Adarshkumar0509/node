@@ -7,6 +7,8 @@
 
 #include <cstdint>
 
+#include "src/base/macros.h"
+
 namespace v8 {
 namespace internal {
 
@@ -15,7 +17,7 @@ namespace internal {
                                                                                \
   V(k32BitValueInRegisterIsNotZeroExtended,                                    \
     "32 bit value in register is not zero-extended")                           \
-  V(kSignedBitOfSmiIsNotZero, "Signed bit of 31 bit smi register is not zero") \
+  V(kSignBitOfSmiIsNotZero, "Sign bit of 31 bit smi register is not zero")     \
   V(kAPICallReturnedInvalidObject, "API call returned invalid object")         \
   V(kAccumulatorClobbered, "Accumulator clobbered")                            \
   V(kAllocatingNonEmptyPackedArray, "Allocating non-empty packed array")       \
@@ -76,6 +78,8 @@ namespace internal {
     "Uint32 cannot be converted to Int32 without loss of precision")           \
   V(kUnalignedCellInWriteBarrier, "Unaligned cell in write barrier")           \
   V(kUnexpectedAdditionalPopValue, "Unexpected additional pop value")          \
+  V(kUnexpectedBigIntTerminationSentinel,                                      \
+    "Unexpected BigInt TerminationRequested sentinel")                         \
   V(kUnexpectedElementsKindInArrayConstructor,                                 \
     "Unexpected ElementsKind in array constructor")                            \
   V(kUnexpectedFPCRMode, "Unexpected FPCR mode.")                              \
@@ -117,12 +121,15 @@ namespace internal {
     "The metadata doesn't belong to the chunk")                                \
   V(kExternalPointerTagMismatch,                                               \
     "Tag mismatch during external pointer access")                             \
+  V(kTrustedPointerTagMismatch, "Tag mismatch during indirect pointer access") \
   V(kJSSignatureMismatch, "Signature mismatch during JS function call")        \
   V(kWasmSignatureMismatch, "Signature mismatch during Wasm indirect call")    \
   V(kFastCallFallbackInvalid, "Fast call fallback returned incorrect type")    \
   V(k32BitValueInRegisterIsNotSignExtended,                                    \
     "32 bit value in register is not sign-extended")                           \
   V(kUnexpectedSandboxMode, "The sandboxing mode is not as expected")          \
+  IF_TARGET_ARCH_X64(V, kOSREmptyCheckFailed,                                  \
+                     "OSR target slot should be empty")                        \
   V(kLastReason, "")
 
 #define TERMINAL_BAILOUT_MESSAGES_LIST(V)                                  \
@@ -148,10 +155,8 @@ namespace internal {
   TERMINAL_TURBOFAN_BAILOUT_MESSAGES_LIST(V)                                 \
   V(kBailedOutDueToDependencyChange, "Bailed out due to dependency change")  \
   V(kConcurrentMapDeprecation, "Maps became deprecated during optimization") \
-  V(kFunctionBeingDebugged, "Function is being debugged")                    \
   V(kDetachedNativeContext, "The native context is detached")                \
-  V(kCancelled, "Job got cancelled")                                         \
-  V(kLiveEdit, "LiveEdit")
+  V(kCancelled, "Job got cancelled")
 
 #define ERROR_MESSAGES_CONSTANTS(C, T) C,
 enum class BailoutReason : uint8_t {
@@ -164,8 +169,8 @@ enum class AbortReason : uint8_t {
 #undef ERROR_MESSAGES_CONSTANTS
 
 const char* GetBailoutReason(BailoutReason reason);
-const char* GetAbortReason(AbortReason reason);
-bool IsValidAbortReason(int reason_id);
+V8_EXPORT_PRIVATE const char* GetAbortReason(AbortReason reason);
+V8_EXPORT_PRIVATE bool IsValidAbortReason(int reason_id);
 
 inline bool IsTerminalBailoutReason(BailoutReason reason) {
   switch (reason) {
@@ -200,6 +205,10 @@ inline bool IsTerminalBailoutReasonForTurbofan(BailoutReason reason) {
     default:
       return false;
   }
+}
+
+inline std::ostream& operator<<(std::ostream& os, AbortReason reason) {
+  return os << GetAbortReason(reason);
 }
 
 }  // namespace internal

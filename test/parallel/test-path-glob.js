@@ -16,6 +16,9 @@ const globs = {
     ['foo\\bar\\baz\\boo', 'foo\\[bc-r]ar\\baz\\*', true], // Matches 'bar' or 'car' in 'foo\\bar'
     ['foo\\bar\\baz', 'foo/**', true], // Matches anything in 'foo'
     ['foo\\bar\\baz', '*', false], // No match
+    ['a\\b\\c\\d\\e', '**/a/b/c/**/d/**', true], // Globstar sections of different lengths
+    ['x\\a\\b\\c\\d\\e', '**/a/b/c/**/d/**/e', true], // Globstar sections of different lengths
+    ['a\\b\\c\\d', '**/a/b/c/**/d/**', false], // Trailing globstar needs a segment
   ],
   posix: [
     ['foo/bar/baz', 'foo/[bcr]ar/baz', true], // Matches 'bar' or 'car' in 'foo/bar'
@@ -28,9 +31,15 @@ const globs = {
     ['foo/bar/baz/boo', 'foo/[bc-r]ar/baz/*', true], // Matches 'bar' or 'car' in 'foo/bar'
     ['foo/bar/baz', 'foo/**', true], // Matches anything in 'foo'
     ['foo/bar/baz', '*', false], // No match
+    ['a/b/c/d/e', '**/a/b/c/**/d/**', true], // Globstar sections of different lengths
+    ['x/a/b/c/d/e', '**/a/b/c/**/d/**/e', true], // Globstar sections of different lengths
+    ['a/b/c/d', '**/a/b/c/**/d/**', false], // Trailing globstar needs a segment
   ],
 };
 
+// Matchers for the same pattern must not be shared across path platforms.
+assert.strictEqual(path.posix.matchesGlob('platform-cache/file', 'platform-cache/**'), true);
+assert.strictEqual(path.win32.matchesGlob('platform-cache\\file', 'platform-cache/**'), true);
 
 for (const [platform, platformGlobs] of Object.entries(globs)) {
   for (const [pathStr, glob, expected] of platformGlobs) {

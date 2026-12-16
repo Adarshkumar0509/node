@@ -1,6 +1,6 @@
 'use strict';
 
-// This test will fail because the the implementation does not properly
+// This test will fail because the implementation does not properly
 // handle the case when the `src` or `dest` is a Buffer and the `filter`
 // function is utilized when recursively copying directories.
 // Refs: https://github.com/nodejs/node/issues/58634
@@ -20,9 +20,9 @@ const {
 const tmpdir = require('../common/tmpdir');
 tmpdir.refresh();
 
-const pathA = join(tmpdir.path, 'a');
+const pathA = tmpdir.resolve('a');
 const pathAC = join(pathA, 'c');
-const pathB = join(tmpdir.path, 'b');
+const pathB = tmpdir.resolve('b');
 mkdirSync(pathAC, { recursive: true });
 
 cpSync(Buffer.from(pathA), Buffer.from(pathB), {

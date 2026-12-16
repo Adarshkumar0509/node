@@ -27,16 +27,10 @@ namespace compiler {
   V(Arm64LdrshW)                                           \
   V(Arm64Ldrsw)                                            \
   V(Arm64LdrW)                                             \
-  IF_WASM(V, Arm64LoadLane)                                \
-  IF_WASM(V, Arm64LoadSplat)                               \
-  IF_WASM(V, Arm64S128Load16x4S)                           \
-  IF_WASM(V, Arm64S128Load16x4U)                           \
-  IF_WASM(V, Arm64S128Load32x2S)                           \
-  IF_WASM(V, Arm64S128Load32x2U)                           \
-  IF_WASM(V, Arm64S128Load8x8S)                            \
-  IF_WASM(V, Arm64S128Load8x8U)                            \
-  IF_WASM(V, Arm64StoreLane)                               \
-  IF_WASM(V, Arm64S128LoadPairDeinterleave)                \
+  IF_SIMD128(V, Arm64LoadLane)                             \
+  IF_SIMD128(V, Arm64LoadSplat)                            \
+  IF_SIMD128(V, Arm64StoreLane)                            \
+  IF_SIMD128(V, Arm64S128LoadPairDeinterleave)             \
   V(Arm64Str)                                              \
   V(Arm64StrPair)                                          \
   V(Arm64Strb)                                             \
@@ -55,22 +49,16 @@ namespace compiler {
   V(Arm64Word64AtomicStoreWord64)
 
 #define TARGET_ARCH_SIMD_OPCODE_LIST(V) \
-  V(Arm64F64x2Qfma)                     \
-  V(Arm64F64x2Qfms)                     \
-  V(Arm64F64x2Pmin)                     \
-  V(Arm64F64x2Pmax)                     \
+  V(Arm64Ffma)                          \
+  V(Arm64Ffms)                          \
+  V(Arm64Pmin)                          \
+  V(Arm64Pmax)                          \
   V(Arm64F64x2ConvertLowI32x4S)         \
   V(Arm64F64x2ConvertLowI32x4U)         \
   V(Arm64F64x2PromoteLowF32x4)          \
   V(Arm64F32x4SConvertI32x4)            \
   V(Arm64F32x4UConvertI32x4)            \
-  V(Arm64F32x4Qfma)                     \
-  V(Arm64F32x4Qfms)                     \
-  V(Arm64F32x4Pmin)                     \
-  V(Arm64F32x4Pmax)                     \
   V(Arm64F32x4DemoteF64x2Zero)          \
-  V(Arm64F16x8Pmin)                     \
-  V(Arm64F16x8Pmax)                     \
   V(Arm64F32x4PromoteLowF16x8)          \
   V(Arm64F16x8SConvertI16x8)            \
   V(Arm64F16x8UConvertI16x8)            \
@@ -78,21 +66,10 @@ namespace compiler {
   V(Arm64F16x8DemoteF64x2Zero)          \
   V(Arm64I16x8SConvertF16x8)            \
   V(Arm64I16x8UConvertF16x8)            \
-  V(Arm64F16x8Qfma)                     \
-  V(Arm64F16x8Qfms)                     \
-  V(Arm64I64x2ShrU)                     \
   V(Arm64I64x2BitMask)                  \
   V(Arm64I32x4SConvertF32x4)            \
-  V(Arm64I32x4Shl)                      \
-  V(Arm64I32x4ShrS)                     \
-  V(Arm64I32x4Mul)                      \
   V(Arm64I16x8Q15MulRSatS)              \
   V(Arm64I16x8BitMask)                  \
-  V(Arm64I8x16Shl)                      \
-  V(Arm64I8x16ShrS)                     \
-  V(Arm64I8x16SConvertI16x8)            \
-  V(Arm64I8x16ShrU)                     \
-  V(Arm64I8x16UConvertI16x8)            \
   V(Arm64I8x16BitMask)                  \
   V(Arm64S128Const)                     \
   V(Arm64S128Dup)                       \
@@ -102,6 +79,7 @@ namespace compiler {
   V(Arm64S128Not)                       \
   V(Arm64S128Select)                    \
   V(Arm64S128AndNot)                    \
+  V(Arm64S128OrNot)                     \
   V(Arm64S128Rev16)                     \
   V(Arm64S128Rev32)                     \
   V(Arm64S128Rev64)                     \
@@ -116,30 +94,30 @@ namespace compiler {
   V(Arm64S128LowUnzipRight)             \
   V(Arm64Ssra)                          \
   V(Arm64Usra)                          \
-  V(Arm64S64x2Reverse)                  \
-  V(Arm64S64x2Shuffle)                  \
-  V(Arm64S64x1Shuffle)                  \
-  V(Arm64S32x4Shuffle)                  \
-  V(Arm64S32x2Shuffle)                  \
-  V(Arm64S32x1Shuffle)                  \
-  V(Arm64S16x2Shuffle)                  \
-  V(Arm64S16x1Shuffle)                  \
-  V(Arm64S8x2Shuffle)                   \
-  V(Arm64S8x16Concat)                   \
-  V(Arm64I8x16Swizzle)                  \
+  V(Arm64S128Tbl1)                      \
   V(Arm64I8x16Shuffle)                  \
-  V(Arm64S32x4Reverse)                  \
-  V(Arm64S32x4OneLaneSwizzle)           \
+  V(Arm64S128Extract)                   \
+  V(Arm64S128ExtractNarrow)             \
   V(Arm64S128MoveLane)                  \
+  V(Arm64S128MoveReg)                   \
   V(Arm64V128AnyTrue)                   \
-  V(Arm64I64x2AllTrue)                  \
-  V(Arm64I32x4AllTrue)                  \
-  V(Arm64I16x8AllTrue)                  \
-  V(Arm64I8x16AllTrue)                  \
+  V(Arm64AllTrue)                       \
+  V(Arm64Sqxtn)                         \
+  V(Arm64Sqxtn2)                        \
+  V(Arm64Sqxtun)                        \
+  V(Arm64Sqxtun2)                       \
+  V(Arm64Addhn)                         \
+  V(Arm64Addhn2)                        \
+  V(Arm64Subhn)                         \
+  V(Arm64Subhn2)                        \
   V(Arm64Sxtl)                          \
   V(Arm64Sxtl2)                         \
   V(Arm64Uxtl)                          \
   V(Arm64Uxtl2)                         \
+  V(Arm64Sshll)                         \
+  V(Arm64Sshll2)                        \
+  V(Arm64Ushll)                         \
+  V(Arm64Ushll2)                        \
   V(Arm64FSplat)                        \
   V(Arm64FAbs)                          \
   V(Arm64FSqrt)                         \
@@ -151,31 +129,26 @@ namespace compiler {
   V(Arm64INeg)                          \
   V(Arm64IExtractLane)                  \
   V(Arm64IReplaceLane)                  \
-  V(Arm64I64x2Shl)                      \
-  V(Arm64I64x2ShrS)                     \
-  V(Arm64I64x2Mul)                      \
+  V(Arm64IShll)                         \
+  V(Arm64IShll2)                        \
+  V(Arm64IShl)                          \
+  V(Arm64IShrS)                         \
+  V(Arm64IShrU)                         \
+  V(Arm64SShl)                          \
+  V(Arm64UShl)                          \
+  V(Arm64IMul)                          \
   V(Arm64I32x4UConvertF32x4)            \
-  V(Arm64I32x4ShrU)                     \
   V(Arm64I32x4BitMask)                  \
-  V(Arm64I32x4DotI16x8S)                \
-  V(Arm64I16x8DotI8x16S)                \
   V(Arm64I32x4DotI8x16AddS)             \
-  V(Arm64I8x16Addv)                     \
-  V(Arm64I16x8Addv)                     \
-  V(Arm64I32x4Addv)                     \
-  V(Arm64I64x2AddPair)                  \
-  V(Arm64F32x4AddReducePairwise)        \
-  V(Arm64F64x2AddPair)                  \
+  V(Arm64IAddv)                         \
+  V(Arm64IAddp)                         \
+  V(Arm64IAddpScalar)                   \
+  V(Arm64FAddp)                         \
+  V(Arm64FAddpScalar)                   \
   V(Arm64I32x4TruncSatF64x2SZero)       \
   V(Arm64I32x4TruncSatF64x2UZero)       \
   V(Arm64IExtractLaneU)                 \
   V(Arm64IExtractLaneS)                 \
-  V(Arm64I16x8Shl)                      \
-  V(Arm64I16x8ShrS)                     \
-  V(Arm64I16x8SConvertI32x4)            \
-  V(Arm64I16x8Mul)                      \
-  V(Arm64I16x8ShrU)                     \
-  V(Arm64I16x8UConvertI32x4)            \
   V(Arm64Mla)                           \
   V(Arm64Mls)                           \
   V(Arm64FAdd)                          \
@@ -216,15 +189,37 @@ namespace compiler {
   V(Arm64Saddlp)                        \
   V(Arm64Bcax)                          \
   V(Arm64Eor3)                          \
+  V(Arm64Xar)                           \
   V(Arm64Uadalp)                        \
   V(Arm64Uaddlp)                        \
   V(Arm64Umlal)                         \
-  V(Arm64Umlal2)
+  V(Arm64Umlal2)                        \
+  V(Arm64Saddw)                         \
+  V(Arm64Saddw2)                        \
+  V(Arm64Uaddw)                         \
+  V(Arm64Uaddw2)                        \
+  V(Arm64Saddl)                         \
+  V(Arm64Saddl2)                        \
+  V(Arm64Uaddl)                         \
+  V(Arm64Uaddl2)                        \
+  V(Arm64Ssubw)                         \
+  V(Arm64Ssubw2)                        \
+  V(Arm64Usubw)                         \
+  V(Arm64Usubw2)                        \
+  V(Arm64Ssubl)                         \
+  V(Arm64Ssubl2)                        \
+  V(Arm64Usubl)                         \
+  V(Arm64Usubl2)                        \
+  V(Arm64Shadd)                         \
+  V(Arm64Uhadd)
 
 #define TARGET_ARCH_OPCODE_LIST(V)                   \
   TARGET_ARCH_OPCODE_WITH_MEMORY_ACCESS_MODE_LIST(V) \
   V(Arm64Add)                                        \
   V(Arm64Add32)                                      \
+  V(Arm64Add64_3)                                    \
+  V(Arm64Add128)                                     \
+  V(Arm64Sub128)                                     \
   V(Arm64And)                                        \
   V(Arm64And32)                                      \
   V(Arm64Bic)                                        \
@@ -294,6 +289,7 @@ namespace compiler {
   V(Arm64Sbfx32)                                     \
   V(Arm64Ubfx)                                       \
   V(Arm64Ubfx32)                                     \
+  V(Arm64Ubfiz)                                      \
   V(Arm64Ubfiz32)                                    \
   V(Arm64Sbfiz)                                      \
   V(Arm64Bfi)                                        \
@@ -321,6 +317,8 @@ namespace compiler {
   V(Arm64Float16RoundUp)                             \
   V(Arm64Float16RoundTruncate)                       \
   V(Arm64Float16RoundTiesEven)                       \
+  V(Arm64Float32Move)                                \
+  V(Arm64Float32MoveU32)                             \
   V(Arm64Float32Cmp)                                 \
   V(Arm64Float32Add)                                 \
   V(Arm64Float32Sub)                                 \
@@ -380,12 +378,13 @@ namespace compiler {
   V(Arm64Float64ExtractHighWord32)                   \
   V(Arm64Float64InsertLowWord32)                     \
   V(Arm64Float64InsertHighWord32)                    \
+  V(Arm64Float64Move)                                \
   V(Arm64Float64MoveU64)                             \
   V(Arm64U64MoveFloat64)                             \
   V(Arm64LdarDecompressTaggedSigned)                 \
   V(Arm64LdarDecompressTagged)                       \
   V(Arm64StlrCompressTagged)                         \
-  V(Arm64StrIndirectPointer)                         \
+  V(Arm64StrTrustedPointer)                          \
   V(Arm64LdrDecodeSandboxedPointer)                  \
   V(Arm64StrEncodeSandboxedPointer)                  \
   V(Arm64DmbIsh)                                     \
@@ -397,7 +396,7 @@ namespace compiler {
   V(Arm64Word64AtomicXorUint64)                      \
   V(Arm64Word64AtomicExchangeUint64)                 \
   V(Arm64Word64AtomicCompareExchangeUint64)          \
-  IF_WASM(TARGET_ARCH_SIMD_OPCODE_LIST, V)           \
+  IF_SIMD128(TARGET_ARCH_SIMD_OPCODE_LIST, V)        \
   IF_WASM(V, Arm64Cpy)                               \
   IF_WASM(V, Arm64Set)
 

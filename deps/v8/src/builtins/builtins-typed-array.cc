@@ -2,19 +2,20 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include "simdutf.h"
 #include "src/base/logging.h"
 #include "src/base/macros.h"
 #include "src/builtins/builtins-utils-inl.h"
 #include "src/builtins/builtins.h"
 #include "src/common/message-template.h"
 #include "src/logging/counters.h"
+#include "src/objects/elements-kind.h"
 #include "src/objects/elements.h"
 #include "src/objects/heap-number-inl.h"
 #include "src/objects/js-array-buffer-inl.h"
 #include "src/objects/objects-inl.h"
 #include "src/objects/option-utils.h"
 #include "src/objects/simd.h"
-#include "third_party/simdutf/simdutf.h"
 
 namespace v8::internal {
 
@@ -40,6 +41,7 @@ int64_t CapRelativeIndex(double relative, int64_t minimum, int64_t maximum) {
 
 }  // namespace
 
+// https://tc39.es/ecma262/#sec-%typedarray%.prototype.copywithin
 BUILTIN(TypedArrayPrototypeCopyWithin) {
   HandleScope scope(isolate);
 
@@ -47,7 +49,8 @@ BUILTIN(TypedArrayPrototypeCopyWithin) {
   const char* method_name = "%TypedArray%.prototype.copyWithin";
   ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
       isolate, array,
-      JSTypedArray::Validate(isolate, args.receiver(), method_name));
+      JSTypedArray::Validate(isolate, args.receiver(), method_name,
+                             TypedArrayAccessMode::kWrite));
 
   int64_t len = array->GetLength();
   int64_t to = 0;
@@ -66,7 +69,7 @@ BUILTIN(TypedArrayPrototypeCopyWithin) {
       from = CapRelativeIndex(num, 0, len);
 
       DirectHandle<Object> end = args.atOrUndefined(isolate, 3);
-      if (!IsUndefined(*end, isolate)) {
+      if (!IsUndefined(*end)) {
         ASSIGN_RETURN_FAILURE_ON_EXCEPTION(isolate, num,
                                            Object::IntegerValue(isolate, end));
         final = CapRelativeIndex(num, 0, len);
@@ -81,16 +84,18 @@ BUILTIN(TypedArrayPrototypeCopyWithin) {
   // processing above.
   if (V8_UNLIKELY(array->WasDetached())) {
     THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kDetachedOperation,
-                              isolate->factory()->NewStringFromAsciiChecked(
-                                  method_name)));
+        isolate,
+        NewTypeError(
+            MessageTemplate::kTypedArrayDetachedErrorOperation,
+            isolate->factory()->NewStringFromAsciiChecked(method_name)));
   }
 
   if (V8_UNLIKELY(array->is_backed_by_rab())) {
     bool out_of_bounds = false;
     int64_t new_len = array->GetLengthOrOutOfBounds(out_of_bounds);
     if (out_of_bounds) {
-      const MessageTemplate message = MessageTemplate::kDetachedOperation;
+      const MessageTemplate message =
+          MessageTemplate::kTypedArrayOOBErrorOperation;
       DirectHandle<String> operation =
           isolate->factory()->NewStringFromAsciiChecked(method_name);
       THROW_NEW_ERROR_RETURN_FAILURE(isolate, NewTypeError(message, operation));
@@ -118,6 +123,11 @@ BUILTIN(TypedArrayPrototypeCopyWithin) {
   DCHECK_GE(len - count, 0);
 
   size_t element_size = array->element_size();
+  // To prevent `to` and `from` making it out of the guard region by changing
+  // element size after capping, it suffices to check that the current element
+  // size using the original length is still within the max byte length.
+  // As, both `to` and `from` were already capped based on the original length.
+  SBXCHECK_LE(element_size * len, ArrayBuffer::kMaxByteLength);
   to = to * element_size;
   from = from * element_size;
   count = count * element_size;
@@ -133,7 +143,7 @@ BUILTIN(TypedArrayPrototypeCopyWithin) {
   return *array;
 }
 
-// ES#sec-%typedarray%.prototype.fill
+// https://tc39.es/ecma262/#sec-%typedarray%.prototype.fill
 BUILTIN(TypedArrayPrototypeFill) {
   HandleScope scope(isolate);
 
@@ -143,7 +153,8 @@ BUILTIN(TypedArrayPrototypeFill) {
   const char* method_name = "%TypedArray%.prototype.fill";
   ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
       isolate, array,
-      JSTypedArray::Validate(isolate, args.receiver(), method_name));
+      JSTypedArray::Validate(isolate, args.receiver(), method_name,
+                             TypedArrayAccessMode::kWrite));
   ElementsKind kind = array->GetElementsKind();
 
   // 3. Let len be TypedArrayLength(taRecord).
@@ -179,7 +190,7 @@ BUILTIN(TypedArrayPrototypeFill) {
     // 10. If end is undefined, let relativeEnd be len; else let relativeEnd be
     //     ? ToIntegerOrInfinity(end).
     num = args.atOrUndefined(isolate, 3);
-    if (!IsUndefined(*num, isolate)) {
+    if (!IsUndefined(*num)) {
       // 11. If relativeEnd = -∞, let endIndex be 0.
       // 12. Else if relativeEnd < 0, let endIndex be max(len + relativeEnd, 0).
       // 13. Else, let endIndex be min(relativeEnd, len).
@@ -194,14 +205,16 @@ BUILTIN(TypedArrayPrototypeFill) {
   // exception.
   if (V8_UNLIKELY(array->WasDetached())) {
     THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kDetachedOperation,
-                              isolate->factory()->NewStringFromAsciiChecked(
-                                  method_name)));
+        isolate,
+        NewTypeError(
+            MessageTemplate::kTypedArrayDetachedErrorOperation,
+            isolate->factory()->NewStringFromAsciiChecked(method_name)));
   }
 
   if (V8_UNLIKELY(array->IsVariableLength())) {
     if (array->IsOutOfBounds()) {
-      const MessageTemplate message = MessageTemplate::kDetachedOperation;
+      const MessageTemplate message =
+          MessageTemplate::kTypedArrayOOBErrorOperation;
       DirectHandle<String> operation =
           isolate->factory()->NewStringFromAsciiChecked(method_name);
       THROW_NEW_ERROR_RETURN_FAILURE(isolate, NewTypeError(message, operation));
@@ -230,6 +243,7 @@ BUILTIN(TypedArrayPrototypeFill) {
                                         isolate, array, obj_value, start, end));
 }
 
+// https://tc39.es/ecma262/#sec-%typedarray%.prototype.includes
 BUILTIN(TypedArrayPrototypeIncludes) {
   HandleScope scope(isolate);
 
@@ -237,7 +251,8 @@ BUILTIN(TypedArrayPrototypeIncludes) {
   const char* method_name = "%TypedArray%.prototype.includes";
   ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
       isolate, array,
-      JSTypedArray::Validate(isolate, args.receiver(), method_name));
+      JSTypedArray::Validate(isolate, args.receiver(), method_name,
+                             TypedArrayAccessMode::kRead));
 
   if (args.length() < 2) return ReadOnlyRoots(isolate).false_value();
 
@@ -260,6 +275,7 @@ BUILTIN(TypedArrayPrototypeIncludes) {
   return *isolate->factory()->ToBoolean(result.FromJust());
 }
 
+// https://tc39.es/ecma262/#sec-%typedarray%.prototype.indexof
 BUILTIN(TypedArrayPrototypeIndexOf) {
   HandleScope scope(isolate);
 
@@ -267,7 +283,8 @@ BUILTIN(TypedArrayPrototypeIndexOf) {
   const char* method_name = "%TypedArray%.prototype.indexOf";
   ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
       isolate, array,
-      JSTypedArray::Validate(isolate, args.receiver(), method_name));
+      JSTypedArray::Validate(isolate, args.receiver(), method_name,
+                             TypedArrayAccessMode::kRead));
 
   int64_t len = array->GetLength();
   if (len == 0) return Smi::FromInt(-1);
@@ -294,6 +311,7 @@ BUILTIN(TypedArrayPrototypeIndexOf) {
   return *isolate->factory()->NewNumberFromInt64(result.FromJust());
 }
 
+// https://tc39.es/ecma262/#sec-%typedarray%.prototype.lastindexof
 BUILTIN(TypedArrayPrototypeLastIndexOf) {
   HandleScope scope(isolate);
 
@@ -301,7 +319,8 @@ BUILTIN(TypedArrayPrototypeLastIndexOf) {
   const char* method_name = "%TypedArray%.prototype.lastIndexOf";
   ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
       isolate, array,
-      JSTypedArray::Validate(isolate, args.receiver(), method_name));
+      JSTypedArray::Validate(isolate, args.receiver(), method_name,
+                             TypedArrayAccessMode::kRead));
 
   int64_t len = array->GetLength();
   if (len == 0) return Smi::FromInt(-1);
@@ -331,6 +350,7 @@ BUILTIN(TypedArrayPrototypeLastIndexOf) {
   return *isolate->factory()->NewNumberFromInt64(result.FromJust());
 }
 
+// https://tc39.es/ecma262/#sec-%typedarray%.prototype.reverse
 BUILTIN(TypedArrayPrototypeReverse) {
   HandleScope scope(isolate);
 
@@ -338,7 +358,8 @@ BUILTIN(TypedArrayPrototypeReverse) {
   const char* method_name = "%TypedArray%.prototype.reverse";
   ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
       isolate, array,
-      JSTypedArray::Validate(isolate, args.receiver(), method_name));
+      JSTypedArray::Validate(isolate, args.receiver(), method_name,
+                             TypedArrayAccessMode::kWrite));
 
   ElementsAccessor* elements = array->GetElementsAccessor();
   elements->Reverse(*array);
@@ -578,7 +599,7 @@ BUILTIN(Uint8ArrayFromBase64) {
 
   MaybeDirectHandle<JSArrayBuffer> result_buffer =
       isolate->factory()->NewJSArrayBufferAndBackingStore(
-          output_length, InitializedFlag::kUninitialized);
+          output_length, InitializedFlag{false});
   if (!result_buffer.ToHandle(&buffer)) {
     THROW_NEW_ERROR_RETURN_FAILURE(
         isolate, NewRangeError(MessageTemplate::kOutOfMemory,
@@ -615,13 +636,18 @@ BUILTIN(Uint8ArrayPrototypeSetFromBase64) {
   isolate->CountUsage(v8::Isolate::kUint8ArrayToFromBase64AndHex);
 
   // 1. Let into be the this value.
-  // 2. Perform ? ValidateUint8Array(into).
-  CHECK_RECEIVER(JSTypedArray, uint8array, method_name);
-  if (uint8array->GetElementsKind() != ElementsKind::UINT8_ELEMENTS) {
+  // 2. Perform ? ValidateUint8Array(into, write).
+  DirectHandle<JSTypedArray> uint8array;
+  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
+      isolate, uint8array,
+      JSTypedArray::Validate(isolate, args.receiver(), method_name,
+                             TypedArrayAccessMode::kWrite));
+  if (!IsUint8JSTypedArray(*uint8array)) {
     THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kIncompatibleMethodReceiver,
-                              isolate->factory()->NewStringFromAsciiChecked(
-                                  method_name)));
+        isolate,
+        NewTypeError(MessageTemplate::kIncompatibleMethodReceiver,
+                     isolate->factory()->NewStringFromAsciiChecked(method_name),
+                     uint8array));
   }
 
   // 3. If string is not a String, throw a TypeError exception.
@@ -656,9 +682,10 @@ BUILTIN(Uint8ArrayPrototypeSetFromBase64) {
 
   if (out_of_bounds || uint8array->WasDetached()) {
     THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kDetachedOperation,
-                              isolate->factory()->NewStringFromAsciiChecked(
-                                  method_name)));
+        isolate,
+        NewTypeError(
+            MessageTemplate::kTypedArrayValidateErrorOperation,
+            isolate->factory()->NewStringFromAsciiChecked(method_name)));
   }
 
   // If the receiver has length of 0, we should return early
@@ -733,13 +760,7 @@ BUILTIN(Uint8ArrayPrototypeToBase64) {
 
   // 1. Let O be the this value.
   // 2. Perform ? ValidateUint8Array(O).
-  CHECK_RECEIVER(JSTypedArray, uint8array, method_name);
-  if (uint8array->GetElementsKind() != ElementsKind::UINT8_ELEMENTS) {
-    THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kIncompatibleMethodReceiver,
-                              isolate->factory()->NewStringFromAsciiChecked(
-                                  method_name)));
-  }
+  CHECK_RECEIVER(Uint8JSTypedArray, uint8array, method_name);
 
   // 3. Let opts be ? GetOptionsObject(options).
   DirectHandle<Object> input_options = args.atOrUndefined(isolate, 1);
@@ -790,9 +811,10 @@ BUILTIN(Uint8ArrayPrototypeToBase64) {
 
   if (out_of_bounds || uint8array->WasDetached()) {
     THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kDetachedOperation,
-                              isolate->factory()->NewStringFromAsciiChecked(
-                                  method_name)));
+        isolate,
+        NewTypeError(
+            MessageTemplate::kTypedArrayValidateErrorOperation,
+            isolate->factory()->NewStringFromAsciiChecked(method_name)));
   }
 
   if (alphabet == simdutf::base64_options::base64_default &&
@@ -815,9 +837,9 @@ BUILTIN(Uint8ArrayPrototypeToBase64) {
   }
 
   DirectHandle<SeqOneByteString> output;
-  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
-      isolate, output,
-      isolate->factory()->NewRawOneByteString(static_cast<int>(output_length)));
+  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(isolate, output,
+                                     isolate->factory()->NewRawOneByteString(
+                                         static_cast<uint32_t>(output_length)));
   {
     DisallowGarbageCollection no_gc;
     // 8. Let toEncode be ? GetUint8ArrayBytes(O).
@@ -887,7 +909,7 @@ BUILTIN(Uint8ArrayFromHex) {
 
   MaybeDirectHandle<JSArrayBuffer> result_buffer =
       isolate->factory()->NewJSArrayBufferAndBackingStore(
-          output_length, InitializedFlag::kUninitialized);
+          output_length, InitializedFlag{false});
 
   if (!result_buffer.ToHandle(&buffer)) {
     THROW_NEW_ERROR_RETURN_FAILURE(
@@ -905,13 +927,13 @@ BUILTIN(Uint8ArrayFromHex) {
         base::Vector<const uint8_t> input_vector =
             input_content.ToOneByteVector();
         result = ArrayBufferFromHex(
-            input_vector, /*is_shared*/ false,
+            input_vector, SharedFlag{false},
             static_cast<uint8_t*>(buffer->backing_store()), output_length);
       } else {
         base::Vector<const base::uc16> input_vector =
             input_content.ToUC16Vector();
         result = ArrayBufferFromHex(
-            input_vector, /*is_shared*/ false,
+            input_vector, SharedFlag{false},
             static_cast<uint8_t*>(buffer->backing_store()), output_length);
       }
   }
@@ -939,13 +961,18 @@ BUILTIN(Uint8ArrayPrototypeSetFromHex) {
   isolate->CountUsage(v8::Isolate::kUint8ArrayToFromBase64AndHex);
 
   // 1. Let into be the this value.
-  // 2. Perform ? ValidateUint8Array(into).
-  CHECK_RECEIVER(JSTypedArray, uint8array, method_name);
-  if (uint8array->GetElementsKind() != ElementsKind::UINT8_ELEMENTS) {
+  // 2. Perform ? ValidateUint8Array(into, write).
+  DirectHandle<JSTypedArray> uint8array;
+  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
+      isolate, uint8array,
+      JSTypedArray::Validate(isolate, args.receiver(), method_name,
+                             TypedArrayAccessMode::kWrite));
+  if (!IsUint8JSTypedArray(*uint8array)) {
     THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kIncompatibleMethodReceiver,
-                              isolate->factory()->NewStringFromAsciiChecked(
-                                  method_name)));
+        isolate,
+        NewTypeError(MessageTemplate::kIncompatibleMethodReceiver,
+                     isolate->factory()->NewStringFromAsciiChecked(method_name),
+                     uint8array));
   }
 
   // 3. If string is not a String, throw a TypeError exception.
@@ -968,9 +995,10 @@ BUILTIN(Uint8ArrayPrototypeSetFromHex) {
 
   if (out_of_bounds || uint8array->WasDetached()) {
     THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kDetachedOperation,
-                              isolate->factory()->NewStringFromAsciiChecked(
-                                  method_name)));
+        isolate,
+        NewTypeError(
+            MessageTemplate::kTypedArrayValidateErrorOperation,
+            isolate->factory()->NewStringFromAsciiChecked(method_name)));
   }
 
   size_t input_length = input_string->length();
@@ -1042,13 +1070,7 @@ BUILTIN(Uint8ArrayPrototypeToHex) {
 
   //  1. Let O be the this value.
   //  2. Perform ? ValidateUint8Array(O).
-  CHECK_RECEIVER(JSTypedArray, uint8array, method_name);
-  if (uint8array->GetElementsKind() != ElementsKind::UINT8_ELEMENTS) {
-    THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kIncompatibleMethodReceiver,
-                              isolate->factory()->NewStringFromAsciiChecked(
-                                  method_name)));
-  }
+  CHECK_RECEIVER(Uint8JSTypedArray, uint8array, method_name);
 
   //  3. Let toEncode be ? GetUint8ArrayBytes(O).
   bool out_of_bounds = false;
@@ -1056,9 +1078,10 @@ BUILTIN(Uint8ArrayPrototypeToHex) {
 
   if (out_of_bounds || uint8array->WasDetached()) {
     THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kDetachedOperation,
-                              isolate->factory()->NewStringFromAsciiChecked(
-                                  method_name)));
+        isolate,
+        NewTypeError(
+            MessageTemplate::kTypedArrayValidateErrorOperation,
+            isolate->factory()->NewStringFromAsciiChecked(method_name)));
   }
 
   if (length > String::kMaxLength / 2) {
@@ -1072,9 +1095,9 @@ BUILTIN(Uint8ArrayPrototypeToHex) {
 
   //   4. Let out be the empty String.
   DirectHandle<SeqOneByteString> output;
-  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
-      isolate, output,
-      isolate->factory()->NewRawOneByteString(static_cast<int>(length) * 2));
+  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(isolate, output,
+                                     isolate->factory()->NewRawOneByteString(
+                                         static_cast<uint32_t>(length) * 2));
   //  5. For each byte byte of toEncode, do
   //    a. Let hex be Number::toString(𝔽(byte), 16).
   //    b. Set hex to StringPad(hex, 2, "0", start).

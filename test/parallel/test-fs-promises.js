@@ -9,6 +9,7 @@ const fs = require('fs');
 const fsPromises = fs.promises;
 const {
   access,
+  appendFile,
   chmod,
   chown,
   copyFile,
@@ -63,6 +64,30 @@ assert.strictEqual(
   ).then(common.mustCall());
 
   assert.rejects(
+    readFile('this file does not exist'),
+    {
+      code: 'ENOENT',
+      stack: /at async assert\.rejects/
+    }
+  ).then(common.mustCall());
+
+  assert.rejects(
+    writeFile(path.join('this dir does not exist', 'file'), 'data'),
+    {
+      code: 'ENOENT',
+      stack: /at async assert\.rejects/
+    }
+  ).then(common.mustCall());
+
+  assert.rejects(
+    appendFile(path.join('this dir does not exist', 'file'), 'data'),
+    {
+      code: 'ENOENT',
+      stack: /at async assert\.rejects/
+    }
+  ).then(common.mustCall());
+
+  assert.rejects(
     access(__filename, 8),
     {
       code: 'ERR_OUT_OF_RANGE',
@@ -89,6 +114,7 @@ function verifyStatFsObject(stat, isBigint = false) {
   assert.strictEqual(typeof stat, 'object');
   assert.strictEqual(typeof stat.type, valueType);
   assert.strictEqual(typeof stat.bsize, valueType);
+  assert.strictEqual(typeof stat.frsize, valueType);
   assert.strictEqual(typeof stat.blocks, valueType);
   assert.strictEqual(typeof stat.bfree, valueType);
   assert.strictEqual(typeof stat.bavail, valueType);
@@ -150,6 +176,12 @@ async function executeOnHandle(dest, func) {
         await handle.datasync();
         await handle.sync();
       }));
+    }
+
+    // File stats throwIfNoEntry: false
+    {
+      const stats = await stat('meow.js', { throwIfNoEntry: false });
+      assert.strictEqual(stats, undefined);
     }
 
     // File system stats

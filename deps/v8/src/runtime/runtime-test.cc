@@ -12,17 +12,20 @@
 #include "include/v8-function.h"
 #include "include/v8-profiler.h"
 #include "src/api/api-inl.h"
+#include "src/base/iterator.h"
 #include "src/base/macros.h"
 #include "src/base/numbers/double.h"
+#include "src/base/strong-alias.h"
 #include "src/codegen/compiler.h"
 #include "src/codegen/pending-optimization-table.h"
+#include "src/common/globals.h"
+#include "src/common/synchronization-point-support.h"
 #include "src/compiler-dispatcher/lazy-compile-dispatcher.h"
 #include "src/compiler-dispatcher/optimizing-compile-dispatcher.h"
 #include "src/debug/debug-evaluate.h"
 #include "src/deoptimizer/deoptimizer.h"
 #include "src/execution/arguments-inl.h"
 #include "src/execution/frames-inl.h"
-#include "src/execution/frames.h"
 #include "src/execution/isolate-inl.h"
 #include "src/execution/protectors-inl.h"
 #include "src/execution/tiering-manager.h"
@@ -31,15 +34,17 @@
 #include "src/heap/heap-write-barrier-inl.h"
 #include "src/heap/pretenuring-handler-inl.h"
 #include "src/ic/stub-cache.h"
+#include "src/objects/abstract-code-inl.h"
 #include "src/objects/bytecode-array.h"
 #include "src/objects/js-collection-inl.h"
+#include "src/objects/object-conversions-inl.h"
 #include "src/profiler/heap-profiler.h"
+#include "src/sandbox/bytecode-verifier.h"
 #include "src/utils/utils.h"
 #ifdef V8_ENABLE_MAGLEV
 #include "src/maglev/maglev-concurrent-dispatcher.h"
 #endif  // V8_ENABLE_MAGLEV
 #include "src/objects/js-array-buffer-inl.h"
-#include "src/objects/js-atomics-synchronization-inl.h"
 #include "src/objects/js-function-inl.h"
 #include "src/objects/js-regexp-inl.h"
 #include "src/objects/smi.h"
@@ -94,8 +99,7 @@ V8_WARN_UNUSED_RESULT bool CheckMarkedForManualOptimization(
     PrintF(
         " should be prepared for optimization with "
         "%%PrepareFunctionForOptimization before  "
-        "%%OptimizeFunctionOnNextCall / %%OptimizeMaglevOnNextCall / "
-        "%%OptimizeOsr ");
+        "%%OptimizeFunctionOnNextCall / %%OptimizeMaglevOnNextCall");
     return false;
   }
   return true;
@@ -123,19 +127,7 @@ V8_WARN_UNUSED_RESULT Tagged<Object> ReturnFuzzSafe(Tagged<Object> value,
 // fuzzing mode.
 #define CONVERT_BOOLEAN_ARG_FUZZ_SAFE(name, index) \
   CHECK_UNLESS_FUZZING(IsBoolean(args[index]));    \
-  bool name = IsTrue(args[index], isolate);
-
-bool IsAsmWasmFunction(Isolate* isolate, Tagged<JSFunction> function) {
-  DisallowGarbageCollection no_gc;
-#if V8_ENABLE_WEBASSEMBLY
-  // For simplicity we include invalid asm.js functions whose code hasn't yet
-  // been updated to CompileLazy but is still the InstantiateAsmJs builtin.
-  return function->shared()->HasAsmWasmData() ||
-         function->code(isolate)->builtin_id() == Builtin::kInstantiateAsmJs;
-#else
-  return false;
-#endif  // V8_ENABLE_WEBASSEMBLY
-}
+  bool name = IsTrue(args[index]);
 
 }  // namespace
 
@@ -164,52 +156,79 @@ RUNTIME_FUNCTION(Runtime_StringIsFlat) {
   return isolate->heap()->ToBoolean(s->IsFlat());
 }
 
+RUNTIME_FUNCTION(Runtime_StringIsOneByteRepresentation) {
+  HandleScope scope(isolate);
+  CHECK_UNLESS_FUZZING(args.length() == 1);
+  CHECK_UNLESS_FUZZING(IsString(args[0]));
+  DirectHandle<String> s = args.at<String>(0);
+  return isolate->heap()->ToBoolean(s->IsOneByteRepresentation());
+}
+
 RUNTIME_FUNCTION(Runtime_ConstructConsString) {
   HandleScope scope(isolate);
-  // This isn't exposed to fuzzers so doesn't need to handle invalid arguments.
-  DCHECK_EQ(args.length(), 2);
+  CHECK_UNLESS_FUZZING(args.length() == 2);
+  CHECK_UNLESS_FUZZING(IsString(args[0]));
+  CHECK_UNLESS_FUZZING(IsString(args[1]));
   DirectHandle<String> left = args.at<String>(0);
   DirectHandle<String> right = args.at<String>(1);
-
-  const bool is_one_byte =
-      left->IsOneByteRepresentation() && right->IsOneByteRepresentation();
-  const int length = left->length() + right->length();
-  return *isolate->factory()->NewConsString(left, right, length, is_one_byte);
+  CHECK_UNLESS_FUZZING(left->length() + right->length() >=
+                       ConsString::kMinLength);
+  CHECK_UNLESS_FUZZING(left->length() + right->length() <= String::kMaxLength);
+  return *isolate->factory()->NewConsString(left, right).ToHandleChecked();
 }
 
 RUNTIME_FUNCTION(Runtime_ConstructSlicedString) {
   HandleScope scope(isolate);
-  // This isn't exposed to fuzzers so doesn't need to handle invalid arguments.
-  DCHECK_EQ(args.length(), 2);
+  CHECK_UNLESS_FUZZING(args.length() == 2);
+  CHECK_UNLESS_FUZZING(IsString(args[0]));
+  CHECK_UNLESS_FUZZING(IsSmi(args[1]));
   Handle<String> string = args.at<String>(0);
-  int index = args.smi_value_at(1);
+  uint32_t index = args.smi_value_at(1);
 
-  CHECK_LT(index, string->length());
+  CHECK_UNLESS_FUZZING(index < string->length());
 
   DirectHandle<String> sliced_string =
       isolate->factory()->NewSubString(string, index, string->length());
-  CHECK(IsSlicedString(*sliced_string));
+  CHECK_UNLESS_FUZZING(IsSlicedString(*sliced_string));
   return *sliced_string;
 }
 
 RUNTIME_FUNCTION(Runtime_ConstructInternalizedString) {
   HandleScope scope(isolate);
-  // This isn't exposed to fuzzers so doesn't need to handle invalid arguments.
-  DCHECK_EQ(args.length(), 1);
+  CHECK_UNLESS_FUZZING(args.length() == 1);
+  CHECK_UNLESS_FUZZING(IsString(args[0]));
   Handle<String> string = args.at<String>(0);
-  CHECK(string->IsOneByteRepresentation());
   DirectHandle<String> internalized =
       isolate->factory()->InternalizeString(string);
-  CHECK(IsInternalizedString(*string));
+  // The argument was either already an internalized string or it is now a thin
+  // string to an internalized string.
+  // For shared strings, one of the following happens:
+  // 1) With `--shared-string-table` the string is inserted into the
+  //    `StringForwardingTable` to reduce the overhead of repeated
+  //    internalization.
+  // 2) Without `--shared-string-table` the original string gets copied on each
+  //    internalization inte the unshared heap and from there it needs to be
+  //    internalized each time.
+  // In either case, the input shared string does not change its shape on
+  // internalization.
+  CHECK(IsInternalizedString(*string) ||
+        (IsThinString(*string) &&
+         IsInternalizedString(Cast<ThinString>(*string)->actual())) ||
+        HeapLayout::InAnySharedSpace(*string));
+  CHECK(IsInternalizedString(*internalized));
   return *internalized;
 }
 
 RUNTIME_FUNCTION(Runtime_ConstructThinString) {
   HandleScope scope(isolate);
-  // This isn't exposed to fuzzers so doesn't need to handle invalid arguments.
-  DCHECK_EQ(args.length(), 1);
+  CHECK_UNLESS_FUZZING(args.length() == 1);
+  CHECK_UNLESS_FUZZING(IsString(args[0]));
   Handle<String> string = args.at<String>(0);
+  if (IsThinString(*string)) {
+    return *string;
+  }
   if (!IsConsString(*string)) {
+    CHECK_UNLESS_FUZZING(string->length() >= ConsString::kMinLength);
     string = isolate->factory()->NewConsString(
         isolate->factory()->empty_string(), string, string->length(),
         string->IsOneByteRepresentation(),
@@ -232,17 +251,18 @@ RUNTIME_FUNCTION(Runtime_DeoptimizeFunction) {
   CHECK_UNLESS_FUZZING(IsJSFunction(*function_object));
   auto function = Cast<JSFunction>(function_object);
 
-  if (function->IsTieringRequestedOrInProgress()) {
+  if (function->IsTieringRequestedOrInProgress(isolate)) {
     if (function->tiering_in_progress()) {
       // Abort optimization so that calling DeoptimizeFunction on a function
       // currently being optimized ends up with a non-optimized function.
       isolate->AbortConcurrentOptimization(BlockingBehavior::kBlock);
     }
-    function->ResetTieringRequests();
+    function->ResetTieringRequests(isolate);
   }
 
   if (function->HasAttachedOptimizedCode(isolate)) {
-    Deoptimizer::DeoptimizeFunction(*function, LazyDeoptimizeReason::kTesting);
+    Deoptimizer::DeoptimizeFunction(*function, LazyDeoptimizeReason::kTesting,
+                                    function->code(isolate));
   }
 
   return ReadOnlyRoots(isolate).undefined_value();
@@ -258,8 +278,13 @@ RUNTIME_FUNCTION(Runtime_DeoptimizeNow) {
   if (!it.done()) function = direct_handle(it.frame()->function(), isolate);
   CHECK_UNLESS_FUZZING(!function.is_null());
 
+  if (it.frame()->is_optimized()) {
+    Deoptimizer::DeoptimizeFunction(*function, LazyDeoptimizeReason::kTesting,
+                                    it.frame()->LookupCode());
+  }
   if (function->HasAttachedOptimizedCode(isolate)) {
-    Deoptimizer::DeoptimizeFunction(*function, LazyDeoptimizeReason::kTesting);
+    Deoptimizer::DeoptimizeFunction(*function, LazyDeoptimizeReason::kTesting,
+                                    function->code(isolate));
   }
 
   return ReadOnlyRoots(isolate).undefined_value();
@@ -337,8 +362,6 @@ bool CanOptimizeFunction(CodeKind target_kind,
     return false;
   }
 
-  CHECK_UNLESS_FUZZING_RETURN_FALSE(!IsAsmWasmFunction(isolate, *function));
-
   // If we're fuzzing, allow having not marked the function for manual
   // optimization (if the steps below succeed).
   if (!v8_flags.fuzzing) {
@@ -379,8 +402,7 @@ Tagged<Object> OptimizeFunctionOnNextCall(RuntimeArguments& args,
   if (args.length() == 2) {
     DirectHandle<Object> type = args.at(1);
     CHECK_UNLESS_FUZZING(IsString(*type));
-    if (Cast<String>(type)->IsOneByteEqualTo(
-            base::StaticCharVector("concurrent")) &&
+    if (Cast<String>(type)->IsOneByteEqualTo("concurrent") &&
         isolate->concurrent_recompilation_enabled()) {
       concurrency_mode = ConcurrencyMode::kConcurrent;
     }
@@ -440,9 +462,9 @@ RUNTIME_FUNCTION(Runtime_CompileBaseline) {
   DirectHandle<JSFunction> function = Cast<JSFunction>(function_object);
 
   IsCompiledScope is_compiled_scope =
-      function->shared(isolate)->is_compiled_scope(isolate);
+      function->shared()->is_compiled_scope(isolate);
 
-  CHECK_UNLESS_FUZZING(function->shared(isolate)->IsUserJavaScript());
+  CHECK_UNLESS_FUZZING(function->shared()->IsUserJavaScript());
 
   // First compile the bytecode, if we have to.
   CHECK_UNLESS_FUZZING(is_compiled_scope.is_compiled() ||
@@ -584,6 +606,27 @@ RUNTIME_FUNCTION(Runtime_OptimizeFunctionOnNextCall) {
           : CodeKind::TURBOFAN_JS);
 }
 
+RUNTIME_FUNCTION(Runtime_ExhaustInterruptBudget) {
+  HandleScope scope(isolate);
+  CHECK_UNLESS_FUZZING(args.length() == 1);
+  CHECK_UNLESS_FUZZING(IsJSFunction(args[0]));
+  DirectHandle<JSFunction> function = args.at<JSFunction>(0);
+
+  if (!function->has_feedback_vector()) {
+    IsCompiledScope is_compiled_scope;
+    CHECK_UNLESS_FUZZING(
+        EnsureCompiledAndFeedbackVector(isolate, function, &is_compiled_scope));
+  }
+
+  CHECK_UNLESS_FUZZING(function->has_feedback_vector());
+  CHECK_UNLESS_FUZZING(function->shared()->HasBytecodeArray());
+
+  function->SetInterruptBudget(isolate, BudgetModification::kReset);
+  function->raw_feedback_cell()->set_interrupt_budget(0);
+
+  return ReadOnlyRoots(isolate).undefined_value();
+}
+
 RUNTIME_FUNCTION(Runtime_EnsureFeedbackVectorForFunction) {
   HandleScope scope(isolate);
   CHECK_UNLESS_FUZZING(args.length() == 1);
@@ -614,8 +657,6 @@ RUNTIME_FUNCTION(Runtime_PrepareFunctionForOptimization) {
     return ReadOnlyRoots(isolate).undefined_value();
   }
 
-  CHECK_UNLESS_FUZZING(!IsAsmWasmFunction(isolate, *function));
-
   // Hold onto the bytecode array between marking and optimization to ensure
   // it's not flushed.
   ManualOptimizationTable::MarkFunctionForManualOptimization(
@@ -628,13 +669,12 @@ namespace {
 
 void FinalizeOptimization(Isolate* isolate) {
   DCHECK(isolate->concurrent_recompilation_enabled());
-  isolate->optimizing_compile_dispatcher()->WaitUntilCompilationJobsDone();
+  isolate->WaitForConcurrentOptimizationJobs();
   isolate->optimizing_compile_dispatcher()->InstallOptimizedFunctions();
   isolate->optimizing_compile_dispatcher()->set_finalize(true);
 
 #if V8_ENABLE_MAGLEV
   if (isolate->maglev_concurrent_dispatcher()->is_enabled()) {
-    isolate->maglev_concurrent_dispatcher()->AwaitCompileJobs();
     isolate->maglev_concurrent_dispatcher()->FinalizeFinishedJobs();
   }
 #endif  // V8_ENABLE_MAGLEV
@@ -713,10 +753,15 @@ RUNTIME_FUNCTION(Runtime_OptimizeOsr) {
 
   CHECK_UNLESS_FUZZING(!function->shared()->all_optimization_disabled());
 
-  // If we're fuzzing, allow having not marked the function for manual
-  // optimization (if the steps below succeed).
-  if (!v8_flags.fuzzing) {
-    CHECK(CheckMarkedForManualOptimization(isolate, *function));
+  if (!v8_flags.fuzzing &&
+      !ManualOptimizationTable::IsMarkedForManualOptimization(isolate,
+                                                              *function)) {
+    PrintF("Warning: Function ");
+    ShortPrint(*function);
+    PrintF(
+        " might have to be prepared for optimization with "
+        "%%PrepareFunctionForOptimization before  "
+        "%%OptimizeOsr");
   }
 
   if (function->HasAvailableOptimizedCode(isolate) &&
@@ -836,15 +881,29 @@ RUNTIME_FUNCTION(Runtime_BaselineOsr) {
   return ReadOnlyRoots(isolate).undefined_value();
 }
 
+RUNTIME_FUNCTION(Runtime_DisableEagerInlining) {
+  HandleScope scope(isolate);
+  CHECK_UNLESS_FUZZING(args.length() == 1);
+  Handle<Object> function_object = args.at(0);
+  CHECK_UNLESS_FUZZING(IsJSFunction(*function_object));
+  auto function = Cast<JSFunction>(function_object);
+
+  ManualOptimizationTable::MarkFunctionForDisabledEagerInlining(isolate,
+                                                                function);
+  return ReadOnlyRoots(isolate).undefined_value();
+}
+
 RUNTIME_FUNCTION(Runtime_NeverOptimizeFunction) {
   HandleScope scope(isolate);
   CHECK_UNLESS_FUZZING(args.length() == 1);
   Handle<Object> function_object = args.at(0);
-  PtrComprCageBase cage_base(isolate);
-  CHECK_UNLESS_FUZZING(IsJSFunction(*function_object, cage_base));
+  CHECK_UNLESS_FUZZING(IsJSFunction(*function_object));
   auto function = Cast<JSFunction>(function_object);
-  DirectHandle<SharedFunctionInfo> sfi(function->shared(cage_base), isolate);
-  CodeKind code_kind = sfi->abstract_code(isolate)->kind(cage_base);
+  DirectHandle<SharedFunctionInfo> sfi(function->shared(), isolate);
+#if V8_ENABLE_WEBASSEMBLY
+  CHECK_UNLESS_FUZZING(!sfi->HasWasmFunctionData(isolate));
+#endif  // V8_ENABLE_WEBASSEMBLY
+  CodeKind code_kind = sfi->abstract_code(isolate)->kind();
   switch (code_kind) {
     case CodeKind::INTERPRETED_FUNCTION:
       break;
@@ -883,7 +942,8 @@ RUNTIME_FUNCTION(Runtime_GetOptimizationStatus) {
   if (!isolate->use_optimizer()) {
     status |= static_cast<int>(OptimizationStatus::kNeverOptimize);
   }
-  if (v8_flags.deopt_every_n_times) {
+  if (v8_flags.deopt_every_n_times || v8_flags.stress_flush_code ||
+      v8_flags.gc_interval > 0 || v8_flags.random_gc_interval > 0) {
     status |= static_cast<int>(OptimizationStatus::kMaybeDeopted);
   }
   if (v8_flags.optimize_on_next_call_optimizes_to_maglev) {
@@ -999,14 +1059,7 @@ RUNTIME_FUNCTION(Runtime_DisableOptimizationFinalization) {
 }
 
 RUNTIME_FUNCTION(Runtime_WaitForBackgroundOptimization) {
-  if (isolate->concurrent_recompilation_enabled()) {
-    isolate->optimizing_compile_dispatcher()->WaitUntilCompilationJobsDone();
-#if V8_ENABLE_MAGLEV
-    if (isolate->maglev_concurrent_dispatcher()->is_enabled()) {
-      isolate->maglev_concurrent_dispatcher()->AwaitCompileJobs();
-    }
-#endif  // V8_ENABLE_MAGLEV
-  }
+  isolate->WaitForConcurrentOptimizationJobs();
   return ReadOnlyRoots(isolate).undefined_value();
 }
 
@@ -1024,7 +1077,7 @@ RUNTIME_FUNCTION(Runtime_ForceFlush) {
   Handle<Object> function_object = args.at(0);
   CHECK_UNLESS_FUZZING(IsJSFunction(*function_object));
   auto function = Cast<JSFunction>(function_object);
-  Tagged<SharedFunctionInfo> sfi = function->shared(isolate);
+  Tagged<SharedFunctionInfo> sfi = function->shared();
 
   // Don't try to flush functions that cannot be flushed.
   CHECK_UNLESS_FUZZING(sfi->CanDiscardCompiled());
@@ -1034,8 +1087,8 @@ RUNTIME_FUNCTION(Runtime_ForceFlush) {
        frame_it.Advance()) {
     std::vector<Tagged<SharedFunctionInfo>> infos;
     frame_it.frame()->GetFunctions(&infos);
-    for (auto infos_it = infos.rbegin(); infos_it != infos.rend(); ++infos_it) {
-      CHECK_UNLESS_FUZZING(*infos_it != sfi);
+    for (Tagged<SharedFunctionInfo> info : base::Reversed(infos)) {
+      CHECK_UNLESS_FUZZING(info != sfi);
     }
   }
 
@@ -1067,7 +1120,7 @@ void call_as_function(const v8::FunctionCallbackInfo<v8::Value>& info) {
   v8::Isolate* isolate = info.GetIsolate();
   auto context = isolate->GetCurrentContext();
   auto global = context->Global();
-  auto target_function_name = info.Data().As<v8::String>();
+  auto target_function_name = info.DataV2().As<v8::Value>().As<v8::String>();
   v8::Local<v8::Function> target;
   {
     Local<Value> result;
@@ -1100,7 +1153,7 @@ RUNTIME_FUNCTION(Runtime_GetAbstractModuleSource) {
   DisallowGarbageCollection no_gc;
   Tagged<JSFunction> abstract_module_source_function =
       isolate->native_context()->abstract_module_source_function();
-  CHECK(IsJSFunction(*abstract_module_source_function));
+  CHECK(IsJSFunction(abstract_module_source_function));
   return abstract_module_source_function;
 }
 
@@ -1132,7 +1185,7 @@ RUNTIME_FUNCTION(Runtime_ClearFunctionFeedback) {
   function->ClearAllTypeFeedbackInfoForTesting(isolate);
   // Typically tests use this function to start from scratch. Thus, we should
   // also clear tiering requests.
-  function->ResetTieringRequests();
+  function->ResetTieringRequests(isolate);
   return ReadOnlyRoots(isolate).undefined_value();
 }
 
@@ -1150,7 +1203,14 @@ RUNTIME_FUNCTION(Runtime_SetAllocationTimeout) {
   HeapAllocator::SetAllocationGcInterval(interval);
   CONVERT_INT32_ARG_FUZZ_SAFE(timeout, 1);
   isolate->heap()->set_allocation_timeout(timeout);
-#endif
+#else   // !V8_ENABLE_ALLOCATION_TIMEOUT
+  static std::atomic_flag printed_warning = ATOMIC_FLAG_INIT;
+  if (!printed_warning.test_and_set()) {
+    base::OS::PrintError(
+        "Warning: %%SetAllocationTimeout has no effect in this build. Set the "
+        "`v8_enable_test_features` GN arg to enable it.\n");
+  }
+#endif  // !V8_ENABLE_ALLOCATION_TIMEOUT
 #ifdef DEBUG
   if (args.length() == 3) {
     // Enable/disable inline allocation if requested.
@@ -1165,6 +1225,23 @@ RUNTIME_FUNCTION(Runtime_SetAllocationTimeout) {
   return ReadOnlyRoots(isolate).undefined_value();
 }
 
+RUNTIME_FUNCTION(Runtime_SetDispatchTableGCInterval) {
+  SealHandleScope shs(isolate);
+  CHECK_UNLESS_FUZZING(args.length() == 1);
+#ifdef V8_ENABLE_ALLOCATION_TIMEOUT
+  CONVERT_INT32_ARG_FUZZ_SAFE(interval, 0);
+  isolate->heap()->set_dispatch_table_gc_interval(interval);
+#else   // !V8_ENABLE_ALLOCATION_TIMEOUT
+  static std::atomic_flag printed_warning = ATOMIC_FLAG_INIT;
+  if (!printed_warning.test_and_set()) {
+    base::OS::PrintError(
+        "Warning: %%SetDispatchTableGCInterval has no effect in this build. "
+        "Set the `v8_enable_test_features` GN arg to enable it.\n");
+  }
+#endif  // !V8_ENABLE_ALLOCATION_TIMEOUT
+  return ReadOnlyRoots(isolate).undefined_value();
+}
+
 namespace {
 
 int FixedArrayLenFromSize(int size) {
@@ -1174,7 +1251,6 @@ int FixedArrayLenFromSize(int size) {
 
 void FillUpOneNewSpacePage(Isolate* isolate, Heap* heap,
                            SemiSpaceNewSpace* space) {
-  DCHECK(!v8_flags.single_generation);
   heap->FreeMainThreadLinearAllocationAreas();
   PauseAllocationObserversScope pause_observers(heap);
   while (space->GetSpaceRemainingOnCurrentPageForTesting() > 0) {
@@ -1196,6 +1272,12 @@ void FillUpOneNewSpacePage(Isolate* isolate, Heap* heap,
 }  // namespace
 
 RUNTIME_FUNCTION(Runtime_SimulateNewspaceFull) {
+  if (v8_flags.single_generation) {
+    PrintF(
+        "Warning: %%SimulateNewspaceFull does nothing in single-generation "
+        "mode\n");
+    return ReadOnlyRoots(isolate).undefined_value();
+  }
   HandleScope scope(isolate);
   Heap* heap = isolate->heap();
   heap->FreeMainThreadLinearAllocationAreas();
@@ -1243,12 +1325,8 @@ RUNTIME_FUNCTION(Runtime_TakeHeapSnapshot) {
   }
 
   HeapProfiler* heap_profiler = isolate->heap()->heap_profiler();
-  // Since this API is intended for V8 devs, we do not treat globals as roots
-  // here on purpose.
-  v8::HeapProfiler::HeapSnapshotOptions options;
-  options.numerics_mode = v8::HeapProfiler::NumericsMode::kExposeNumericValues;
-  options.snapshot_mode = v8::HeapProfiler::HeapSnapshotMode::kExposeInternals;
-  heap_profiler->TakeSnapshotToFile(options, filename);
+  heap_profiler->TakeSnapshotToFile(
+      HeapProfiler::GetDefaultHeapSnapshotOptionsForTestingUsage(), filename);
   return ReadOnlyRoots(isolate).undefined_value();
 }
 
@@ -1263,7 +1341,7 @@ static void DebugPrintImpl(Tagged<MaybeObject> maybe_object, std::ostream& os) {
     os << "DebugPrint: ";
     if (weak) os << "[weak] ";
     Print(object, os);
-    if (IsHeapObject(object)) {
+    if (IsHeapObject(object) && !IsInaccessible(Cast<HeapObject>(object))) {
       Print(Cast<HeapObject>(object)->map(), os);
     }
 #else
@@ -1298,7 +1376,7 @@ RUNTIME_FUNCTION(Runtime_DebugPrint) {
 
   Tagged<MaybeObject> maybe_object(*args.address_of_arg_at(0));
   DebugPrintImpl(maybe_object, *output_stream);
-  return args[0];
+  return ReadOnlyRoots(isolate).undefined_value();
 }
 
 RUNTIME_FUNCTION(Runtime_DebugPrintGeneric) {
@@ -1312,10 +1390,10 @@ RUNTIME_FUNCTION(Runtime_DebugPrintGeneric) {
 
   CHECK_UNLESS_FUZZING(args.length() == 2 + kNum16BitChunks + 1);
 
-  CHECK(IsSmi(args[1]));
+  CHECK_UNLESS_FUZZING(IsSmi(args[1]));
   DebugPrintValueType value_type =
       static_cast<DebugPrintValueType>(Cast<Smi>(args[1]).value());
-  CHECK(IsSmi(args[6]));
+  CHECK_UNLESS_FUZZING(IsSmi(args[6]));
   int stream_int = Cast<Smi>(args[6]).value();
   FILE* output_stream = stream_int == fileno(stderr) ? stderr : stdout;
 
@@ -1332,10 +1410,10 @@ RUNTIME_FUNCTION(Runtime_DebugPrintGeneric) {
   if (value_type != DebugPrintValueType::kTagged) {
     for (int i = 0; i < kNum16BitChunks; ++i) {
       value <<= 16;
-      CHECK(IsSmi(args[2 + i]));
+      CHECK_UNLESS_FUZZING(IsSmi(args[2 + i]));
       uint32_t chunk = Cast<Smi>(args[2 + i]).value();
       // We encode 16 bit per chunk only!
-      CHECK_EQ(chunk & 0xFFFF0000, 0);
+      CHECK_UNLESS_FUZZING((chunk & 0xFFFF0000) == 0);
       value |= chunk;
     }
   }
@@ -1370,7 +1448,7 @@ RUNTIME_FUNCTION(Runtime_DebugPrintGeneric) {
     }
     case DebugPrintValueType::kTagged: {
       Tagged<Object> tagged = args[5];
-      CHECK(IsHeapObject(tagged));
+      CHECK_UNLESS_FUZZING(IsHeapObject(tagged));
       if (IsString(tagged) && !IsString(args[0])) {
         // We don't have a prefix and just print a string. In this case we don't
         // print the full JS object but just the text.
@@ -1424,10 +1502,10 @@ RUNTIME_FUNCTION(Runtime_DebugPrintWord) {
   uint64_t value = 0;
   for (int i = 0; i < kNum16BitChunks; ++i) {
     value <<= 16;
-    CHECK(IsSmi(args[i]));
+    CHECK_UNLESS_FUZZING(IsSmi(args[i]));
     uint32_t chunk = Cast<Smi>(args[i]).value();
     // We encode 16 bit per chunk only!
-    CHECK_EQ(chunk & 0xFFFF0000, 0);
+    CHECK_UNLESS_FUZZING((chunk & 0xFFFF0000) == 0);
     value |= chunk;
   }
 
@@ -1451,10 +1529,10 @@ RUNTIME_FUNCTION(Runtime_DebugPrintFloat) {
   uint64_t value = 0;
   for (int i = 0; i < kNum16BitChunks; ++i) {
     value <<= 16;
-    CHECK(IsSmi(args[i]));
+    CHECK_UNLESS_FUZZING(IsSmi(args[i]));
     uint32_t chunk = Cast<Smi>(args[i]).value();
     // We encode 16 bit per chunk only!
-    CHECK_EQ(chunk & 0xFFFF0000, 0);
+    CHECK_UNLESS_FUZZING((chunk & 0xFFFF0000) == 0);
     value |= chunk;
   }
 
@@ -1508,6 +1586,12 @@ RUNTIME_FUNCTION(Runtime_DebugTrace) {
   return ReadOnlyRoots(isolate).undefined_value();
 }
 
+RUNTIME_FUNCTION(Runtime_DebugTraceMinimal) {
+  SealHandleScope shs(isolate);
+  isolate->PrintMinimalStack(stdout);
+  return ReadOnlyRoots(isolate).undefined_value();
+}
+
 // This will not allocate (flatten the string), but it may run
 // very slowly for very deeply nested ConsStrings.  For debugging use only.
 RUNTIME_FUNCTION(Runtime_GlobalPrint) {
@@ -1525,6 +1609,7 @@ RUNTIME_FUNCTION(Runtime_GlobalPrint) {
     }
   }
 
+  CHECK_UNLESS_FUZZING(args.length() >= 1);
   if (!IsString(args[0])) {
     return args[0];
   }
@@ -1551,13 +1636,13 @@ RUNTIME_FUNCTION(Runtime_SetForceSlowPath) {
   SealHandleScope shs(isolate);
   CHECK_UNLESS_FUZZING(args.length() == 1);
   Tagged<Object> arg = args[0];
-  if (IsTrue(arg, isolate)) {
+  if (IsTrue(arg)) {
     isolate->set_force_slow_path(true);
   } else {
     // This function is fuzzer exposed and as such we might not always have an
     // input that IsTrue or IsFalse. In these cases we assume that if !IsTrue
     // then it IsFalse when fuzzing.
-    DCHECK(IsFalse(arg, isolate) || v8_flags.fuzzing);
+    DCHECK(IsFalse(arg) || v8_flags.fuzzing);
     isolate->set_force_slow_path(false);
   }
   return ReadOnlyRoots(isolate).undefined_value();
@@ -1604,8 +1689,8 @@ RUNTIME_FUNCTION(Runtime_AbortCSADcheck) {
     std::unique_ptr<char[]> message_str = message->ToCString();
     base::OS::PrintError("abort: CSA_DCHECK failed: %s\n\n", message_str.get());
 
-    isolate->PushStackTraceAndDie(reinterpret_cast<void*>(message->ptr()),
-                                  message_str.get());
+    isolate->PushStackTraceAndDie(message_str.get(),
+                                  reinterpret_cast<void*>(message->ptr()));
   }
   base::OS::Abort();
   UNREACHABLE();
@@ -1651,6 +1736,8 @@ int StackSize(Isolate* isolate) {
   return n;
 }
 
+}  // anonymous namespace
+
 void PrintIndentation(int stack_size) {
   const int max_display = 80;
   if (stack_size <= max_display) {
@@ -1659,8 +1746,6 @@ void PrintIndentation(int stack_size) {
     PrintF("%4d:%*s", stack_size, max_display, "...");
   }
 }
-
-}  // namespace
 
 RUNTIME_FUNCTION(Runtime_TraceEnter) {
   SealHandleScope shs(isolate);
@@ -1749,8 +1834,9 @@ RUNTIME_FUNCTION(Runtime_PretenureAllocationSite) {
   PretenuringHandler* pretenuring_handler = heap->pretenuring_handler();
   Tagged<AllocationMemento> memento = PretenuringHandler::FindAllocationMemento<
       PretenuringHandler::kForRuntime>(heap, object->map(), object);
-  if (memento.is_null())
+  if (memento.is_null()) {
     return ReturnFuzzSafe(ReadOnlyRoots(isolate).false_value(), isolate);
+  }
   Tagged<AllocationSite> site = memento->GetAllocationSite();
   pretenuring_handler->PretenureAllocationSiteOnNextCollection(site);
   return ReturnFuzzSafe(ReadOnlyRoots(isolate).true_value(), isolate);
@@ -1809,6 +1895,25 @@ RUNTIME_FUNCTION(Runtime_RegexpHasNativeCode) {
     }
   }
   return isolate->heap()->ToBoolean(result);
+}
+
+// Returns true iff the regexp cannot match a string starting with |c|,
+// according to the quick-check filters.  Lets tests assert that a filter was
+// actually built, which exec results alone cannot show.
+RUNTIME_FUNCTION(Runtime_RegexpQuickCheckRejects) {
+  SealHandleScope shs(isolate);
+  CHECK_UNLESS_FUZZING(args.length() == 2);
+  CHECK_UNLESS_FUZZING(IsJSRegExp(args[0]));
+  CHECK_UNLESS_FUZZING(IsString(args[1]));
+  auto regexp = args.at<JSRegExp>(0);
+  auto string = args.at<String>(1);
+  CHECK_UNLESS_FUZZING(string->length() == 1);
+  if (!regexp->has_data()) return ReadOnlyRoots(isolate).false_value();
+  DisallowGarbageCollection no_gc;
+  String::FlatContent content = string->GetFlatContent(no_gc);
+  if (!content.IsOneByte()) return ReadOnlyRoots(isolate).false_value();
+  return isolate->heap()->ToBoolean(
+      regexp->data(isolate)->QuickCheckRejects(content.ToOneByteVector(), 0));
 }
 
 RUNTIME_FUNCTION(Runtime_RegexpTypeTag) {
@@ -1968,6 +2073,9 @@ RUNTIME_FUNCTION(Runtime_HeapObjectVerify) {
   DirectHandle<Object> object = args.at(0);
 #ifdef VERIFY_HEAP
   Object::ObjectVerify(*object, isolate);
+  if (IsHeapObject(*object)) {
+    Cast<HeapObject>(*object)->map()->MapVerify(isolate);
+  }
 #else
   CHECK(IsObject(*object));
   if (IsHeapObject(*object)) {
@@ -1992,10 +2100,53 @@ RUNTIME_FUNCTION(Runtime_CompleteInobjectSlackTracking) {
   return ReadOnlyRoots(isolate).undefined_value();
 }
 
+// Called from the %MajorGCForCompilerTesting intrinsic, this function triggers
+// a full (major) GC. Maglev and Turbofan/Turboshaft will recognize that it
+// doesn't have any side effects beyond triggering a GC, and it thus shouldn't
+// interfere too much with most optimizations (except a few like allocation
+// folding). If you need finer control over the GC, use the `gc()` function in
+// combination for --expose-gc, but optimizing compilers will treat that as a
+// generic runtime call with arbitrary side effects, which may impact various
+// optimizations.
+RUNTIME_FUNCTION(Runtime_MajorGCForCompilerTesting) {
+  HandleScope scope(isolate);
+  CHECK_UNLESS_FUZZING(v8_flags.allow_natives_syntax ||
+                       v8_flags.allow_natives_for_differential_fuzzing);
+  CHECK_UNLESS_FUZZING(args.length() == 0);
+
+  isolate->heap()->CollectGarbage(OLD_SPACE, GarbageCollectionReason::kTesting);
+
+  return ReadOnlyRoots(isolate).undefined_value();
+}
+
 RUNTIME_FUNCTION(Runtime_TurbofanStaticAssert) {
   SealHandleScope shs(isolate);
   // Always lowered to StaticAssert node in Turbofan, so we never get here in
   // compiled code.
+  return ReadOnlyRoots(isolate).undefined_value();
+}
+
+RUNTIME_FUNCTION(Runtime_AssertPeeled) {
+  SealHandleScope shs(isolate);
+  // In Turbolev this is lowered to an AssertPeeled node that the loop peeler
+  // removes when it peels the surrounding loop, so we never reach this in
+  // compiled code once peeling fires.
+  return ReadOnlyRoots(isolate).undefined_value();
+}
+
+RUNTIME_FUNCTION(Runtime_AssertNotPeeled) {
+  SealHandleScope shs(isolate);
+  // In Turbolev this is lowered to an AssertPeeled node that fails compilation
+  // if the loop peeler peels the surrounding loop, so we never reach this in
+  // compiled code unless the loop was (correctly) left unpeeled.
+  return ReadOnlyRoots(isolate).undefined_value();
+}
+
+RUNTIME_FUNCTION(Runtime_AssertEscapeAnalysisElided) {
+  SealHandleScope shs(isolate);
+  // Always removed during escape analysis in Turbolev, so we never get here in
+  // compiled code (if it was elided). If it wasn't elided, we crash during
+  // compile. In interpreter, we just return undefined.
   return ReadOnlyRoots(isolate).undefined_value();
 }
 
@@ -2034,7 +2185,7 @@ RUNTIME_FUNCTION(Runtime_EnableCodeLoggingForTesting) {
                              Address entry_point) final {}
     void RegExpCodeCreateEvent(DirectHandle<AbstractCode> code,
                                DirectHandle<String> source,
-                               RegExpFlags flags) final {}
+                               regexp::Flags flags) final {}
     void CodeMoveEvent(Tagged<InstructionStream> from,
                        Tagged<InstructionStream> to) final {}
     void BytecodeMoveEvent(Tagged<BytecodeArray> from,
@@ -2046,8 +2197,8 @@ RUNTIME_FUNCTION(Runtime_EnableCodeLoggingForTesting) {
                              DirectHandle<SharedFunctionInfo> shared) final {}
     void CodeDeoptEvent(DirectHandle<Code> code, DeoptimizeKind kind,
                         Address pc, int fp_to_sp_delta) final {}
-    void CodeDependencyChangeEvent(DirectHandle<Code> code,
-                                   DirectHandle<SharedFunctionInfo> shared,
+    void CodeDependencyChangeEvent(Tagged<Code> code,
+                                   Tagged<SharedFunctionInfo> shared,
                                    const char* reason) final {}
     void WeakCodeClearEvent() final {}
 
@@ -2086,9 +2237,9 @@ RUNTIME_FUNCTION(Runtime_Is64Bit) {
   return isolate->heap()->ToBoolean(kSystemPointerSize == 8);
 }
 
-RUNTIME_FUNCTION(Runtime_BigIntMaxLengthBits) {
+RUNTIME_FUNCTION(Runtime_BigIntMaxBits) {
   HandleScope scope(isolate);
-  return *isolate->factory()->NewNumber(BigInt::kMaxLengthBits);
+  return *isolate->factory()->NewNumber(BigInt::kMaxBits);
 }
 
 RUNTIME_FUNCTION(Runtime_IsSameHeapObject) {
@@ -2165,7 +2316,7 @@ RUNTIME_FUNCTION(Runtime_StringToCString) {
   DirectHandle<JSArrayBuffer> result =
       isolate->factory()
           ->NewJSArrayBufferAndBackingStore(output_length,
-                                            InitializedFlag::kUninitialized)
+                                            InitializedFlag{false})
           .ToHandleChecked();
   memcpy(result->backing_store(), bytes.get(), output_length);
   return *result;
@@ -2183,7 +2334,7 @@ RUNTIME_FUNCTION(Runtime_StringUtf8Value) {
   DirectHandle<JSArrayBuffer> result =
       isolate->factory()
           ->NewJSArrayBufferAndBackingStore(value.length(),
-                                            InitializedFlag::kUninitialized)
+                                            InitializedFlag{false})
           .ToHandleChecked();
   memcpy(result->backing_store(), *value, value.length());
   return *result;
@@ -2195,21 +2346,6 @@ RUNTIME_FUNCTION(Runtime_SharedGC) {
   isolate->heap()->CollectGarbageShared(isolate->main_thread_local_heap(),
                                         GarbageCollectionReason::kTesting);
   return ReadOnlyRoots(isolate).undefined_value();
-}
-
-RUNTIME_FUNCTION(Runtime_AtomicsSynchronizationPrimitiveNumWaitersForTesting) {
-  HandleScope scope(isolate);
-  CHECK_UNLESS_FUZZING(args.length() == 1);
-  CHECK_UNLESS_FUZZING(IsJSSynchronizationPrimitive(*args.at(0)));
-  DirectHandle<JSSynchronizationPrimitive> primitive =
-      args.at<JSSynchronizationPrimitive>(0);
-  return primitive->NumWaitersForTesting(isolate);
-}
-
-RUNTIME_FUNCTION(
-    Runtime_AtomicsSychronizationNumAsyncWaitersInIsolateForTesting) {
-  return Smi::FromInt(
-      static_cast<uint32_t>(isolate->async_waiter_queue_nodes().size()));
 }
 
 RUNTIME_FUNCTION(Runtime_GetWeakCollectionSize) {
@@ -2283,7 +2419,9 @@ RUNTIME_FUNCTION(Runtime_GetFeedback) {
   CHECK_UNLESS_FUZZING(IsJSFunction(*function_object));
   DirectHandle<JSFunction> function = Cast<JSFunction>(function_object);
 
-  CHECK_UNLESS_FUZZING(function->has_feedback_vector());
+  bool has_feedback_vector = function->has_feedback_vector();
+  bool has_bytecode_array = function->shared()->HasBytecodeArray();
+  CHECK_UNLESS_FUZZING(has_feedback_vector || has_bytecode_array);
 
 #ifdef V8_JITLESS
   // No feedback is collected in jitless mode, so tests calling %GetFeedback
@@ -2291,45 +2429,106 @@ RUNTIME_FUNCTION(Runtime_GetFeedback) {
   return ReadOnlyRoots(isolate).undefined_value();
 #else
 #ifdef OBJECT_PRINT
-  DirectHandle<FeedbackVector> feedback_vector =
-      direct_handle(function->feedback_vector(), isolate);
 
-  CHECK_UNLESS_FUZZING(feedback_vector->has_metadata());
-  // Make sure the function stays compiled across the following allocations.
-  IsCompiledScope is_compiled_scope(
-      function->shared()->is_compiled_scope(isolate));
-  USE(is_compiled_scope);
+  struct FeedbackValue {
+    std::string slot_kind_;
+    std::string details_;
+  };
 
-  DirectHandle<FixedArray> result =
-      isolate->factory()->NewFixedArray(feedback_vector->length());
-  int result_ix = 0;
+  std::vector<FeedbackValue> extracted_feedbacks;
 
-  FeedbackMetadataIterator iter(handle(feedback_vector->metadata(), isolate));
-  while (iter.HasNext()) {
-    FeedbackSlot slot = iter.Next();
-    FeedbackSlotKind kind = iter.kind();
+  // 1. collect feedbacks from FeedbackVector
+  if (has_feedback_vector) {
+    DirectHandle<FeedbackVector> feedback_vector =
+        direct_handle(function->feedback_vector(), isolate);
+
+    CHECK_UNLESS_FUZZING(feedback_vector->has_metadata());
+    // Make sure the function stays compiled across the following allocations.
+    IsCompiledScope is_compiled_scope(
+        function->shared()->is_compiled_scope(isolate));
+    USE(is_compiled_scope);
+
+    FeedbackMetadataIterator iter(handle(feedback_vector->metadata(), isolate));
+    while (iter.HasNext()) {
+      FeedbackSlot slot = iter.Next();
+      FeedbackSlotKind kind = iter.kind();
+
+      FeedbackValue feedback_value;
+      {
+        std::ostringstream out;
+        out << kind;
+        feedback_value.slot_kind_ = out.str();
+      }
+
+      FeedbackNexus nexus(isolate, *feedback_vector, slot);
+      {
+        std::ostringstream out;
+        nexus.Print(out);
+        feedback_value.details_ = out.str();
+      }
+
+      extracted_feedbacks.push_back(feedback_value);
+    }
+  }
+
+  // 2. collect embedded feedback in the BytecodeArray
+  if (has_bytecode_array) {
+    Handle<BytecodeArray> bytecode_array =
+        handle(function->shared()->GetBytecodeArray(isolate), isolate);
+
+    interpreter::BytecodeArrayIterator it(bytecode_array);
+    for (; !it.done(); it.Advance()) {
+      auto bytecode = it.current_bytecode();
+      if (!interpreter::Bytecodes::IsEmbeddedFeedbackBytecode(bytecode)) {
+        continue;
+      }
+
+      FeedbackValue feedback_value;
+      std::ostringstream out;
+      if (interpreter::Bytecodes::IsCompareWithEmbeddedFeedback(bytecode)) {
+        out << "CompareOp";
+        feedback_value.slot_kind_ = out.str();
+        out << ":" << it.GetEmbeddedOperationHint<CompareOperationFeedback>();
+        feedback_value.details_ = out.str();
+      } else if (interpreter::Bytecodes::IsBinaryOpWithEmbeddedFeedback(
+                     bytecode)) {
+        out << "BinaryOp";
+        feedback_value.slot_kind_ = out.str();
+        out << ":" << it.GetEmbeddedOperationHint<BinaryOperationFeedback>();
+        feedback_value.details_ = out.str();
+      } else if (interpreter::Bytecodes::IsUnaryOpWithEmbeddedFeedback(
+                     bytecode)) {
+        out << "UnaryOp";
+        feedback_value.slot_kind_ = out.str();
+        out << ":" << it.GetEmbeddedOperationHint<BinaryOperationFeedback>();
+        feedback_value.details_ = out.str();
+      } else {
+        UNREACHABLE();
+      }
+
+      extracted_feedbacks.push_back(feedback_value);
+    }
+  }
+
+  // 3. construct output JSArray
+  int result_size = static_cast<int>(extracted_feedbacks.size());
+  DirectHandle<FixedArray> result = isolate->factory()->NewFixedArray(
+      static_cast<int>(extracted_feedbacks.size()));
+  for (int idx = 0; idx < result_size; idx++) {
+    const auto& feedback_value = extracted_feedbacks[idx];
 
     DirectHandle<FixedArray> sub_result = isolate->factory()->NewFixedArray(2);
-    {
-      std::ostringstream out;
-      out << kind;
-      DirectHandle<String> kind_string =
-          isolate->factory()->NewStringFromAsciiChecked(out.str().c_str());
-      sub_result->set(0, *kind_string);
-    }
-
-    FeedbackNexus nexus(isolate, *feedback_vector, slot);
-    {
-      std::ostringstream out;
-      nexus.Print(out);
-      DirectHandle<String> nexus_string =
-          isolate->factory()->NewStringFromAsciiChecked(out.str().c_str());
-      sub_result->set(1, *nexus_string);
-    }
+    DirectHandle<String> kind_string =
+        isolate->factory()->NewStringFromAsciiChecked(
+            feedback_value.slot_kind_);
+    sub_result->set(0, *kind_string);
+    DirectHandle<String> details_string =
+        isolate->factory()->NewStringFromAsciiChecked(feedback_value.details_);
+    sub_result->set(1, *details_string);
 
     DirectHandle<JSArray> sub_result_array =
         isolate->factory()->NewJSArrayWithElements(sub_result);
-    result->set(result_ix++, *sub_result_array);
+    result->set(idx, *sub_result_array);
   }
 
   return *isolate->factory()->NewJSArrayWithElements(result);
@@ -2341,7 +2540,6 @@ RUNTIME_FUNCTION(Runtime_GetFeedback) {
 
 RUNTIME_FUNCTION(Runtime_ArrayBufferDetachForceWasm) {
   HandleScope scope(isolate);
-  DisallowGarbageCollection no_gc;
   // This isn't exposed to fuzzers so doesn't need to handle invalid arguments.
   DCHECK_LE(args.length(), 2);
   DCHECK(IsJSArrayBuffer(*args.at(0)));
@@ -2353,6 +2551,428 @@ RUNTIME_FUNCTION(Runtime_ArrayBufferDetachForceWasm) {
                                      args.atOrUndefined(isolate, 1)),
                ReadOnlyRoots(isolate).exception());
   return ReadOnlyRoots(isolate).undefined_value();
+}
+
+namespace {
+
+// Parses one or two arguments from Smis into ArgType.
+// Returns false if the arguments were not Smis and true otherwise.
+template <typename ArgType>
+bool ParseArgumentsForTablePrinter(const RuntimeArguments& args,
+                                   Isolate* isolate, ArgType* arg1,
+                                   ArgType* arg2) {
+  if (args.length() > 2) {
+    return false;
+  }
+  if (args.length() == 1) {
+    Tagged<Smi> smi;
+    if (!TryCast(args[0], &smi)) {
+      return false;
+    }
+    *arg1 = static_cast<ArgType>(Smi::ToInt(smi));
+    *arg2 = static_cast<ArgType>(Smi::ToInt(smi) + 1);
+  } else if (args.length() == 2) {
+    Tagged<Smi> smi;
+    if (!TryCast(args[0], &smi)) {
+      return false;
+    }
+    *arg1 = static_cast<ArgType>(Smi::ToInt(smi));
+    if (!TryCast(args[1], &smi)) {
+      return false;
+    }
+    *arg2 = static_cast<ArgType>(Smi::ToInt(smi));
+  }
+  return true;
+}
+
+template <typename EntryFilter>
+void PrintCppHeapPointerTableImpl(Isolate* isolate,
+                                  CppHeapPointerHandle min_handle,
+                                  CppHeapPointerHandle max_handle,
+                                  EntryFilter entry_filter) {
+  PrintF("CppHeapPointerTable:\n");
+#ifdef OBJECT_PRINT
+#ifdef V8_COMPRESS_POINTERS
+  const auto& table = Isolate::Current()->cpp_heap_pointer_table();
+  table.Print(Isolate::Current()->heap()->cpp_heap_pointer_space(), "Old space",
+              min_handle, max_handle, entry_filter);
+#else   // !V8_COMPRESS_POINTERS
+  PrintF("Table not used in this configuration.\n");
+#endif  // !V8_COMPRESS_POINTERS
+#else   // !OBJECT_PRINT
+  PrintF("Object printing not enabled.\n");
+#endif  // !OBJECT_PRINT
+}
+
+template <typename EntryFilter>
+void PrintExternalPointerTableImpl(Isolate* isolate,
+                                   ExternalPointerHandle min_handle,
+                                   ExternalPointerHandle max_handle,
+                                   EntryFilter entry_filter) {
+  PrintF("ExternalPointerTable:\n");
+#ifdef OBJECT_PRINT
+#ifdef V8_COMPRESS_POINTERS
+  const auto& table = Isolate::Current()->external_pointer_table();
+  table.Print(Isolate::Current()->heap()->read_only_external_pointer_space(),
+              "Read-only space", min_handle, max_handle, entry_filter);
+  table.Print(Isolate::Current()->heap()->young_external_pointer_space(),
+              "Young space", min_handle, max_handle, entry_filter);
+  table.Print(Isolate::Current()->heap()->old_external_pointer_space(),
+              "Old space", min_handle, max_handle, entry_filter);
+#else   // !V8_COMPRESS_POINTERS
+  PrintF("Table not used in this configuration.\n");
+#endif  // !V8_COMPRESS_POINTERS
+#else   // !OBJECT_PRINT
+  PrintF("Object printing not enabled.\n");
+#endif  // !OBJECT_PRINT
+}
+
+}  // namespace
+
+RUNTIME_FUNCTION(Runtime_DebugPrintCppHeapPointerTable) {
+  using HandleType = CppHeapPointerHandle;
+  HandleType min_handle = std::numeric_limits<HandleType>::min();
+  HandleType max_handle = std::numeric_limits<HandleType>::max();
+  if (!ParseArgumentsForTablePrinter(args, isolate, &min_handle, &max_handle)) {
+    return ReadOnlyRoots(isolate).undefined_value();
+  }
+  PrintCppHeapPointerTableImpl(isolate, min_handle, max_handle,
+                               [](CppHeapPointerTag) { return true; });
+  return ReadOnlyRoots(isolate).undefined_value();
+}
+
+RUNTIME_FUNCTION(Runtime_DebugPrintCppHeapPointerTableFilterTag) {
+  using HandleType = CppHeapPointerHandle;
+  const HandleType min_handle = std::numeric_limits<HandleType>::min();
+  const HandleType max_handle = std::numeric_limits<HandleType>::max();
+  CppHeapPointerTag min_tag = CppHeapPointerTag::kFirstTag;
+  CppHeapPointerTag max_tag = CppHeapPointerTag::kLastTag;
+  if (!ParseArgumentsForTablePrinter(args, isolate, &min_tag, &max_tag)) {
+    return ReadOnlyRoots(isolate).undefined_value();
+  }
+  PrintCppHeapPointerTableImpl(isolate, min_handle, max_handle,
+                               [min_tag, max_tag](CppHeapPointerTag tag) {
+                                 return tag >= min_tag && tag < max_tag;
+                               });
+  return ReadOnlyRoots(isolate).undefined_value();
+}
+
+RUNTIME_FUNCTION(Runtime_DebugPrintExternalPointerTable) {
+  using HandleType = ExternalPointerHandle;
+  HandleType min_handle = std::numeric_limits<HandleType>::min();
+  HandleType max_handle = std::numeric_limits<HandleType>::max();
+  if (!ParseArgumentsForTablePrinter(args, isolate, &min_handle, &max_handle)) {
+    return ReadOnlyRoots(isolate).undefined_value();
+  }
+  PrintExternalPointerTableImpl(isolate, min_handle, max_handle,
+                                [](ExternalPointerTag) { return true; });
+  return ReadOnlyRoots(isolate).undefined_value();
+}
+
+RUNTIME_FUNCTION(Runtime_DebugPrintExternalPointerTableFilterTag) {
+  using HandleType = ExternalPointerHandle;
+  const HandleType min_handle = std::numeric_limits<HandleType>::min();
+  const HandleType max_handle = std::numeric_limits<HandleType>::max();
+  ExternalPointerTag min_tag = ExternalPointerTag::kFirstExternalPointerTag;
+  ExternalPointerTag max_tag = ExternalPointerTag::kLastExternalPointerTag;
+  if (!ParseArgumentsForTablePrinter(args, isolate, &min_tag, &max_tag)) {
+    return ReadOnlyRoots(isolate).undefined_value();
+  }
+  PrintExternalPointerTableImpl(isolate, min_handle, max_handle,
+                                [min_tag, max_tag](ExternalPointerTag tag) {
+                                  return tag >= min_tag && tag < max_tag;
+                                });
+  return ReadOnlyRoots(isolate).undefined_value();
+}
+
+RUNTIME_FUNCTION(Runtime_GetHoleNaNUpper) {
+  HandleScope scope(isolate);
+  CHECK_UNLESS_FUZZING(args.length() == 0);
+  return *isolate->factory()->NewNumberFromUint(kHoleNanUpper32);
+}
+
+RUNTIME_FUNCTION(Runtime_GetHoleNaNLower) {
+  HandleScope scope(isolate);
+  CHECK_UNLESS_FUZZING(args.length() == 0);
+  return *isolate->factory()->NewNumberFromUint(kHoleNanLower32);
+}
+
+RUNTIME_FUNCTION(Runtime_GetHoleNaN) {
+  HandleScope scope(isolate);
+  CHECK_UNLESS_FUZZING(args.length() == 0);
+  return *isolate->factory()->NewHeapNumberFromBits(kHoleNanInt64);
+}
+
+RUNTIME_FUNCTION(Runtime_GetUndefinedNaN) {
+  HandleScope scope(isolate);
+  CHECK_UNLESS_FUZZING(args.length() == 0);
+#if V8_ENABLE_UNDEFINED_DOUBLE
+  return *isolate->factory()->NewHeapNumberFromBits(kUndefinedNanInt64);
+#else
+  CHECK_UNLESS_FUZZING(false && "undefined NaNs are disabled via build flag");
+  return ReadOnlyRoots(isolate).undefined_value();
+#endif
+}
+
+RUNTIME_FUNCTION(Runtime_GetBytecode) {
+  HandleScope scope(isolate);
+  CHECK_UNLESS_FUZZING(args.length() == 1);
+  CHECK_UNLESS_FUZZING(IsJSFunction(args[0]));
+  DirectHandle<JSFunction> function = args.at<JSFunction>(0);
+
+  DirectHandle<SharedFunctionInfo> shared(function->shared(), isolate);
+  if (!shared->HasBytecodeArray()) {
+    return ReadOnlyRoots(isolate).undefined_value();
+  }
+
+  DirectHandle<BytecodeArray> bytecode_array(shared->GetBytecodeArray(isolate),
+                                             isolate);
+
+  if (v8_flags.print_bytecode) {
+    PrintF("%%GetBytecode:\n");
+    StdoutStream os;
+    bytecode_array->Disassemble(os);
+    os << std::flush;
+  }
+
+  int length = bytecode_array->length();
+  Handle<JSArrayBuffer> bytecode_buffer =
+      isolate->factory()
+          ->NewJSArrayBufferAndBackingStore(length, InitializedFlag{false})
+          .ToHandleChecked();
+  memcpy(
+      bytecode_buffer->backing_store(),
+      reinterpret_cast<const void*>(bytecode_array->GetFirstBytecodeAddress()),
+      length);
+
+  DirectHandle<TrustedFixedArray> constant_pool(bytecode_array->constant_pool(),
+                                                isolate);
+  uint32_t cp_length = constant_pool->ulength().value();
+  Handle<JSArray> constant_pool_array =
+      isolate->factory()->NewJSArray(cp_length);
+  for (uint32_t i = 0; i < cp_length; ++i) {
+    Handle<Object> value(constant_pool->get(i), isolate);
+    RETURN_FAILURE_ON_EXCEPTION(
+        isolate, Object::SetElement(isolate, constant_pool_array, i, value,
+                                    ShouldThrow::kThrowOnError));
+  }
+
+  DirectHandle<TrustedByteArray> handler_table(bytecode_array->handler_table(),
+                                               isolate);
+  size_t ht_length = static_cast<size_t>(handler_table->ulength().value());
+  Handle<JSArrayBuffer> handler_table_buffer =
+      isolate->factory()
+          ->NewJSArrayBufferAndBackingStore(ht_length, InitializedFlag{false})
+          .ToHandleChecked();
+  memcpy(handler_table_buffer->backing_store(), handler_table->begin(),
+         ht_length);
+
+  Handle<JSObject> result =
+      isolate->factory()->NewJSObject(isolate->object_function());
+
+  JSObject::AddProperty(isolate, result, "bytecode", bytecode_buffer,
+                        PropertyAttributes::NONE);
+  JSObject::AddProperty(isolate, result, "constant_pool", constant_pool_array,
+                        PropertyAttributes::NONE);
+  JSObject::AddProperty(isolate, result, "handler_table", handler_table_buffer,
+                        PropertyAttributes::NONE);
+
+  JSObject::AddProperty(
+      isolate, result, "frame_size",
+      isolate->factory()->NewNumberFromInt(bytecode_array->frame_size()),
+      PropertyAttributes::NONE);
+  JSObject::AddProperty(
+      isolate, result, "parameter_count",
+      isolate->factory()->NewNumberFromInt(bytecode_array->parameter_count()),
+      PropertyAttributes::NONE);
+  JSObject::AddProperty(
+      isolate, result, "max_arguments",
+      isolate->factory()->NewNumberFromInt(bytecode_array->max_arguments()),
+      PropertyAttributes::NONE);
+  JSObject::AddProperty(
+      isolate, result, "incoming_new_target_or_generator_register",
+      isolate->factory()->NewNumberFromInt(
+          bytecode_array->incoming_new_target_or_generator_register().index()),
+      PropertyAttributes::NONE);
+
+  return *result;
+}
+
+RUNTIME_FUNCTION(Runtime_InstallBytecode) {
+  HandleScope scope(isolate);
+  CHECK_UNLESS_FUZZING(args.length() == 2);
+  CHECK_UNLESS_FUZZING(IsJSFunction(args[0]));
+  CHECK_UNLESS_FUZZING(IsJSObject(args[1]));
+
+  DirectHandle<JSFunction> function = args.at<JSFunction>(0);
+  Handle<JSObject> input = args.at<JSObject>(1);
+
+  auto GetIntProperty = [&](const char* name) -> Maybe<int32_t> {
+    Handle<Object> val;
+    ASSIGN_RETURN_ON_EXCEPTION_VALUE(
+        isolate, val, JSReceiver::GetProperty(isolate, input, name),
+        Nothing<int32_t>());
+    Handle<Object> result_obj;
+    ASSIGN_RETURN_ON_EXCEPTION_VALUE(
+        isolate, result_obj, Object::ToInt32(isolate, val), Nothing<int32_t>());
+    int32_t result;
+    CHECK(Object::ToInt32(*result_obj, &result));
+    return Just(result);
+  };
+
+  Handle<Object> bytecode_obj;
+  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
+      isolate, bytecode_obj,
+      JSReceiver::GetProperty(isolate, input, "bytecode"));
+  CHECK_UNLESS_FUZZING(IsJSArrayBuffer(*bytecode_obj));
+  auto bytecode_buffer = Cast<JSArrayBuffer>(bytecode_obj);
+
+  Handle<Object> cp_obj;
+  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
+      isolate, cp_obj,
+      JSReceiver::GetProperty(isolate, input, "constant_pool"));
+  CHECK_UNLESS_FUZZING(IsJSArray(*cp_obj));
+  auto cp_array = Cast<JSArray>(cp_obj);
+  uint32_t cp_length = Smi::ToUInt(cp_array->length());
+  DirectHandle<TrustedFixedArray> constant_pool =
+      isolate->factory()->NewTrustedFixedArray(cp_length);
+  for (uint32_t i = 0; i < cp_length; ++i) {
+    Handle<Object> val;
+    ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
+        isolate, val, JSReceiver::GetElement(isolate, cp_array, i));
+    constant_pool->set(i, *val);
+  }
+
+  Handle<Object> ht_obj;
+  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
+      isolate, ht_obj,
+      JSReceiver::GetProperty(isolate, input, "handler_table"));
+  CHECK_UNLESS_FUZZING(IsJSArrayBuffer(*ht_obj));
+  auto ht_buffer = Cast<JSArrayBuffer>(ht_obj);
+  uint32_t ht_length = static_cast<uint32_t>(ht_buffer->byte_length());
+  uint8_t* ht_data = static_cast<uint8_t*>(ht_buffer->backing_store());
+  DirectHandle<TrustedByteArray> handler_table =
+      isolate->factory()->NewTrustedByteArray(ht_length);
+  memcpy(handler_table->begin(), ht_data, ht_length);
+
+  int frame_size;
+  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(isolate, frame_size,
+                                     GetIntProperty("frame_size"));
+
+  int parameter_count;
+  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(isolate, parameter_count,
+                                     GetIntProperty("parameter_count"));
+
+  int max_arguments;
+  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(isolate, max_arguments,
+                                     GetIntProperty("max_arguments"));
+
+  int incoming_reg_index;
+  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
+      isolate, incoming_reg_index,
+      GetIntProperty("incoming_new_target_or_generator_register"));
+
+  int length = static_cast<int>(bytecode_buffer->byte_length());
+  const uint8_t* raw_bytecodes =
+      static_cast<uint8_t*>(bytecode_buffer->backing_store());
+  Handle<BytecodeArray> new_bytecode = isolate->factory()->NewBytecodeArray(
+      length, raw_bytecodes, frame_size, parameter_count, max_arguments,
+      constant_pool, handler_table);
+
+  new_bytecode->set_incoming_new_target_or_generator_register(
+      interpreter::Register(incoming_reg_index));
+
+  Zone zone(isolate->allocator(), "Runtime_InstallBytecode");
+  BytecodeVerifier::Verify(isolate, new_bytecode, &zone);
+
+  if (v8_flags.print_bytecode) {
+    PrintF("%%InstallBytecode:\n");
+    StdoutStream os;
+    new_bytecode->Disassemble(os);
+    os << std::flush;
+  }
+
+  DirectHandle<SharedFunctionInfo> shared(function->shared(), isolate);
+  if (shared->is_compiled()) {
+    SharedFunctionInfo::DiscardCompiled(isolate, shared);
+  }
+  shared->set_bytecode_array(*new_bytecode);
+
+  if (function->HasAttachedOptimizedCode(isolate)) {
+    Deoptimizer::DeoptimizeFunction(*function, LazyDeoptimizeReason::kTesting,
+                                    function->code(isolate));
+  }
+  function->UpdateCode(isolate,
+                       *BUILTIN_CODE(isolate, InterpreterEntryTrampoline));
+
+  return ReadOnlyRoots(isolate).undefined_value();
+}
+
+RUNTIME_FUNCTION(Runtime_AllocateHeapNumberWithValue) {
+  HandleScope scope(isolate);
+  CHECK_UNLESS_FUZZING(args.length() == 1);
+  MaybeHandle<Number> result =
+      Object::ToNumber(isolate, handle(args[0], isolate));
+  DirectHandle<Number> result_handle;
+  if (!result.ToHandle(&result_handle)) {
+    return ReadOnlyRoots(isolate).exception();
+  }
+  // Force HeapNumber, even if the value is representable as a Smi.
+  if (IsSmi(*result_handle)) {
+    return *isolate->factory()->NewHeapNumber(i::Smi::ToInt(*result_handle));
+  }
+  return *result_handle;
+}
+
+// Blocks the background compiler (or other background tasks) at the specified
+// synchronization point. The task will remain blocked until %Resume is called.
+// This is primarily used for deterministically testing race conditions.
+RUNTIME_FUNCTION(Runtime_BlockAt) {
+  HandleScope scope(isolate);
+  CHECK_UNLESS_FUZZING(v8_flags.allow_natives_syntax ||
+                       v8_flags.allow_natives_for_differential_fuzzing);
+  DCHECK_EQ(2, args.length());
+  CHECK_UNLESS_FUZZING(IsString(args[0]));
+  CHECK_UNLESS_FUZZING(IsSmi(args[1]));
+  DirectHandle<String> phase_name = args.at<String>(0);
+  base::TimeDelta timeout =
+      base::TimeDelta::FromMilliseconds(args.smi_value_at(1));
+  SynchronizationPointSupport::Get()->RequestBlockAt(phase_name->ToStdString(),
+                                                     timeout);
+  return ReadOnlyRoots(isolate).undefined_value();
+}
+
+// Resumes a background compiler (or other background task) that was previously
+// blocked by %BlockAt at the specified synchronization point.
+RUNTIME_FUNCTION(Runtime_Resume) {
+  HandleScope scope(isolate);
+  CHECK_UNLESS_FUZZING(v8_flags.allow_natives_syntax ||
+                       v8_flags.allow_natives_for_differential_fuzzing);
+  DCHECK_EQ(1, args.length());
+  CHECK_UNLESS_FUZZING(IsString(args[0]));
+  DirectHandle<String> phase_name = args.at<String>(0);
+  bool success =
+      SynchronizationPointSupport::Get()->Resume(phase_name->ToStdString());
+  return isolate->heap()->ToBoolean(success);
+}
+
+// Waits until the given synchronization point is reached. Throws an exception
+// if the point is not armed or if a timeout is reached. The timeout is
+// provided in milliseconds.
+RUNTIME_FUNCTION(Runtime_WaitUntilBlocked) {
+  HandleScope scope(isolate);
+  CHECK_UNLESS_FUZZING(v8_flags.allow_natives_syntax ||
+                       v8_flags.allow_natives_for_differential_fuzzing);
+  DCHECK_EQ(2, args.length());
+  CHECK_UNLESS_FUZZING(IsString(args[0]));
+  CHECK_UNLESS_FUZZING(IsSmi(args[1]));
+  DirectHandle<String> phase_name = args.at<String>(0);
+  base::TimeDelta timeout =
+      base::TimeDelta::FromMilliseconds(args.smi_value_at(1));
+
+  bool success = SynchronizationPointSupport::Get()->WaitUntilBlocked(
+      phase_name->ToStdString(), timeout);
+  return isolate->heap()->ToBoolean(success);
 }
 
 }  // namespace internal

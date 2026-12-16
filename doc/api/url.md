@@ -755,6 +755,8 @@ console.log(myPattern.test('https://nodejs.org/docs/latest/api/dns.html'));
 // Prints: true
 ```
 
+To find which of several patterns matches a URL, see [`URLPatternList`][].
+
 #### `new URLPattern()`
 
 Instantiate a new empty `URLPattern` object.
@@ -830,6 +832,7 @@ console.log(myPattern.exec('https://nodejs.org/docs/latest/api/dns.html'));
 
 * `input` {string | Object} A URL or URL parts
 * `baseURL` {string | undefined} A base URL string
+* Returns {boolean}
 
 Input can be a string or an object providing the individual URL parts. The
 object members can be any of `protocol`, `username`, `password`, `hostname`,
@@ -843,6 +846,175 @@ Returns a boolean indicating if the input matches the current pattern.
 const myPattern = new URLPattern('https://nodejs.org/docs/latest/api/*.html');
 console.log(myPattern.test('https://nodejs.org/docs/latest/api/dns.html'));
 // Prints: true
+```
+
+### Class: `URLPatternList`
+
+<!-- YAML
+added: v27.0.0-alpha.0.3.0
+-->
+
+> Stability: 1.0 - Early development
+
+A `URLPatternList` matches a URL against an ordered list of {URLPattern}
+objects and reports the first pattern that matches. `URLPatternList` is
+not a standard API, and it is not yet clear whether it will become one.
+It implements the interface proposed in [whatwg/urlpattern#166][].
+
+The result is the same as calling [`urlPattern.exec()`][] on each pattern in
+list order and keeping the first result that is not `null`. A `URLPatternList`
+processes the input once per call instead of once per pattern, and uses an
+index of the patterns' pathnames to skip patterns that cannot match.
+
+```mjs
+import { URLPattern, URLPatternList } from 'node:url';
+
+const patterns = [
+  new URLPattern('https://example.com/'),
+  new URLPattern('https://example.com/about'),
+  new URLPattern('https://example.com/blog/:slug'),
+];
+const list = new URLPatternList(patterns);
+
+const result = list.exec('https://example.com/blog/hello');
+console.log(patterns.indexOf(result.pattern));
+// Prints: 2
+console.log(result.pathname.groups.slug);
+// Prints: hello
+
+console.log(list.test('https://example.com/contact'));
+// Prints: false
+```
+
+```cjs
+const { URLPattern, URLPatternList } = require('node:url');
+
+const patterns = [
+  new URLPattern('https://example.com/'),
+  new URLPattern('https://example.com/about'),
+  new URLPattern('https://example.com/blog/:slug'),
+];
+const list = new URLPatternList(patterns);
+
+const result = list.exec('https://example.com/blog/hello');
+console.log(patterns.indexOf(result.pattern));
+// Prints: 2
+console.log(result.pathname.groups.slug);
+// Prints: hello
+
+console.log(list.test('https://example.com/contact'));
+// Prints: false
+```
+
+To attach data such as a route handler to each pattern, keep it in a {Map}
+keyed by the `URLPattern` and look it up with `result.pattern`.
+
+#### `new URLPatternList(patterns)`
+
+* `patterns` {Iterable} The {URLPattern} objects to match against, in the order
+  in which they are matched.
+
+Creates a `URLPatternList` from the values of `patterns`, in iteration order.
+Later changes to `patterns` do not affect the list.
+
+The values must be `URLPattern` objects. Pattern strings, `URLPatternInit`
+objects, and options such as `ignoreCase` are not accepted; pass them to the
+{URLPattern} constructor instead. Each pattern keeps its own options, so a list
+can mix case-sensitive and case-insensitive patterns.
+
+A `TypeError` is thrown if `patterns` is not iterable, if one of its values is
+not a `URLPattern`, if it contains the same `URLPattern` object more than once,
+or if it is empty.
+
+#### `urlPatternList.exec([input[, baseURL]])`
+
+* `input` {string|Object} A URL string, or an object with the URL components
+  to match, as accepted by [`urlPattern.exec()`][]. **Default:** `{}`.
+* `baseURL` {string} A base URL string used to resolve `input` when it is a
+  relative URL string.
+* Returns: {Object|null}
+
+Matches `input` against the patterns in list order. Returns `null` if no pattern
+matches, which includes the case where `input` or `baseURL` is not a valid URL.
+Otherwise, returns the result of [`urlPattern.exec()`][] for the first pattern
+that matches, with an additional `pattern` property set to that `URLPattern`.
+
+A `TypeError` is thrown if `baseURL` is passed and `input` is not a string.
+
+The first pattern that matches wins, even if a later pattern is more specific:
+
+```mjs
+import { URLPattern, URLPatternList } from 'node:url';
+
+const me = new URLPattern({ pathname: '/users/me' });
+const user = new URLPattern({ pathname: '/users/:id' });
+
+console.log(new URLPatternList([user, me]).exec({ pathname: '/users/me' })
+  .pattern === user);
+// Prints: true
+console.log(new URLPatternList([me, user]).exec({ pathname: '/users/me' })
+  .pattern === me);
+// Prints: true
+```
+
+```cjs
+const { URLPattern, URLPatternList } = require('node:url');
+
+const me = new URLPattern({ pathname: '/users/me' });
+const user = new URLPattern({ pathname: '/users/:id' });
+
+console.log(new URLPatternList([user, me]).exec({ pathname: '/users/me' })
+  .pattern === user);
+// Prints: true
+console.log(new URLPatternList([me, user]).exec({ pathname: '/users/me' })
+  .pattern === me);
+// Prints: true
+```
+
+#### `urlPatternList.test([input[, baseURL]])`
+
+* `input` {string|Object} A URL string, or an object with the URL components
+  to match, as accepted by [`urlPattern.test()`][]. **Default:** `{}`.
+* `baseURL` {string} A base URL string used to resolve `input` when it is a
+  relative URL string.
+* Returns: {boolean}
+
+Returns `true` if any pattern in the list matches `input`, and `false`
+otherwise, which includes the case where `input` or `baseURL` is not a valid
+URL.
+
+A `TypeError` is thrown if `baseURL` is passed and `input` is not a string.
+
+```mjs
+import { URLPattern, URLPatternList } from 'node:url';
+
+const list = new URLPatternList([
+  new URLPattern({ pathname: '/about' }),
+  new URLPattern({ pathname: '/blog/:slug' }),
+]);
+
+console.log(list.test('https://example.com/blog/hello'));
+// Prints: true
+console.log(list.test('/about', 'https://example.com'));
+// Prints: true
+console.log(list.test({ pathname: '/contact' }));
+// Prints: false
+```
+
+```cjs
+const { URLPattern, URLPatternList } = require('node:url');
+
+const list = new URLPatternList([
+  new URLPattern({ pathname: '/about' }),
+  new URLPattern({ pathname: '/blog/:slug' }),
+]);
+
+console.log(list.test('https://example.com/blog/hello'));
+// Prints: true
+console.log(list.test('/about', 'https://example.com'));
+// Prints: true
+console.log(list.test({ pathname: '/contact' }));
+// Prints: false
 ```
 
 ### Class: `URLSearchParams`
@@ -1516,6 +1688,12 @@ added:
   - v15.7.0
   - v14.18.0
 changes:
+  - version: v27.0.0-alpha.0.2.0
+    pr-url: https://github.com/nodejs/node/pull/67454
+    description: The own enumerable properties of the `url` argument are now
+                 only carried over when `url` is a WHATWG `URL` instance created
+                 by this realm's `URL` constructor, rather than for any
+                 duck-typed object.
   - version:
     - v19.9.0
     - v18.17.0
@@ -1543,6 +1721,14 @@ changes:
 
 This utility function converts a URL object into an ordinary options object as
 expected by the [`http.request()`][] and [`https.request()`][] APIs.
+
+If `url` is a WHATWG `URL` instance created by this realm's `URL` constructor,
+the returned object will also contain all of its own enumerable properties. This
+allows a `URL` object to be extended with additional request options (for
+example `url.headers = { 'X-Foo': 'bar' }`). Objects that merely share the
+shape of a `URL` (as accepted by the duck-typed `isURL()` check used by
+`http.request()`) are **not** treated this way, so they cannot smuggle
+connection/transport options such as `socketPath` into the request.
 
 ```mjs
 import { urlToHttpOptions } from 'node:url';
@@ -1739,9 +1925,9 @@ changes:
                  times.
 -->
 
-* `urlObject` {Object|string} A URL object (as returned by `url.parse()` or
-  constructed otherwise). If a string, it is converted to an object by passing
-  it to `url.parse()`.
+* `urlObject` {Object} A URL object (as returned by `url.parse()` or
+  constructed otherwise).
+* Returns: {string}
 
 The `url.format()` method returns a formatted URL string derived from
 `urlObject`.
@@ -1820,6 +2006,49 @@ An automated migration is available ([source](https://github.com/nodejs/userland
 
 ```bash
 npx codemod@latest @nodejs/node-url-to-whatwg-url
+```
+
+### `url.format(urlString)`
+
+<!-- YAML
+added: v0.1.25
+changes:
+  - version:
+      - v24.0.0
+    pr-url: https://github.com/nodejs/node/pull/55017
+    description: Application deprecation.
+-->
+
+> Stability: 0 - Deprecated: Use the WHATWG URL API instead.
+
+* `urlString` {string} A string that will be passed to `url.parse()` and then
+  formatted.
+* Returns: {string}
+
+`url.format(urlString)` is shorthand for `url.format(url.parse(urlString))`.
+
+Because it invokes the deprecated [`url.parse()`][] internally, passing a string argument
+to `url.format()` is itself deprecated.
+
+Canonicalizing a URL string can be performed using the WHATWG URL API, by
+constructing a new URL object and calling [`url.toString()`][].
+
+```mjs
+import { URL } from 'node:url';
+
+const unformatted = 'http://[fe80:0:0:0:0:0:0:1]:/a/b?a=b#abc';
+const formatted = new URL(unformatted).toString();
+
+console.log(formatted); // Prints: http://[fe80::1]/a/b?a=b#abc
+```
+
+```cjs
+const { URL } = require('node:url');
+
+const unformatted = 'http://[fe80:0:0:0:0:0:0:1]:/a/b?a=b#abc';
+const formatted = new URL(unformatted).toString();
+
+console.log(formatted); // Prints: http://[fe80::1]/a/b?a=b#abc
 ```
 
 ### `url.parse(urlString[, parseQueryString[, slashesDenoteHost]])`
@@ -1916,6 +2145,10 @@ npx codemod@latest @nodejs/node-url-to-whatwg-url
 added: v0.1.25
 changes:
   - version:
+      - v24.0.0
+    pr-url: https://github.com/nodejs/node/pull/55017
+    description: Deprecated again through DEP0169.
+  - version:
       - v15.13.0
       - v14.17.0
     pr-url: https://github.com/nodejs/node/pull/37784
@@ -1938,6 +2171,8 @@ changes:
                  contains a hostname.
 -->
 
+> Stability: 0 - Deprecated: Use the WHATWG URL API instead.
+
 * `from` {string} The base URL to use if `to` is a relative URL.
 * `to` {string} The target URL to resolve.
 
@@ -1950,6 +2185,8 @@ url.resolve('/one/two/three', 'four');         // '/one/two/four'
 url.resolve('http://example.com/', '/one');    // 'http://example.com/one'
 url.resolve('http://example.com/one', '/two'); // 'http://example.com/two'
 ```
+
+Because it invokes the deprecated [`url.parse()`][] internally, `url.resolve()` is itself deprecated.
 
 To achieve the same result using the WHATWG URL API:
 
@@ -2037,6 +2274,7 @@ console.log(myURL.origin);
 [`Error`]: errors.md#class-error
 [`JSON.stringify()`]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/stringify
 [`TypeError`]: errors.md#class-typeerror
+[`URLPatternList`]: #class-urlpatternlist
 [`URLSearchParams`]: #class-urlsearchparams
 [`array.toString()`]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/toString
 [`http.request()`]: http.md#httprequestoptions-callback
@@ -2052,6 +2290,8 @@ console.log(myURL.origin);
 [`url.search`]: #urlsearch
 [`url.toJSON()`]: #urltojson
 [`url.toString()`]: #urltostring
+[`urlPattern.exec()`]: #urlpatternexecinput-baseurl
+[`urlPattern.test()`]: #urlpatterntestinput-baseurl
 [`urlSearchParams.entries()`]: #urlsearchparamsentries
 [`urlSearchParamsSymbol.iterator()`]: #urlsearchparamssymboliterator
 [converted to a string]: https://tc39.es/ecma262/#sec-tostring
@@ -2060,3 +2300,4 @@ console.log(myURL.origin);
 [legacy `urlObject`]: #legacy-urlobject
 [percent-encoded]: #percent-encoding-in-urls
 [stable sorting algorithm]: https://en.wikipedia.org/wiki/Sorting_algorithm#Stability
+[whatwg/urlpattern#166]: https://github.com/whatwg/urlpattern/pull/166

@@ -8,6 +8,7 @@
 #include "node_metadata.h"
 #include "node_process-inl.h"
 #include "path.h"
+#include "simdutf.h"
 #include "util-inl.h"
 #include "v8-fast-api-calls.h"
 #include "v8-local-handle.h"
@@ -22,7 +23,6 @@ namespace url {
 
 using v8::CFunction;
 using v8::Context;
-using v8::FastApiCallbackOptions;
 using v8::FunctionCallbackInfo;
 using v8::HandleScope;
 using v8::Isolate;
@@ -33,6 +33,42 @@ using v8::SnapshotCreator;
 using v8::String;
 using v8::Value;
 
+namespace {
+
+// Parse a V8 string as a URL. One-byte ASCII inputs are parsed in place
+// without allocating a UTF-8 copy. When `reuse_input` is non-null it is set
+// if the serialized href is identical to that ASCII input so the caller can
+// return the original V8 string. Omit it when the caller will not reuse the
+// input, to skip the O(n) href comparison. Non-ASCII inputs are never reused:
+// UTF-8 conversion may replace unpaired surrogates, so the original string
+// may not match href.
+ada::result<ada::url_aggregator> ParseUrlFromV8String(
+    Isolate* isolate,
+    Local<String> input,
+    const ada::url_aggregator* base_url,
+    bool* reuse_input = nullptr) {
+  {
+    String::ValueView view(isolate, input);
+    if (view.is_one_byte()) {
+      const char* data = reinterpret_cast<const char*>(view.data8());
+      const size_t length = static_cast<size_t>(view.length());
+      if (simdutf::validate_ascii(data, length)) [[likely]] {
+        const std::string_view input_view(data, length);
+        auto out = ada::parse<ada::url_aggregator>(input_view, base_url);
+        if (reuse_input != nullptr) {
+          *reuse_input = out.has_value() && out->get_href() == input_view;
+        }
+        return out;
+      }
+    }
+  }
+  if (reuse_input != nullptr) *reuse_input = false;
+  Utf8Value utf8(isolate, input);
+  return ada::parse<ada::url_aggregator>(utf8.ToStringView(), base_url);
+}
+
+}  // namespace
+
 void BindingData::MemoryInfo(MemoryTracker* tracker) const {
   tracker->TrackField("url_components_buffer", url_components_buffer_);
 }
@@ -41,9 +77,10 @@ BindingData::BindingData(Realm* realm, Local<Object> object)
     : SnapshotableObject(realm, object, type_int),
       url_components_buffer_(realm->isolate(), kURLComponentsLength) {
   object
-      ->Set(realm->context(),
-            FIXED_ONE_BYTE_STRING(realm->isolate(), "urlComponents"),
-            url_components_buffer_.GetJSArray())
+      ->CreateDataProperty(
+          realm->context(),
+          FIXED_ONE_BYTE_STRING(realm->isolate(), "urlComponents"),
+          url_components_buffer_.GetJSArray())
       .Check();
   url_components_buffer_.MakeWeak();
 }
@@ -60,9 +97,7 @@ bool BindingData::PrepareForSerialization(Local<Context> context,
 
 InternalFieldInfoBase* BindingData::Serialize(int index) {
   DCHECK_IS_SNAPSHOT_SLOT(index);
-  InternalFieldInfo* info =
-      InternalFieldInfoBase::New<InternalFieldInfo>(type());
-  return info;
+  return InternalFieldInfoBase::New<InternalFieldInfo>(type());
 }
 
 void BindingData::Deserialize(Local<Context> context,
@@ -70,10 +105,7 @@ void BindingData::Deserialize(Local<Context> context,
                               int index,
                               InternalFieldInfoBase* info) {
   DCHECK_IS_SNAPSHOT_SLOT(index);
-  HandleScope scope(Isolate::GetCurrent());
-  Realm* realm = Realm::GetCurrent(context);
-  BindingData* binding = realm->AddBindingData<BindingData>(holder);
-  CHECK_NOT_NULL(binding);
+  Realm::DeserializeBindingData<BindingData>(context, holder);
 }
 
 #ifndef LARGEST_ASCII_CHAR_CODE_TO_ENCODE
@@ -93,7 +125,6 @@ constexpr auto lookup_table = []() consteval {
   case CHAR:                                                                   \
     result[i] = {{'%', HEX_DIGIT_2, HEX_DIGIT_1, 0}};                          \
     break;
-
       ENCODE_CHAR('\0', '0', '0')  // '\0' == 0x00
       ENCODE_CHAR('\t', '0', '9')  // '\t' == 0x09
       ENCODE_CHAR('\n', '0', 'A')  // '\n' == 0x0A
@@ -169,7 +200,11 @@ void BindingData::PathToFileURL(const FunctionCallbackInfo<Value>& args) {
       [[unlikely]] {
     CHECK(args[2]->IsString());
     Utf8Value hostname(isolate, args[2]);
-    CHECK(out->set_hostname(hostname.ToStringView()));
+    if (!out->set_hostname(hostname.ToStringView())) {
+      return ThrowInvalidURL(realm->env(),
+                             input.ToStringView(),
+                             std::string(hostname.ToStringView()));
+    }
   }
 
   binding_data->UpdateComponents(out->get_components(), out->type);
@@ -283,45 +318,34 @@ void BindingData::CanParse(const FunctionCallbackInfo<Value>& args) {
   args.GetReturnValue().Set(can_parse);
 }
 
-bool BindingData::FastCanParse(
-    Local<Value> receiver,
-    Local<Value> input,
-    // NOLINTNEXTLINE(runtime/references) This is V8 api.
-    FastApiCallbackOptions& options) {
-  TRACK_V8_FAST_API_CALL("url.canParse");
-  auto isolate = options.isolate;
-  HandleScope handleScope(isolate);
-  Local<String> str;
-  if (!input->ToString(isolate->GetCurrentContext()).ToLocal(&str)) {
-    return false;
-  }
-  Utf8Value utf8(isolate, str);
-  return ada::can_parse(utf8.ToStringView());
+// The fast API's slow fallback must not convert or flatten strings either: it
+// uses the same unsupported lazy-deoptimization continuation as the fast
+// callbacks. Return a Smi sentinel so JavaScript calls the regular binding.
+void BindingData::CanParseFastFallback(
+    const FunctionCallbackInfo<Value>& args) {
+  args.GetReturnValue().Set(-1);
 }
 
-bool BindingData::FastCanParseWithBase(
-    Local<Value> receiver,
-    Local<Value> input,
-    Local<Value> base,
-    // NOLINTNEXTLINE(runtime/references) This is V8 api.
-    FastApiCallbackOptions& options) {
-  TRACK_V8_FAST_API_CALL("url.canParse.withBase");
-  auto isolate = options.isolate;
-  HandleScope handleScope(isolate);
-  auto context = isolate->GetCurrentContext();
-  Local<String> input_str;
-  if (!input->ToString(context).ToLocal(&input_str)) {
-    return false;
-  }
-  Local<String> base_str;
-  if (!base->ToString(context).ToLocal(&base_str)) {
-    return false;
-  }
-  Utf8Value input_utf8(isolate, input_str);
-  Utf8Value base_utf8(isolate, base_str);
+int32_t BindingData::FastCanParse(Local<Value> receiver,
+                                  const v8::FastOneByteString& input) {
+  TRACK_V8_FAST_API_CALL("url.canParse");
+  // Latin-1 is only UTF-8 compatible for ASCII.
+  if (!simdutf::validate_ascii(input.data, input.length)) return -1;
+  return ada::can_parse(std::string_view(input.data, input.length)) ? 1 : 0;
+}
 
-  auto base_view = base_utf8.ToStringView();
-  return ada::can_parse(input_utf8.ToStringView(), &base_view);
+int32_t BindingData::FastCanParseWithBase(Local<Value> receiver,
+                                          const v8::FastOneByteString& input,
+                                          const v8::FastOneByteString& base) {
+  TRACK_V8_FAST_API_CALL("url.canParse.withBase");
+  if (!simdutf::validate_ascii(input.data, input.length) ||
+      !simdutf::validate_ascii(base.data, base.length)) {
+    return -1;
+  }
+  std::string_view base_view(base.data, base.length);
+  return ada::can_parse(std::string_view(input.data, input.length), &base_view)
+             ? 1
+             : 0;
 }
 
 CFunction BindingData::fast_can_parse_methods_[] = {
@@ -344,7 +368,13 @@ void BindingData::Format(const FunctionCallbackInfo<Value>& args) {
   // directly want to manipulate the url components without using the respective
   // setters. therefore we are using ada::url here.
   auto out = ada::parse<ada::url>(href.ToStringView());
-  CHECK(out);
+  if (!out) {
+    // If the href cannot be re-parsed (e.g. due to ada parser inconsistencies
+    // with certain IDN hostnames), return the original href unmodified rather
+    // than crashing.
+    args.GetReturnValue().Set(args[0]);
+    return;
+  }
 
   if (!hash) {
     out->hash = std::nullopt;
@@ -383,31 +413,48 @@ void BindingData::Parse(const FunctionCallbackInfo<Value>& args) {
   Realm* realm = Realm::GetCurrent(args);
   BindingData* binding_data = realm->GetBindingData<BindingData>();
   Isolate* isolate = realm->isolate();
-  std::optional<std::string> base_{};
+  Local<String> input_string = args[0].As<String>();
 
-  Utf8Value input(isolate, args[0]);
   ada::result<ada::url_aggregator> base;
   ada::url_aggregator* base_pointer = nullptr;
   if (args[1]->IsString()) {
-    base_ = Utf8Value(isolate, args[1]).ToString();
-    base = ada::parse<ada::url_aggregator>(*base_);
-    if (!base && raise_exception) {
-      return ThrowInvalidURL(realm->env(), input.ToStringView(), base_);
-    } else if (!base) {
+    base = ParseUrlFromV8String(isolate, args[1].As<String>(), nullptr);
+    if (!base) {
+      if (raise_exception) {
+        Utf8Value input(isolate, input_string);
+        Utf8Value base_utf8(isolate, args[1]);
+        return ThrowInvalidURL(
+            realm->env(), input.ToStringView(), base_utf8.ToString());
+      }
       return;
     }
     base_pointer = &base.value();
   }
-  auto out =
-      ada::parse<ada::url_aggregator>(input.ToStringView(), base_pointer);
 
-  if (!out && raise_exception) {
-    return ThrowInvalidURL(realm->env(), input.ToStringView(), base_);
-  } else if (!out) {
+  bool reuse_input = false;
+  auto out =
+      ParseUrlFromV8String(isolate, input_string, base_pointer, &reuse_input);
+  if (!out) {
+    if (raise_exception) {
+      Utf8Value input(isolate, input_string);
+      std::optional<std::string> base_error;
+      if (args[1]->IsString()) {
+        base_error = Utf8Value(isolate, args[1]).ToString();
+      }
+      return ThrowInvalidURL(
+          realm->env(), input.ToStringView(), std::move(base_error));
+    }
     return;
   }
 
   binding_data->UpdateComponents(out->get_components(), out->type);
+
+  // Already-serialized ASCII URLs are the common case. Reuse the input
+  // string instead of allocating an identical V8 string from href.
+  if (reuse_input) {
+    args.GetReturnValue().Set(args[0]);
+    return;
+  }
 
   Local<Value> ret;
   if (ToV8Value(realm->context(), out->get_href(), isolate).ToLocal(&ret))
@@ -430,12 +477,16 @@ void BindingData::Update(const FunctionCallbackInfo<Value>& args) {
     return;
   }
   enum url_update_action action = static_cast<enum url_update_action>(val);
-  Utf8Value input(isolate, args[0].As<String>());
   Utf8Value new_value(isolate, args[2].As<String>());
 
   std::string_view new_value_view = new_value.ToStringView();
-  auto out = ada::parse<ada::url_aggregator>(input.ToStringView());
-  CHECK(out);
+  // A serialized URL is not always reparsable: the IDNA encoder can emit a
+  // host label that the decoder rejects. Fail the update instead of crashing.
+  // Existing hrefs are typically already-serialized ASCII, so parse in place.
+  auto out = ParseUrlFromV8String(isolate, args[0].As<String>(), nullptr);
+  if (!out) {
+    return args.GetReturnValue().Set(false);
+  }
 
   bool result{true};
 
@@ -522,8 +573,12 @@ void BindingData::CreatePerIsolateProperties(IsolateData* isolate_data,
   SetMethod(isolate, target, "parse", Parse);
   SetMethod(isolate, target, "pathToFileURL", PathToFileURL);
   SetMethod(isolate, target, "update", Update);
-  SetFastMethodNoSideEffect(
-      isolate, target, "canParse", CanParse, {fast_can_parse_methods_, 2});
+  SetMethodNoSideEffect(isolate, target, "canParse", CanParse);
+  SetFastMethodNoSideEffect(isolate,
+                            target,
+                            "canParseFast",
+                            CanParseFastFallback,
+                            {fast_can_parse_methods_, 2});
 }
 
 void BindingData::CreatePerContextProperties(Local<Object> target,
@@ -544,6 +599,7 @@ void BindingData::RegisterExternalReferences(
   registry->Register(PathToFileURL);
   registry->Register(Update);
   registry->Register(CanParse);
+  registry->Register(CanParseFastFallback);
   for (const CFunction& method : fast_can_parse_methods_) {
     registry->Register(method);
   }
@@ -557,10 +613,14 @@ void ThrowInvalidURL(node::Environment* env,
 
   auto err_object = err.As<Object>();
 
+  // CreateDataProperty, not Set: Set would run setters for these names found
+  // on the prototype chain (for example on Object.prototype), handing them
+  // the input, which may contain credentials, and leaving the error without
+  // the property.
   Local<Value> tmp;
   if (!ToV8Value(env->context(), input, env->isolate()).ToLocal(&tmp) ||
-      err_object->Set(env->context(), env->input_string(), tmp).IsNothing())
-      [[unlikely]] {
+      err_object->CreateDataProperty(env->context(), env->input_string(), tmp)
+          .IsNothing()) [[unlikely]] {
     // A superseding error has been thrown.
     return;
   }
@@ -568,8 +628,8 @@ void ThrowInvalidURL(node::Environment* env,
   if (base.has_value()) {
     if (!ToV8Value(env->context(), base.value(), env->isolate())
              .ToLocal(&tmp) ||
-        err_object->Set(env->context(), env->base_string(), tmp).IsNothing())
-        [[unlikely]] {
+        err_object->CreateDataProperty(env->context(), env->base_string(), tmp)
+            .IsNothing()) [[unlikely]] {
       return;
     }
   }
@@ -650,6 +710,12 @@ std::optional<std::string> FileURLToPath(Environment* env,
     // already taken care of that for us. Note that this only
     // causes IDNs with an appropriate `xn--` prefix to be decoded.
     return "\\\\" + ada::idna::to_unicode(hostname) + decoded_pathname;
+  }
+
+  if (decoded_pathname.size() < 3) {
+    THROW_ERR_INVALID_FILE_URL_PATH(env->isolate(),
+                                    "File URL path must be absolute");
+    return std::nullopt;
   }
 
   char letter = decoded_pathname[1] | 0x20;

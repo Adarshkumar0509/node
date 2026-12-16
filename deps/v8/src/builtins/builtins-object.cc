@@ -6,11 +6,11 @@
 #include "src/builtins/builtins.h"
 #include "src/common/message-template.h"
 #include "src/execution/isolate.h"
-#include "src/heap/heap-inl.h"  // For ToBoolean. TODO(jkummerow): Drop.
 #include "src/objects/keys.h"
 #include "src/objects/lookup.h"
 #include "src/objects/objects-inl.h"
 #include "src/objects/property-descriptor.h"
+#include "src/roots/roots-inl.h"
 
 namespace v8 {
 namespace internal {
@@ -31,7 +31,8 @@ BUILTIN(ObjectPrototypePropertyIsEnumerable) {
       JSReceiver::GetOwnPropertyAttributes(isolate, object, name);
   if (maybe.IsNothing()) return ReadOnlyRoots(isolate).exception();
   if (maybe.FromJust() == ABSENT) return ReadOnlyRoots(isolate).false_value();
-  return isolate->heap()->ToBoolean((maybe.FromJust() & DONT_ENUM) == 0);
+  return ReadOnlyRoots(isolate).boolean_value((maybe.FromJust() & DONT_ENUM) ==
+                                              0);
 }
 
 // ES6 section 19.1.2.3 Object.defineProperties
@@ -121,6 +122,7 @@ Tagged<Object> ObjectLookupAccessor(Isolate* isolate,
     switch (it.state()) {
       case LookupIterator::INTERCEPTOR:
       case LookupIterator::TRANSITION:
+      case LookupIterator::STRING_LOOKUP_START_OBJECT:
         UNREACHABLE();
 
       case LookupIterator::ACCESS_CHECK:
@@ -146,19 +148,30 @@ Tagged<Object> ObjectLookupAccessor(Isolate* isolate,
         DirectHandle<JSPrototype> prototype;
         ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
             isolate, prototype, JSProxy::GetPrototype(it.GetHolder<JSProxy>()));
-        if (IsNull(*prototype, isolate)) {
+        if (IsNull(*prototype)) {
           return ReadOnlyRoots(isolate).undefined_value();
         }
         return ObjectLookupAccessor(isolate, prototype, key, component);
       }
-      case LookupIterator::STRING_LOOKUP_START_OBJECT:
       case LookupIterator::WASM_OBJECT:
         continue;  // Continue to the prototype, if present.
       case LookupIterator::TYPED_ARRAY_INDEX_NOT_FOUND:
       case LookupIterator::DATA:
       case LookupIterator::NOT_FOUND:
         return ReadOnlyRoots(isolate).undefined_value();
-
+      case LookupIterator::MODULE_NAMESPACE: {
+        // We need to trigger evaluation due to [[GetOwnProperty]].
+        // https://tc39.es/ecma262/#sec-object.prototype.__lookupGetter__
+        // https://tc39.es/ecma262/#sec-object.prototype.__lookupSetter__
+        if (JSDeferredModuleNamespace::TriggersEvaluation(&it)) {
+          DirectHandle<JSDeferredModuleNamespace> holder =
+              it.GetHolder<JSDeferredModuleNamespace>();
+          JSDeferredModuleNamespace::EvaluateModuleSync(isolate, holder);
+          RETURN_FAILURE_IF_EXCEPTION(isolate);
+          return ReadOnlyRoots(isolate).undefined_value();
+        }
+        continue;
+      }
       case LookupIterator::ACCESSOR: {
         DirectHandle<Object> maybe_pair = it.GetAccessors();
         if (IsAccessorPair(*maybe_pair)) {
@@ -168,7 +181,8 @@ Tagged<Object> ObjectLookupAccessor(Isolate* isolate,
           return *AccessorPair::GetComponent(
               isolate, holder_realm, Cast<AccessorPair>(maybe_pair), component);
         }
-        continue;
+        DCHECK(IsAccessorInfo(*maybe_pair));
+        return ReadOnlyRoots(isolate).undefined_value();
       }
     }
     UNREACHABLE();
@@ -178,7 +192,7 @@ Tagged<Object> ObjectLookupAccessor(Isolate* isolate,
 }  // namespace
 
 // ES6 B.2.2.2 a.k.a.
-// https://tc39.github.io/ecma262/#sec-object.prototype.__defineGetter__
+// https://tc39.es/ecma262/#sec-object.prototype.__defineGetter__
 BUILTIN(ObjectDefineGetter) {
   HandleScope scope(isolate);
   DirectHandle<JSAny> object = args.at<JSAny>(0);  // Receiver.
@@ -188,7 +202,7 @@ BUILTIN(ObjectDefineGetter) {
 }
 
 // ES6 B.2.2.3 a.k.a.
-// https://tc39.github.io/ecma262/#sec-object.prototype.__defineSetter__
+// https://tc39.es/ecma262/#sec-object.prototype.__defineSetter__
 BUILTIN(ObjectDefineSetter) {
   HandleScope scope(isolate);
   DirectHandle<JSAny> object = args.at<JSAny>(0);  // Receiver.
@@ -198,7 +212,7 @@ BUILTIN(ObjectDefineSetter) {
 }
 
 // ES6 B.2.2.4 a.k.a.
-// https://tc39.github.io/ecma262/#sec-object.prototype.__lookupGetter__
+// https://tc39.es/ecma262/#sec-object.prototype.__lookupGetter__
 BUILTIN(ObjectLookupGetter) {
   HandleScope scope(isolate);
   DirectHandle<JSAny> object = args.at<JSAny>(0);
@@ -207,7 +221,7 @@ BUILTIN(ObjectLookupGetter) {
 }
 
 // ES6 B.2.2.5 a.k.a.
-// https://tc39.github.io/ecma262/#sec-object.prototype.__lookupSetter__
+// https://tc39.es/ecma262/#sec-object.prototype.__lookupSetter__
 BUILTIN(ObjectLookupSetter) {
   HandleScope scope(isolate);
   DirectHandle<JSAny> object = args.at<JSAny>(0);
@@ -245,7 +259,7 @@ BUILTIN(ObjectPrototypeSetProto) {
   HandleScope scope(isolate);
   // 1. Let O be ? RequireObjectCoercible(this value).
   DirectHandle<Object> object = args.receiver();
-  if (IsNullOrUndefined(*object, isolate)) {
+  if (IsNullOrUndefined(*object)) {
     THROW_NEW_ERROR_RETURN_FAILURE(
         isolate, NewTypeError(MessageTemplate::kCalledOnNullOrUndefined,
                               isolate->factory()->NewStringFromAsciiChecked(
@@ -254,7 +268,7 @@ BUILTIN(ObjectPrototypeSetProto) {
 
   // 2. If Type(proto) is neither Object nor Null, return undefined.
   DirectHandle<Object> proto = args.at(1);
-  if (!IsNull(*proto, isolate) && !IsJSReceiver(*proto)) {
+  if (!IsNull(*proto) && !IsJSReceiver(*proto)) {
     return ReadOnlyRoots(isolate).undefined_value();
   }
 
@@ -305,7 +319,7 @@ BUILTIN(ObjectIsFrozen) {
                                  isolate, Cast<JSReceiver>(object), FROZEN)
                            : Just(true);
   MAYBE_RETURN(result, ReadOnlyRoots(isolate).exception());
-  return isolate->heap()->ToBoolean(result.FromJust());
+  return ReadOnlyRoots(isolate).boolean_value(result.FromJust());
 }
 
 // ES6 section 19.1.2.13 Object.isSealed ( O )
@@ -317,7 +331,7 @@ BUILTIN(ObjectIsSealed) {
                                  isolate, Cast<JSReceiver>(object), SEALED)
                            : Just(true);
   MAYBE_RETURN(result, ReadOnlyRoots(isolate).exception());
-  return isolate->heap()->ToBoolean(result.FromJust());
+  return ReadOnlyRoots(isolate).boolean_value(result.FromJust());
 }
 
 BUILTIN(ObjectGetOwnPropertyDescriptors) {
@@ -338,7 +352,8 @@ BUILTIN(ObjectGetOwnPropertyDescriptors) {
   DirectHandle<JSObject> descriptors =
       isolate->factory()->NewJSObject(isolate->object_function());
 
-  for (int i = 0; i < keys->length(); ++i) {
+  uint32_t keys_len = keys->ulength().value();
+  for (uint32_t i = 0; i < keys_len; ++i) {
     DirectHandle<Name> key(Cast<Name>(keys->get(i)), isolate);
     PropertyDescriptor descriptor;
     Maybe<bool> did_get_descriptor = JSReceiver::GetOwnPropertyDescriptor(

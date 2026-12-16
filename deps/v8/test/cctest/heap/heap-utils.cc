@@ -4,6 +4,7 @@
 
 #include "test/cctest/heap/heap-utils.h"
 
+#include "src/base/iterator.h"
 #include "src/base/platform/mutex.h"
 #include "src/common/assert-scope.h"
 #include "src/common/globals.h"
@@ -16,12 +17,13 @@
 #include "src/heap/incremental-marking.h"
 #include "src/heap/mark-compact.h"
 #include "src/heap/marking-barrier.h"
-#include "src/heap/mutable-page-metadata.h"
-#include "src/heap/page-metadata-inl.h"
+#include "src/heap/mutable-page.h"
+#include "src/heap/normal-page-inl.h"
 #include "src/heap/safepoint.h"
 #include "src/heap/spaces.h"
 #include "src/objects/free-space-inl.h"
 #include "test/cctest/cctest.h"
+#include "test/cctest/heap/heap-tester.h"
 
 namespace v8 {
 namespace internal {
@@ -34,9 +36,10 @@ void SealCurrentObjects(Heap* heap) {
   CHECK(!v8_flags.stress_concurrent_allocation);
   heap::InvokeMajorGC(heap);
   heap::InvokeMajorGC(heap);
-  heap->EnsureSweepingCompleted(Heap::SweepingForcedFinalizationMode::kV8Only);
+  heap->EnsureSweepingCompleted(Heap::SweepingForcedFinalizationMode::kV8Only,
+                                CompleteSweepingReason::kTesting);
   heap->FreeMainThreadLinearAllocationAreas();
-  for (PageMetadata* page : *heap->old_space()) {
+  for (NormalPage* page : *heap->old_space()) {
     page->MarkNeverAllocateForTesting();
   }
 }
@@ -44,46 +47,6 @@ void SealCurrentObjects(Heap* heap) {
 int FixedArrayLenFromSize(int size) {
   return std::min({(size - OFFSET_OF_DATA_START(FixedArray)) / kTaggedSize,
                    FixedArray::kMaxRegularLength});
-}
-
-void FillOldSpacePageWithFixedArrays(
-    Heap* heap, int remainder, DirectHandleVector<FixedArray>* out_handles) {
-  PauseAllocationObserversScope pause_observers(heap);
-  Isolate* isolate = heap->isolate();
-  const int kArraySize = 128;
-  const int kArrayLen = heap::FixedArrayLenFromSize(kArraySize);
-  int allocated = 0;
-  bool empty = true;
-  do {
-    DirectHandle<FixedArray> array;
-    if (allocated + kArraySize * 2 >
-        static_cast<int>(MemoryChunkLayout::AllocatableMemoryInDataPage())) {
-      int size =
-          kArraySize * 2 -
-          ((allocated + kArraySize * 2) -
-           static_cast<int>(MemoryChunkLayout::AllocatableMemoryInDataPage())) -
-          remainder;
-      int last_array_len = heap::FixedArrayLenFromSize(size);
-      array = isolate->factory()->NewFixedArray(last_array_len,
-                                                AllocationType::kOld);
-      CHECK_EQ(size, array->Size());
-      allocated += array->Size() + remainder;
-    } else {
-      array =
-          isolate->factory()->NewFixedArray(kArrayLen, AllocationType::kOld);
-      allocated += array->Size();
-      CHECK_EQ(kArraySize, array->Size());
-    }
-    if (empty) {
-      // Check that allocations started on a new page.
-      CHECK_EQ(array->address(),
-               PageMetadata::FromHeapObject(*array)->area_start());
-      empty = false;
-    }
-    if (out_handles) out_handles->push_back(array);
-  } while (allocated <
-           static_cast<int>(MemoryChunkLayout::AllocatableMemoryInDataPage()));
-  heap->FreeMainThreadLinearAllocationAreas();
 }
 
 void CreatePadding(Heap* heap, int padding_size, AllocationType allocation,
@@ -134,7 +97,7 @@ void CreatePadding(Heap* heap, int padding_size, AllocationType allocation,
 }
 
 namespace {
-void FillPageInPagedSpace(PageMetadata* page,
+void FillPageInPagedSpace(NormalPage* page,
                           DirectHandleVector<FixedArray>* out_handles) {
   Heap* heap = page->heap();
   Isolate* isolate = heap->isolate();
@@ -146,12 +109,9 @@ void FillPageInPagedSpace(PageMetadata* page,
 
   PauseAllocationObserversScope no_observers_scope(heap);
 
-  CollectionEpoch full_epoch =
-      heap->tracer()->CurrentEpoch(GCTracer::Scope::ScopeId::MARK_COMPACTOR);
-  CollectionEpoch young_epoch = heap->tracer()->CurrentEpoch(
-      GCTracer::Scope::ScopeId::MINOR_MARK_SWEEPER);
+  CollectionEpoch epoch = heap->tracer()->CurrentEpoch();
 
-  for (PageMetadata* p : *paged_space) {
+  for (NormalPage* p : *paged_space) {
     if (p != page) paged_space->UnlinkFreeListCategories(p);
   }
 
@@ -204,8 +164,8 @@ void FillPageInPagedSpace(PageMetadata* page,
               sizes_in_category.push_back(node_size);
             });
       });
-  for (auto it = remaining_sizes.rbegin(); it != remaining_sizes.rend(); ++it) {
-    std::vector<int> sizes_in_category = *it;
+  for (const std::vector<int>& sizes_in_category :
+       base::Reversed(remaining_sizes)) {
     for (int size : sizes_in_category) {
       DCHECK_LE(size, kMaxRegularHeapObjectSize);
       int array_length = FixedArrayLenFromSize(size);
@@ -219,34 +179,13 @@ void FillPageInPagedSpace(PageMetadata* page,
   DCHECK_EQ(0, page->AvailableInFreeList());
   DCHECK_EQ(0, page->AvailableInFreeListFromAllocatedBytes());
 
-  for (PageMetadata* p : *paged_space) {
+  for (NormalPage* p : *paged_space) {
     if (p != page) paged_space->RelinkFreeListCategories(p);
   }
 
   // Allocations in this method should not require a GC.
-  CHECK_EQ(full_epoch, heap->tracer()->CurrentEpoch(
-                           GCTracer::Scope::ScopeId::MARK_COMPACTOR));
-  CHECK_EQ(young_epoch, heap->tracer()->CurrentEpoch(
-                            GCTracer::Scope::ScopeId::MINOR_MARK_SWEEPER));
+  CHECK_EQ(epoch, heap->tracer()->CurrentEpoch());
   heap->FreeLinearAllocationAreas();
-}
-}  // namespace
-
-void FillCurrentPage(v8::internal::NewSpace* space,
-                     DirectHandleVector<FixedArray>* out_handles) {
-  if (v8_flags.minor_ms) {
-    const Address top = space->heap()->NewSpaceTop();
-    space->heap()->FreeMainThreadLinearAllocationAreas();
-    PauseAllocationObserversScope pause_observers(space->heap());
-    if (top == kNullAddress) return;
-    PageMetadata* page = PageMetadata::FromAllocationAreaAddress(top);
-    space->heap()->EnsureSweepingCompleted(
-        Heap::SweepingForcedFinalizationMode::kV8Only);
-    FillPageInPagedSpace(page, out_handles);
-    space->heap()->FreeMainThreadLinearAllocationAreas();
-  } else {
-    FillCurrentPageButNBytes(SemiSpaceNewSpace::From(space), 0, out_handles);
-  }
 }
 
 void FillCurrentPageButNBytes(v8::internal::SemiSpaceNewSpace* space,
@@ -268,6 +207,25 @@ void FillCurrentPageButNBytes(v8::internal::SemiSpaceNewSpace* space,
                       out_handles);
   space->heap()->FreeMainThreadLinearAllocationAreas();
 }
+}  // namespace
+
+void FillCurrentPage(v8::internal::NewSpace* space,
+                     DirectHandleVector<FixedArray>* out_handles) {
+  if (v8_flags.minor_ms) {
+    const Address top = space->heap()->NewSpaceTop();
+    space->heap()->FreeMainThreadLinearAllocationAreas();
+    PauseAllocationObserversScope pause_observers(space->heap());
+    if (top == kNullAddress) return;
+    NormalPage* page = NormalPage::FromAllocationAreaAddress(top);
+    space->heap()->EnsureSweepingCompleted(
+        Heap::SweepingForcedFinalizationMode::kV8Only,
+        CompleteSweepingReason::kTesting);
+    FillPageInPagedSpace(page, out_handles);
+    space->heap()->FreeMainThreadLinearAllocationAreas();
+  } else {
+    FillCurrentPageButNBytes(SemiSpaceNewSpace::From(space), 0, out_handles);
+  }
+}
 
 void SimulateIncrementalMarking(i::Heap* heap, bool force_completion) {
   static constexpr auto kStepSize = v8::base::TimeDelta::FromMilliseconds(100);
@@ -276,8 +234,8 @@ void SimulateIncrementalMarking(i::Heap* heap, bool force_completion) {
 
   if (heap->sweeping_in_progress()) {
     IsolateSafepointScope scope(heap);
-    heap->EnsureSweepingCompleted(
-        Heap::SweepingForcedFinalizationMode::kV8Only);
+    heap->EnsureSweepingCompleted(Heap::SweepingForcedFinalizationMode::kV8Only,
+                                  CompleteSweepingReason::kTesting);
   }
 
   if (marking->IsMinorMarking()) {
@@ -316,7 +274,8 @@ void SimulateFullSpace(v8::internal::PagedSpace* space) {
   CHECK(!v8_flags.stress_concurrent_allocation);
   if (space->heap()->sweeping_in_progress()) {
     space->heap()->EnsureSweepingCompleted(
-        Heap::SweepingForcedFinalizationMode::kV8Only);
+        Heap::SweepingForcedFinalizationMode::kV8Only,
+        CompleteSweepingReason::kTesting);
   }
   space->ResetFreeList();
 }
@@ -327,7 +286,7 @@ void AbandonCurrentlyFreeMemory(PagedSpace* space) {
                                  kGlobalSafepointForSharedSpaceIsolate);
   heap->FreeLinearAllocationAreas();
 
-  for (PageMetadata* page : *space) {
+  for (NormalPage* page : *space) {
     page->MarkNeverAllocateForTesting();
   }
 }
@@ -349,7 +308,8 @@ void InvokeAtomicMajorGC(Heap* heap) {
                                  GarbageCollectionReason::kTesting);
   if (heap->sweeping_in_progress()) {
     heap->EnsureSweepingCompleted(
-        Heap::SweepingForcedFinalizationMode::kUnifiedHeap);
+        Heap::SweepingForcedFinalizationMode::kUnifiedHeap,
+        CompleteSweepingReason::kTesting);
   }
 }
 
@@ -357,7 +317,8 @@ void InvokeAtomicMinorGC(Heap* heap) {
   InvokeMinorGC(heap);
   if (heap->sweeping_in_progress()) {
     heap->EnsureSweepingCompleted(
-        Heap::SweepingForcedFinalizationMode::kUnifiedHeap);
+        Heap::SweepingForcedFinalizationMode::kUnifiedHeap,
+        CompleteSweepingReason::kTesting);
   }
 }
 
@@ -372,7 +333,7 @@ void CollectSharedGarbage(Heap* heap) {
 
 void EmptyNewSpaceUsingGC(Heap* heap) { InvokeMajorGC(heap); }
 
-void ForceEvacuationCandidate(PageMetadata* page) {
+void ForceEvacuationCandidate(NormalPage* page) {
   Isolate* isolate = page->owner()->heap()->isolate();
   SafepointScope safepoint(isolate, kGlobalSafepointForSharedSpaceIsolate);
   CHECK(v8_flags.manual_evacuation_candidates_selection);
@@ -389,6 +350,66 @@ void GrowNewSpaceToMaximumCapacity(Heap* heap) {
   IsolateSafepointScope scope(heap);
   heap->new_space()->GrowToMaximumCapacityForTesting();
 }
+
+class MockTaskRunner : public v8::TaskRunner {
+ public:
+  void PostTaskImpl(std::unique_ptr<v8::Task> task,
+                    const SourceLocation& location) override {
+    task_ = std::move(task);
+  }
+
+  void PostNonNestableTaskImpl(std::unique_ptr<Task> task,
+                               const SourceLocation& location) override {
+    PostTask(std::move(task));
+  }
+
+  void PostDelayedTaskImpl(std::unique_ptr<Task> task, double delay_in_seconds,
+                           const SourceLocation& location) override {
+    delay_ = delay_in_seconds;
+    PostTask(std::move(task));
+  }
+
+  void PostNonNestableDelayedTaskImpl(std::unique_ptr<Task> task,
+                                      double delay_in_seconds,
+                                      const SourceLocation& location) override {
+    PostDelayedTaskImpl(std::move(task), delay_in_seconds, location);
+  }
+
+  void PostIdleTaskImpl(std::unique_ptr<IdleTask> task,
+                        const SourceLocation& location) override {
+    UNREACHABLE();
+  }
+
+  bool IdleTasksEnabled() override { return false; }
+  bool NonNestableTasksEnabled() const override { return true; }
+  bool NonNestableDelayedTasksEnabled() const override { return true; }
+
+  bool PendingTask() { return task_ != nullptr; }
+
+  double Delay() { return delay_; }
+
+  void PerformTask() {
+    std::unique_ptr<Task> task = std::move(task_);
+    task->Run();
+  }
+
+ private:
+  double delay_ = -1;
+  std::unique_ptr<Task> task_;
+};
+
+MockPlatform::MockPlatform() : taskrunner_(new MockTaskRunner()) {}
+
+std::shared_ptr<v8::TaskRunner> MockPlatform::GetForegroundTaskRunner(
+    v8::Isolate* isolate, v8::TaskPriority) {
+  return taskrunner_;
+}
+
+bool MockPlatform::PendingTask() { return taskrunner_->PendingTask(); }
+
+void MockPlatform::PerformTask() { taskrunner_->PerformTask(); }
+
+double MockPlatform::Delay() { return taskrunner_->Delay(); }
 
 }  // namespace heap
 
@@ -424,7 +445,7 @@ ManualGCScope::ManualGCScope(Isolate* isolate)
   // CppHeap concurrent marking has a dependency on concurrent marking.
   v8_flags.cppheap_concurrent_marking = false;
 
-  if (isolate_ && isolate_->heap()->cpp_heap()) {
+  if (isolate_) {
     CppHeap::From(isolate_->heap()->cpp_heap())
         ->UpdateGCCapabilitiesFromFlagsForTesting();
   }
@@ -441,7 +462,7 @@ ManualGCScope::~ManualGCScope() {
       flag_detect_ineffective_gcs_near_heap_limit_;
   v8_flags.cppheap_concurrent_marking = flag_cppheap_concurrent_marking_;
 
-  if (isolate_ && isolate_->heap()->cpp_heap()) {
+  if (isolate_) {
     CppHeap::From(isolate_->heap()->cpp_heap())
         ->UpdateGCCapabilitiesFromFlagsForTesting();
   }

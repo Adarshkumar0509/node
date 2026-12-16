@@ -9,6 +9,7 @@
 // Include the non-inl header before the rest of the headers.
 
 #include "src/flags/flags.h"
+#include "src/heap/base-page-inl.h"
 #include "src/heap/memory-chunk-inl.h"
 #include "src/objects/casting.h"
 #include "src/objects/objects.h"
@@ -18,16 +19,12 @@ namespace v8::internal {
 
 // static
 bool HeapLayout::InReadOnlySpace(Tagged<HeapObject> object) {
-#if CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-#ifdef DEBUG
-  // See `kContiguousReadOnlySpaceMask` definition for explanation.
-  const bool ro_via_address =
-      (object.ptr() & kContiguousReadOnlySpaceMask) == 0;
-  DCHECK_EQ(ro_via_address,
-            MemoryChunk::FromHeapObject(object)->InReadOnlySpace());
-#endif  // DEBUG
-#endif  // CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
   return MemoryChunk::FromHeapObject(object)->InReadOnlySpace();
+}
+
+template <typename T>
+bool CastTraits<ReadOnly<T>>::AllowFrom(Tagged<HeapObject> value) {
+  return HeapLayout::InReadOnlySpace(value) && CastTraits<T>::AllowFrom(value);
 }
 
 // static
@@ -68,7 +65,7 @@ bool HeapLayout::InYoungGeneration(Tagged<HeapObject> object) {
 }
 
 // static
-bool HeapLayout::InYoungGeneration(const HeapObjectLayout* object) {
+bool HeapLayout::InYoungGeneration(const HeapObject* object) {
   return InYoungGeneration(Tagged<HeapObject>(object));
 }
 
@@ -83,12 +80,6 @@ bool HeapLayout::InAnySharedSpace(Tagged<HeapObject> object) {
     return true;
   }
   return HeapLayout::InWritableSharedSpace(object);
-}
-
-bool HeapLayout::InBlackAllocatedPage(Tagged<HeapObject> object) {
-  DCHECK(v8_flags.black_allocated_pages);
-  return MemoryChunk::FromHeapObject(object)->GetFlags() &
-         MemoryChunk::BLACK_ALLOCATED;
 }
 
 // static
@@ -113,6 +104,28 @@ bool TrustedHeapLayout::InTrustedSpace(Tagged<HeapObject> object) {
 // static
 bool TrustedHeapLayout::IsOwnedByAnyHeap(Tagged<HeapObject> object) {
   return MemoryChunk::FromHeapObject(object)->Metadata()->heap();
+}
+
+// static
+bool TrustedHeapLayout::InBlackAllocatedPage(Tagged<HeapObject> object) {
+  return MemoryChunk::FromHeapObject(object)->Metadata()->is_black_allocated();
+}
+
+// static
+bool TrustedHeapLayout::InYoungGeneration(Tagged<HeapObject> object) {
+#ifdef V8_ENABLE_SANDBOX
+  if constexpr (v8_flags.single_generation.value()) {
+    return false;
+  }
+  if constexpr (v8_flags.sticky_mark_bits.value()) {
+    return InYoungGenerationForStickyMarkbits(object);
+  }
+  const AllocationSpace owner_identity =
+      BasePage::FromHeapObject(object)->owner_identity();
+  return owner_identity == NEW_SPACE || owner_identity == NEW_LO_SPACE;
+#else
+  return HeapLayout::InYoungGeneration(object);
+#endif  // V8_ENABLE_SANDBOX
 }
 
 }  // namespace v8::internal

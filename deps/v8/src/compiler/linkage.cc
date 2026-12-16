@@ -223,8 +223,9 @@ int CallDescriptor::CalculateFixedFrameSize(CodeKind code_kind) const {
     case kCallWasmFunction:
     case kCallWasmFunctionIndirect:
     case kCallWasmImportWrapper:
-    case kResumeWasmContinuation:
       return WasmFrameConstants::kFixedSlotCount;
+    case kResumeWasmContinuation:
+      return TypedFrameConstants::kFixedSlotCount;
     case kCallWasmCapiFunction:
       return WasmExitFrameConstants::kFixedSlotCount;
 #endif  // V8_ENABLE_WEBASSEMBLY
@@ -346,7 +347,6 @@ CallDescriptor* ReplaceTypeInCallDescriptorWith(
       call_descriptor->CalleeSavedFPRegisters(),  // callee-saved fp regs
       call_descriptor->flags(),                   // flags
       call_descriptor->debug_name(),              // debug name
-      call_descriptor->GetStackArgumentOrder(),   // stack order
       call_descriptor->AllocatableRegisters(),    // allocatable registers
       return_slots,                               // return slot count
       call_descriptor->IsIndirectWasmFunctionCall()
@@ -379,7 +379,7 @@ CallDescriptor* Linkage::ComputeIncoming(Zone* zone,
               info->bytecode_array()->parameter_count());
     return GetJSCallDescriptor(zone, info->is_osr(),
                                info->bytecode_array()->parameter_count(),
-                               CallDescriptor::kCanUseRoots);
+                               CallDescriptor::kNoFlags);
   }
   return nullptr;  // TODO(titzer): ?
 }
@@ -397,7 +397,6 @@ bool Linkage::NeedsFrameStateInput(Runtime::FunctionId function) {
     case Runtime::kGrowableSharedArrayBufferByteLength:
     case Runtime::kIncBlockCounter:
     case Runtime::kNewClosure:
-    case Runtime::kNewClosure_Tenured:
     case Runtime::kNewFunctionContext:
     case Runtime::kPushBlockContext:
     case Runtime::kPushCatchContext:
@@ -416,7 +415,6 @@ bool Linkage::NeedsFrameStateInput(Runtime::FunctionId function) {
     case Runtime::kInlineIncBlockCounter:
     case Runtime::kInlineGeneratorClose:
     case Runtime::kInlineGeneratorGetResumeMode:
-    case Runtime::kInlineCreateJSGeneratorObject:
       return false;
 
     default:
@@ -435,18 +433,17 @@ CallDescriptor* Linkage::GetRuntimeCallDescriptor(
   const int return_count = function->result_size;
   const char* debug_name = function->name;
 
-  if (lazy_deopt_on_throw == LazyDeoptOnThrow::kNo &&
-      !Linkage::NeedsFrameStateInput(function_id)) {
+  if (!lazy_deopt_on_throw && !Linkage::NeedsFrameStateInput(function_id)) {
     flags = static_cast<CallDescriptor::Flags>(
         flags & ~CallDescriptor::kNeedsFrameState);
   }
 
-  DCHECK_IMPLIES(lazy_deopt_on_throw == LazyDeoptOnThrow::kYes,
-                 flags & CallDescriptor::kNeedsFrameState);
+  DCHECK_IMPLIES(lazy_deopt_on_throw, flags & CallDescriptor::kNeedsFrameState);
 
-  CallDescriptor* descriptor = GetCEntryStubCallDescriptor(
-      zone, return_count, parameter_count, debug_name, properties, flags,
-      StackArgumentOrder::kDefault, kCEntryEntrypointTag);
+  CallDescriptor* descriptor =
+      GetCEntryStubCallDescriptor<StackArgumentOrder::kDefault>(
+          zone, return_count, parameter_count, debug_name, properties, flags,
+          kCEntryEntrypointTag);
   descriptor->runtime_function_id_ = function_id;
   return descriptor;
 }
@@ -455,16 +452,16 @@ CallDescriptor* Linkage::GetCPPBuiltinCallDescriptor(
     Zone* zone, int js_parameter_count, const char* debug_name,
     Operator::Properties properties, CallDescriptor::Flags flags) {
   DCHECK_LE(BuiltinArguments::kNumExtraArgsWithReceiver, js_parameter_count);
-  return GetCEntryStubCallDescriptor(zone, 1, js_parameter_count, debug_name,
-                                     properties, flags, StackArgumentOrder::kJS,
-                                     kInvalidEntrypointTag);
+  return GetCEntryStubCallDescriptor<StackArgumentOrder::kJS>(
+      zone, 1, js_parameter_count, debug_name, properties, flags,
+      kInvalidEntrypointTag);
 }
 
+template <StackArgumentOrder kStackArgumentOrder>
 CallDescriptor* Linkage::GetCEntryStubCallDescriptor(
     Zone* zone, int return_count, int stack_parameter_count,
     const char* debug_name, Operator::Properties properties,
-    CallDescriptor::Flags flags, StackArgumentOrder stack_order,
-    CodeEntrypointTag entrypoint_tag) {
+    CallDescriptor::Flags flags, CodeEntrypointTag entrypoint_tag) {
   const size_t function_count = 1;
   const size_t num_args_count = 1;
   const size_t context_count = 1;
@@ -486,10 +483,21 @@ CallDescriptor* Linkage::GetCEntryStubCallDescriptor(
     locations.AddReturn(regloc(kReturnRegister2, MachineType::AnyTagged()));
   }
 
-  // All parameters to the runtime call go on the stack.
+  // All parameters for the runtime function go on the stack.
   for (int i = 0; i < stack_parameter_count; i++) {
+    int stack_slot;
+    if constexpr (kStackArgumentOrder == StackArgumentOrder::kHighToLow) {
+      // Convert [0..stack_param_count) to [-stack_param_count, 0) while also
+      // reversing the order (argument #0 goes to sp[stack_param_count - 1]).
+      stack_slot = i - stack_parameter_count;
+    } else {
+      static_assert(kStackArgumentOrder == StackArgumentOrder::kLowToHigh);
+      // Convert [0..stack_param_count) to [-stack_param_count, 0) without
+      // reversing the order (element #0 goes to sp[0]).
+      stack_slot = -i - 1;
+    }
     locations.AddParam(LinkageLocation::ForCallerFrameSlot(
-        i - stack_parameter_count, MachineType::AnyTagged()));
+        stack_slot, MachineType::AnyTagged()));
   }
   // Add runtime function itself.
   locations.AddParam(
@@ -517,12 +525,12 @@ CallDescriptor* Linkage::GetCEntryStubCallDescriptor(
       kNoCalleeSaved,                   // callee-saved
       kNoCalleeSavedFp,                 // callee-saved fp
       flags,                            // flags
-      debug_name,                       // debug name
-      stack_order);                     // stack order
+      debug_name);                      // debug name
 }
 
 CallDescriptor* Linkage::GetJSCallDescriptor(Zone* zone, bool is_osr,
                                              int js_parameter_count,
+                                             uint16_t expected_parameter_count,
                                              CallDescriptor::Flags flags,
                                              Operator::Properties properties) {
   const size_t return_count = 1;
@@ -592,7 +600,11 @@ CallDescriptor* Linkage::GetJSCallDescriptor(Zone* zone, bool is_osr,
       kNoCalleeSaved,                // callee-saved
       kNoCalleeSavedFp,              // callee-saved fp
       flags,                         // flags
-      "js-call");                    // debug name
+      "js-call",                     // debug name
+      RegList{},                     // allocatable_registers
+      0,                             // return_slot_count
+      kInvalidWasmSignatureHash,     // signature_hash
+      expected_parameter_count);     // expected_parameter_count
 }
 
 // TODO(turbofan): cache call descriptors for code stub calls.
@@ -630,27 +642,42 @@ CallDescriptor* Linkage::GetStubCallDescriptor(
   }
 
   // Add parameters in registers and on the stack.
-  for (int i = 0; i < js_parameter_count; i++) {
-    if (i < register_parameter_count) {
-      // The first parameters go in registers.
-      MachineType type = descriptor.GetParameterType(i);
-      if (IsFloatingPoint(type.representation())) {
-        DoubleRegister reg = descriptor.GetDoubleRegisterParameter(i);
-        locations.AddParam(regloc(reg, type));
-      } else {
-        Register reg = descriptor.GetRegisterParameter(i);
-        locations.AddParam(regloc(reg, type));
-      }
+  // The first |register_parameter_count| parameters go in registers.
+  for (int i = 0; i < register_parameter_count; i++) {
+    MachineType type = descriptor.GetParameterType(i);
+    if (IsFloatingPoint(type.representation())) {
+      DoubleRegister reg = descriptor.GetDoubleRegisterParameter(i);
+      locations.AddParam(regloc(reg, type));
     } else {
-      // The rest of the parameters go on the stack.
+      Register reg = descriptor.GetRegisterParameter(i);
+      locations.AddParam(regloc(reg, type));
+    }
+  }
+  // The rest of the parameters go on the stack.
+  int descriptor_parameter_count = descriptor.GetParameterCount();
+  if (descriptor.GetStackArgumentOrder() == StackArgumentOrder::kHighToLow) {
+    for (int i = register_parameter_count; i < js_parameter_count; i++) {
+      // Convert [0..stack_param_count) to [-stack_param_count, 0) while also
+      // reversing the order (argument #0 goes to sp[stack_param_count - 1]).
       int stack_slot = i - register_parameter_count - stack_parameter_count;
       locations.AddParam(LinkageLocation::ForCallerFrameSlot(
-          stack_slot, i < descriptor.GetParameterCount()
+          stack_slot, i < descriptor_parameter_count
+                          ? descriptor.GetParameterType(i)
+                          : MachineType::AnyTagged()));
+    }
+  } else {
+    DCHECK_EQ(descriptor.GetStackArgumentOrder(),
+              StackArgumentOrder::kLowToHigh);
+    for (int i = register_parameter_count; i < js_parameter_count; i++) {
+      // Convert [0..stack_param_count) to [-stack_param_count, 0) without
+      // reversing the order (element #0 goes to sp[0]).
+      int stack_slot = -(i - register_parameter_count) - 1;
+      locations.AddParam(LinkageLocation::ForCallerFrameSlot(
+          stack_slot, i < descriptor_parameter_count
                           ? descriptor.GetParameterType(i)
                           : MachineType::AnyTagged()));
     }
   }
-
   // Add context.
   if (context_count) {
     locations.AddParam(regloc(kContextRegister, MachineType::AnyTagged()));
@@ -683,19 +710,18 @@ CallDescriptor* Linkage::GetStubCallDescriptor(
     DCHECK(!callee_saved_registers.is_empty());
   }
   LinkageLocation target_loc = LinkageLocation::ForAnyRegister(target_type);
-  return zone->New<CallDescriptor>(          // --
-      kind,                                  // kind
-      descriptor.tag(),                      // tag
-      target_type,                           // target MachineType
-      target_loc,                            // target location
-      locations.Get(),                       // location_sig
-      stack_parameter_count,                 // stack_parameter_count
-      properties,                            // properties
-      callee_saved_registers,                // callee-saved registers
-      kNoCalleeSavedFp,                      // callee-saved fp
-      CallDescriptor::kCanUseRoots | flags,  // flags
-      descriptor.DebugName(),                // debug name
-      descriptor.GetStackArgumentOrder(),    // stack order
+  return zone->New<CallDescriptor>(  // --
+      kind,                          // kind
+      descriptor.tag(),              // tag
+      target_type,                   // target MachineType
+      target_loc,                    // target location
+      locations.Get(),               // location_sig
+      stack_parameter_count,         // stack_parameter_count
+      properties,                    // properties
+      callee_saved_registers,        // callee-saved registers
+      kNoCalleeSavedFp,              // callee-saved fp
+      flags,                         // flags
+      descriptor.DebugName(),        // debug name
       allocatable_registers);
 }
 
@@ -729,8 +755,7 @@ CallDescriptor* Linkage::GetBytecodeDispatchCallDescriptor(
   // The target for interpreter dispatches is a code entry address.
   MachineType target_type = MachineType::Pointer();
   LinkageLocation target_loc = LinkageLocation::ForAnyRegister(target_type);
-  const CallDescriptor::Flags kFlags =
-      CallDescriptor::kCanUseRoots | CallDescriptor::kFixedTargetRegister;
+  const CallDescriptor::Flags kFlags = CallDescriptor::kFixedTargetRegister;
   return zone->New<CallDescriptor>(   // --
       CallDescriptor::kCallAddress,   // kind
       kBytecodeHandlerEntrypointTag,  // tag
@@ -784,7 +809,8 @@ bool Linkage::ParameterHasSecondaryLocation(int index) const {
            IsTaggedReg(loc, kContextRegister);
   }
 #if V8_ENABLE_WEBASSEMBLY
-  if (incoming_->IsAnyWasmFunctionCall()) {
+  if (incoming_->IsAnyWasmFunctionCall() || incoming_->IsWasmImportWrapper() ||
+      incoming_->IsWasmCapiFunction()) {
     LinkageLocation loc = GetParameterLocation(index);
     return IsTaggedReg(loc, kWasmImplicitArgRegister);
   }
@@ -814,7 +840,8 @@ LinkageLocation Linkage::GetParameterSecondaryLocation(int index) const {
 #if V8_ENABLE_WEBASSEMBLY
   static const int kWasmInstanceDataSlot =
       3 + StandardFrameConstants::kCPSlotCount;
-  if (incoming_->IsAnyWasmFunctionCall()) {
+  if (incoming_->IsAnyWasmFunctionCall() || incoming_->IsWasmImportWrapper() ||
+      incoming_->IsWasmCapiFunction()) {
     DCHECK(IsTaggedReg(loc, kWasmImplicitArgRegister));
     return LinkageLocation::ForCalleeFrameSlot(kWasmInstanceDataSlot,
                                                MachineType::AnyTagged());

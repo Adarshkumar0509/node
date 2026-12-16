@@ -28,7 +28,7 @@ class HeapLayout final : public AllStatic {
   static V8_INLINE bool InYoungGeneration(Tagged<Object> object);
   static V8_INLINE bool InYoungGeneration(Tagged<HeapObject> object);
   static V8_INLINE bool InYoungGeneration(Tagged<MaybeObject> object);
-  static V8_INLINE bool InYoungGeneration(const HeapObjectLayout* object);
+  static V8_INLINE bool InYoungGeneration(const HeapObject* object);
   static V8_INLINE bool InYoungGeneration(const MemoryChunk* chunk,
                                           Tagged<HeapObject> object);
 
@@ -38,10 +38,6 @@ class HeapLayout final : public AllStatic {
   // Returns whether `object` is in a shared space.
   static V8_INLINE bool InAnySharedSpace(Tagged<HeapObject> object);
 
-  // Returns whether `object` is allocated on a black page (during
-  // incremental/concurrent marking).
-  static V8_INLINE bool InBlackAllocatedPage(Tagged<HeapObject> object);
-
   // Returns whether `object` is allocated in a large space which could be
   // either young or old generation large space.
   static V8_INLINE bool InAnyLargeSpace(Tagged<HeapObject> object);
@@ -49,8 +45,6 @@ class HeapLayout final : public AllStatic {
   // Returns whether the map word of `object` is a self forwarding address.
   // This represents pinned objects and live large objects in Scavenger.
   V8_EXPORT_PRIVATE static bool IsSelfForwarded(Tagged<HeapObject> object);
-  V8_EXPORT_PRIVATE static bool IsSelfForwarded(Tagged<HeapObject> object,
-                                                PtrComprCageBase cage_base);
   V8_EXPORT_PRIVATE static bool IsSelfForwarded(Tagged<HeapObject> object,
                                                 MapWord map_word);
 
@@ -82,6 +76,17 @@ class TrustedHeapLayout final : public AllStatic {
   // instance. This is equivalent to !InReadOnlySpace except during
   // serialization.
   static V8_INLINE bool IsOwnedByAnyHeap(Tagged<HeapObject> object);
+
+  // Returns whether `object` is allocated on a black page (during
+  // incremental/concurrent marking).
+  static V8_INLINE bool InBlackAllocatedPage(Tagged<HeapObject> object);
+
+  // Returns whether `object` is in the young generation.
+  static V8_INLINE bool InYoungGeneration(Tagged<HeapObject> object);
+
+ private:
+  V8_EXPORT_PRIVATE static bool InYoungGenerationForStickyMarkbits(
+      Tagged<HeapObject> object);
 };
 
 }  // namespace v8::internal

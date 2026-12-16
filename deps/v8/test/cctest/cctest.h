@@ -38,8 +38,10 @@
 #include "src/execution/isolate-inl.h"
 #include "src/execution/simulator.h"
 #include "src/heap/factory.h"
+#include "src/heap/local-heap-inl.h"
 #include "src/objects/js-function.h"
 #include "src/objects/objects.h"
+#include "src/sandbox/sandboxable-thread.h"
 #include "src/zone/accounting-allocator.h"
 
 namespace v8 {
@@ -245,7 +247,7 @@ class CcTest {
 // thread fuzzing test.  In the thread fuzzing test it will
 // pseudorandomly select a successor thread and switch execution
 // to that thread, suspending the current test.
-class ApiTestFuzzer: public v8::base::Thread {
+class ApiTestFuzzer : public v8::internal::SandboxableThread {
  public:
   ~ApiTestFuzzer() override = default;
 
@@ -275,7 +277,7 @@ class ApiTestFuzzer: public v8::base::Thread {
 
  private:
   explicit ApiTestFuzzer(int num)
-      : Thread(Options("ApiTestFuzzer")),
+      : SandboxableThread(Options("ApiTestFuzzer")),
         test_number_(num),
         gate_(0),
         active_(true) {}
@@ -465,11 +467,6 @@ static inline v8::MaybeLocal<v8::Script> v8_try_compile(const char* x) {
   return v8_try_compile(v8_str(x));
 }
 
-static inline int32_t v8_run_int32value(v8::Local<v8::Script> script) {
-  v8::Local<v8::Context> context = CcTest::isolate()->GetCurrentContext();
-  return script->Run(context).ToLocalChecked()->Int32Value(context).FromJust();
-}
-
 static inline v8::Local<v8::Script> CompileWithOrigin(
     v8::Local<v8::String> source, v8::Local<v8::String> origin_url,
     bool is_shared_cross_origin) {
@@ -512,6 +509,10 @@ static inline v8::Local<v8::Value> CompileRunChecked(v8::Isolate* isolate,
   return script->Run(context).ToLocalChecked();
 }
 
+static inline v8::Local<v8::Value> CompileRunChecked(const char* source) {
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
+  return CompileRunChecked(isolate, source);
+}
 
 static inline v8::Local<v8::Value> CompileRun(v8::Local<v8::String> source) {
   v8::Local<v8::Value> result;
@@ -529,6 +530,22 @@ static inline v8::Local<v8::Value> CompileRun(const char* source) {
   return CompileRun(v8_str(source));
 }
 
+static inline int32_t v8_run_int32value(v8::Local<v8::Script> script) {
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
+  v8::Local<v8::Context> context = isolate->GetCurrentContext();
+  return script->Run(context).ToLocalChecked()->Int32Value(context).FromJust();
+}
+
+static inline int32_t v8_run_int32(const char* source) {
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
+  v8::Local<v8::Context> context = isolate->GetCurrentContext();
+  return CompileRunChecked(isolate, source)->Int32Value(context).FromJust();
+}
+
+static inline bool v8_run_bool(const char* source) {
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
+  return CompileRunChecked(isolate, source)->BooleanValue(isolate);
+}
 
 static inline v8::Local<v8::Value> CompileRun(
     v8::Local<v8::Context> context, v8::ScriptCompiler::Source* script_source,
@@ -578,10 +595,14 @@ static inline v8::Local<v8::Value> CompileRunWithOrigin(
 class StreamerThread : public v8::base::Thread {
  public:
   static void StartThreadForTaskAndJoin(
-      v8::ScriptCompiler::ScriptStreamingTask* task) {
+      v8::ScriptCompiler::ScriptStreamingTask* task,
+      i::Isolate* i_isolate = CcTest::i_isolate()) {
     StreamerThread thread(task);
     CHECK(thread.Start());
-    thread.Join();
+    {
+      i_isolate->main_thread_local_heap()->ExecuteWhileParked(
+          [&thread]() { thread.Join(); });
+    }
   }
 
   explicit StreamerThread(v8::ScriptCompiler::ScriptStreamingTask* task)

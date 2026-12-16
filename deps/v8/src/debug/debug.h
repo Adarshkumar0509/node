@@ -11,7 +11,6 @@
 #include <vector>
 
 #include "src/base/enum-set.h"
-#include "src/base/platform/elapsed-timer.h"
 #include "src/codegen/source-position-table.h"
 #include "src/common/globals.h"
 #include "src/debug/debug-interface.h"
@@ -28,10 +27,13 @@ namespace internal {
 // Forward declarations.
 class AbstractCode;
 class DebugScope;
+class DebugScriptScopeInfo;
+class EphemeronHashTable;
 class InterpretedFrame;
 class JavaScriptFrame;
 class JSGeneratorObject;
 class StackFrame;
+class ProtectedFixedArray;
 
 // Step actions.
 enum StepAction : int8_t {
@@ -89,7 +91,6 @@ class BreakLocation {
 
   int generator_suspend_id() { return generator_suspend_id_; }
   int position() const { return position_; }
-  int code_offset() const { return code_offset_; }
 
   debug::BreakLocationType type() const;
 
@@ -255,9 +256,16 @@ class V8_EXPORT_PRIVATE Debug {
   void OnDebugBreak(DirectHandle<FixedArray> break_points_hit,
                     StepAction stepAction,
                     debug::BreakReasons break_reasons = {});
+  // Must only be called for breaks that are caused purely by stepping (i.e.
+  // not by breakpoints, debugger statements, scheduled pauses, asserts, ...)
+  // after stepping was cleared. If the current location is covered by the skip
+  // list of the last StepInto/StepOver, stepping is re-armed and true is
+  // returned. In that case the caller must not pause.
+  bool ContinueSteppingIfSkipped(StepAction last_step_action);
   debug::DebugDelegate::ActionAfterInstrumentation OnInstrumentationBreak();
 
-  std::optional<Tagged<Object>> OnThrow(DirectHandle<Object> exception)
+  std::optional<Tagged<Object>> OnThrow(DirectHandle<Object> exception,
+                                        bool is_stack_overflow = false)
       V8_WARN_UNUSED_RESULT;
   void OnPromiseReject(DirectHandle<Object> promise,
                        DirectHandle<Object> value);
@@ -306,6 +314,9 @@ class V8_EXPORT_PRIVATE Debug {
   void RemoveBreakpointForWasmScript(DirectHandle<Script> script, int id);
 
   void RecordWasmScriptWithBreakpoints(DirectHandle<Script> script);
+  DirectHandle<WeakArrayList> wasm_scripts_with_break_points() const {
+    return wasm_scripts_with_break_points_;
+  }
 #endif  // V8_ENABLE_WEBASSEMBLY
 
   // Find breakpoints from the debug info and the break location and check
@@ -342,6 +353,7 @@ class V8_EXPORT_PRIVATE Debug {
                             const int end);
   bool IsBlackboxed(DirectHandle<SharedFunctionInfo> shared);
   bool ShouldBeSkipped();
+  bool ShouldEnterFunction(DirectHandle<SharedFunctionInfo> shared);
 
   bool CanBreakAtEntry(DirectHandle<SharedFunctionInfo> shared);
 
@@ -349,7 +361,7 @@ class V8_EXPORT_PRIVATE Debug {
 
   // Returns whether the operation succeeded.
   bool EnsureBreakInfo(Handle<SharedFunctionInfo> shared);
-  void CreateBreakInfo(DirectHandle<SharedFunctionInfo> shared);
+  bool CreateBreakInfo(DirectHandle<SharedFunctionInfo> shared);
   Handle<DebugInfo> GetOrCreateDebugInfo(
       DirectHandle<SharedFunctionInfo> shared);
 
@@ -381,14 +393,6 @@ class V8_EXPORT_PRIVATE Debug {
   // Walks the call stack to see if any frames are not ignore listed.
   bool AllFramesOnStackAreBlackboxed();
 
-  // Set new script source, throw an exception if error occurred. When preview
-  // is true: try to set source, throw exception if any without actual script
-  // change. stack_changed is true if after editing script on pause stack is
-  // changed and client should request stack trace again.
-  bool SetScriptSource(Handle<Script> script, Handle<String> source,
-                       bool preview, bool allow_top_frame_live_editing,
-                       debug::LiveEditResult* result);
-
   int GetFunctionDebuggingId(DirectHandle<JSFunction> function);
 
   // Threading support.
@@ -417,11 +421,12 @@ class V8_EXPORT_PRIVATE Debug {
   void PrepareBuiltinForSideEffectCheck(Isolate* isolate, Builtin id);
 
   bool PerformSideEffectCheckForAccessor(
-      DirectHandle<AccessorInfo> accessor_info, DirectHandle<Object> receiver,
+      DirectHandle<AccessorInfo> accessor_info, DirectHandle<Object> holder,
       AccessorComponent component);
   bool PerformSideEffectCheckForCallback(Handle<FunctionTemplateInfo> function);
   bool PerformSideEffectCheckForInterceptor(
       DirectHandle<InterceptorInfo> interceptor_info);
+  void FailSideEffectCheckForDeferredModuleEvaluation();
 
   bool PerformSideEffectCheckAtBytecode(InterpretedFrame* frame);
   bool PerformSideEffectCheckForObject(DirectHandle<Object> object);
@@ -462,7 +467,19 @@ class V8_EXPORT_PRIVATE Debug {
     return thread_local_.break_on_next_function_call_;
   }
 
+  void set_step_over_enters_functions(bool value) {
+    thread_local_.step_over_enters_functions_ = value;
+  }
+  // Whether the current StepOver enters functions selected by the delegate.
+  bool step_over_enters_functions() const {
+    return thread_local_.last_step_action_ == StepOver &&
+           thread_local_.step_over_enters_functions_;
+  }
+
   bool scheduled_break_on_function_call() const {
+    return !thread_local_.scheduled_break_on_next_function_call_.empty();
+  }
+  v8::debug::BreakReasons scheduled_break_on_next_function_call() const {
     return thread_local_.scheduled_break_on_next_function_call_;
   }
 
@@ -491,9 +508,6 @@ class V8_EXPORT_PRIVATE Debug {
 
   void RemoveBreakInfoAndMaybeFree(DirectHandle<DebugInfo> debug_info);
 
-  // Stops the timer for the top-most `DebugScope` and records a UMA event.
-  void NotifyDebuggerPausedEventSent();
-
   static char* Iterate(RootVisitor* v, char* thread_storage);
 
   // Clear information pertaining to break location muting.
@@ -505,6 +519,14 @@ class V8_EXPORT_PRIVATE Debug {
 
   uint64_t IsolateId() const { return isolate_id_; }
   void SetIsolateId(uint64_t id) { isolate_id_ = id; }
+
+  bool IsTemporaryObject(DirectHandle<HeapObject> object) const;
+
+  DirectHandle<DebugScriptScopeInfo> GetScriptScopeInfo(
+      DirectHandle<Script> script);
+  void SetScriptScopeInfo(DirectHandle<Script> script,
+                          DirectHandle<DebugScriptScopeInfo> info);
+  void ClearScriptScopeInfos();
 
  private:
   explicit Debug(Isolate* isolate);
@@ -533,7 +555,8 @@ class V8_EXPORT_PRIVATE Debug {
 
   void OnException(DirectHandle<Object> exception,
                    MaybeDirectHandle<JSPromise> promise,
-                   v8::debug::ExceptionType exception_type);
+                   v8::debug::ExceptionType exception_type,
+                   bool is_stack_overflow = false);
 
   void ProcessCompileEvent(bool has_compile_error, DirectHandle<Script> script);
 
@@ -545,9 +568,12 @@ class V8_EXPORT_PRIVATE Debug {
   void ClearBreakPoints(Handle<DebugInfo> debug_info);
   // Clear all code from instrumentation.
   void ClearAllBreakPoints();
-  // Instrument a function with one-shots.
+  // Instrument a function with one-shots. Blackboxed functions are ignored.
   void FloodWithOneShot(Handle<SharedFunctionInfo> function,
                         bool returns_only = false);
+  // Same as {FloodWithOneShot}, but also instruments blackboxed functions.
+  void FloodWithOneShotIncludingBlackboxed(Handle<SharedFunctionInfo> function,
+                                           bool returns_only = false);
   // Clear all one-shot instrumentations, but restore break points.
   void ClearOneShot();
 
@@ -560,8 +586,6 @@ class V8_EXPORT_PRIVATE Debug {
   void ActivateStepOut(StackFrame* frame);
   bool IsBreakOnInstrumentation(Handle<DebugInfo> debug_info,
                                 const BreakLocation& location);
-  bool IsBreakOnDebuggerStatement(DirectHandle<SharedFunctionInfo> function,
-                                  const BreakLocation& location);
   MaybeHandle<FixedArray> CheckBreakPoints(Handle<DebugInfo> debug_info,
                                            BreakLocation* location,
                                            bool* has_break_points);
@@ -605,8 +629,6 @@ class V8_EXPORT_PRIVATE Debug {
   bool hook_on_function_call_;
   // Suppress debug events.
   bool is_suppressed_;
-  // Running liveedit.
-  bool running_live_edit_ = false;
   // Do not trigger debug break events.
   bool break_disabled_;
   // Do not break on break points.
@@ -646,6 +668,11 @@ class V8_EXPORT_PRIVATE Debug {
     // If set then we need to repeat StepOut action at return.
     bool fast_forward_to_return_;
 
+    // If set, StepOver also enters functions selected by the delegate. Set by
+    // every step command and not reset by ClearStepping, so that re-prepared
+    // steps keep it.
+    bool step_over_enters_functions_;
+
     // Source statement position from last step next action.
     int last_statement_position_;
 
@@ -671,10 +698,10 @@ class V8_EXPORT_PRIVATE Debug {
     // debugger to break on next function call.
     bool break_on_next_function_call_;
 
-    // This flag is true when we break via stack check (BreakReason::kScheduled)
-    // We don't stay paused there but instead "step in" to the function similar
-    // to what "BreakOnNextFunctionCall" does.
-    bool scheduled_break_on_next_function_call_;
+    // Non-empty when we break via stack check (BreakReason::kScheduled or
+    // BreakReason::kOOM). We don't stay paused there but instead "step in" to
+    // the function similar to what "BreakOnNextFunctionCall" does.
+    v8::debug::BreakReasons scheduled_break_on_next_function_call_;
 
     // Frame ID for the frame that needs to be restarted. StackFrameId::NO_ID
     // otherwise. The unwinder uses the id to restart execution in this frame
@@ -709,6 +736,10 @@ class V8_EXPORT_PRIVATE Debug {
   IndirectHandle<WeakArrayList> wasm_scripts_with_break_points_;
 #endif  // V8_ENABLE_WEBASSEMBLY
 
+  // Ephemeron table caching DebugScriptScopeInfo for Scripts.
+  // This is a global handle, lazily initialized.
+  IndirectHandle<EphemeronHashTable> script_scope_infos_;
+
   // This is a part of machinery for allowing to ignore side effects for one
   // call to this API function. See Function::NewInstanceWithSideEffectType().
   // Since the FunctionTemplateInfo is allowlisted right before the call to
@@ -727,10 +758,10 @@ class V8_EXPORT_PRIVATE Debug {
   friend class DebugScope;
   friend class DisableBreak;
   friend class DisableTemporaryObjectTracking;
-  friend class LiveEdit;
   friend class SuppressDebug;
 
-  friend DirectHandle<FixedArray> GetDebuggedFunctions();  // In test-debug.cc
+  friend DirectHandle<ProtectedFixedArray>
+  GetDebuggedFunctions();                            // In test-debug.cc
   friend void CheckDebuggerUnloaded();               // In test-debug.cc
 };
 
@@ -743,8 +774,6 @@ class V8_NODISCARD DebugScope {
 
   void set_terminate_on_resume();
 
-  base::TimeDelta ElapsedTimeSinceCreation();
-
  private:
   Isolate* isolate() { return debug_->isolate_; }
 
@@ -754,10 +783,6 @@ class V8_NODISCARD DebugScope {
   PostponeInterruptsScope no_interrupts_;
   // This is used as a boolean.
   bool terminate_on_resume_ = false;
-
-  // Measures (for UMA) the duration beginning when we enter this `DebugScope`
-  // until we potentially send a "Debugger.paused" response in the inspector.
-  base::ElapsedTimer timer_;
 };
 
 // This scope is used to handle return values in nested debug break points.

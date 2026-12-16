@@ -17,6 +17,7 @@
 
 namespace v8 {
 namespace internal {
+namespace regexp {
 
 /*
  * This assembler uses the following register assignment convention
@@ -102,12 +103,11 @@ const int RegExpMacroAssemblerS390::kRegExpCodeSize;
 RegExpMacroAssemblerS390::RegExpMacroAssemblerS390(Isolate* isolate, Zone* zone,
                                                    Mode mode,
                                                    int registers_to_save)
-    : NativeRegExpMacroAssembler(isolate, zone),
+    : NativeRegExpMacroAssembler(isolate, zone, mode),
       masm_(std::make_unique<MacroAssembler>(
-          isolate, CodeObjectRequired::kYes,
+          isolate, CodeObjectRequired{true},
           NewAssemblerBuffer(kRegExpCodeSize))),
       no_root_array_scope_(masm_.get()),
-      mode_(mode),
       num_registers_(registers_to_save),
       num_saved_registers_(registers_to_save),
       entry_label_(),
@@ -140,10 +140,6 @@ RegExpMacroAssemblerS390::~RegExpMacroAssemblerS390() {
   fallback_label_.Unuse();
 }
 
-int RegExpMacroAssemblerS390::stack_limit_slack_slot_count() {
-  return RegExpStack::kStackLimitSlackSlotCount;
-}
-
 void RegExpMacroAssemblerS390::AdvanceCurrentPosition(int by) {
   if (by != 0) {
     __ AddS64(current_input_offset(), Operand(by * char_size()));
@@ -154,7 +150,7 @@ void RegExpMacroAssemblerS390::AdvanceRegister(int reg, int by) {
   DCHECK_LE(0, reg);
   DCHECK_GT(num_registers_, reg);
   if (by != 0) {
-    if (CpuFeatures::IsSupported(GENERAL_INSTR_EXT) && is_int8(by)) {
+    if (is_int8(by)) {
       __ agsi(register_location(reg), Operand(by));
     } else {
       __ LoadU64(r2, register_location(reg), r0);
@@ -262,7 +258,7 @@ void RegExpMacroAssemblerS390::CheckNotBackReferenceIgnoreCase(
     BranchOrBacktrack(gt, on_no_match);
   }
 
-  if (mode_ == LATIN1) {
+  if (mode() == LATIN1) {
     Label success;
     Label fail;
     Label loop_check;
@@ -325,7 +321,7 @@ void RegExpMacroAssemblerS390::CheckNotBackReferenceIgnoreCase(
     }
     __ AddS64(current_input_offset(), r1);
   } else {
-    DCHECK(mode_ == UC16);
+    DCHECK(mode() == UC16);
     int argument_count = 4;
     __ PrepareCallCFunction(argument_count, r4);
 
@@ -414,11 +410,11 @@ void RegExpMacroAssemblerS390::CheckNotBackReference(int start_reg,
 
   Label loop;
   __ bind(&loop);
-  if (mode_ == LATIN1) {
+  if (mode() == LATIN1) {
     __ LoadU8(r5, MemOperand(r2, r1));
     __ LoadU8(r6, MemOperand(r4, r1));
   } else {
-    DCHECK(mode_ == UC16);
+    DCHECK(mode() == UC16);
     __ LoadU16(r5, MemOperand(r2, r1));
     __ LoadU16(r6, MemOperand(r4, r1));
   }
@@ -531,7 +527,7 @@ void RegExpMacroAssemblerS390::CheckBitInTable(Handle<ByteArray> table,
                                                Label* on_bit_set) {
   __ mov(r2, Operand(table));
   Register index = current_character();
-  if (mode_ != LATIN1 || kTableMask != String::kMaxOneByteCharCode) {
+  if (mode() != LATIN1 || kTableMask != String::kMaxOneByteCharCode) {
     __ AndP(r3, current_character(), Operand(kTableSize - 1));
     index = r3;
   }
@@ -543,55 +539,55 @@ void RegExpMacroAssemblerS390::CheckBitInTable(Handle<ByteArray> table,
 
 void RegExpMacroAssemblerS390::SkipUntilBitInTable(
     int cp_offset, Handle<ByteArray> table, Handle<ByteArray> nibble_table,
-    int advance_by, Label* on_match, Label* on_no_match) {
+    int advance_by, int bounds_check_offset, Label* on_match,
+    Label* on_no_match) {
   // TODO(pthier): Optimize. Table can be loaded outside of the loop.
   Label again;
   Bind(&again);
-  LoadCurrentCharacter(cp_offset, on_no_match, true);
+  LoadCurrentCharacter(cp_offset, on_no_match, true, 1, bounds_check_offset);
   CheckBitInTable(table, on_match);
   AdvanceCurrentPosition(advance_by);
   GoTo(&again);
 }
 
-bool RegExpMacroAssemblerS390::CheckSpecialClassRanges(
+void RegExpMacroAssemblerS390::CheckSpecialClassRanges(
     StandardCharacterSet type, Label* on_no_match) {
+  DCHECK(CanOptimizeSpecialClassRanges(type));
   // Range checks (c in min..max) are generally implemented by an unsigned
   // (c - min) <= (max - min) check
   // TODO(jgruber): No custom implementation (yet): s(UC16), S(UC16).
   switch (type) {
-    case StandardCharacterSet::kWhitespace:
+    case StandardCharacterSet::kWhitespace: {
       // Match space-characters.
-      if (mode_ == LATIN1) {
-        // One byte space characters are '\t'..'\r', ' ' and \u00a0.
-        Label success;
-        __ CmpS64(current_character(), Operand(' '));
-        __ beq(&success);
-        // Check range 0x09..0x0D.
-        __ SubS64(r2, current_character(), Operand('\t'));
-        __ CmpU64(r2, Operand('\r' - '\t'));
-        __ ble(&success);
-        // \u00a0 (NBSP).
-        __ CmpU64(r2, Operand(0x00A0 - '\t'));
-        BranchOrBacktrack(ne, on_no_match);
-        __ bind(&success);
-        return true;
-      }
-      return false;
+      DCHECK_EQ(mode(), LATIN1);
+      // One byte space characters are '\t'..'\r', ' ' and \u00a0.
+      Label success;
+      __ CmpS64(current_character(), Operand(' '));
+      __ beq(&success);
+      // Check range 0x09..0x0D.
+      __ SubS64(r2, current_character(), Operand('\t'));
+      __ CmpU64(r2, Operand('\r' - '\t'));
+      __ ble(&success);
+      // \u00a0 (NBSP).
+      __ CmpU64(r2, Operand(0x00A0 - '\t'));
+      BranchOrBacktrack(ne, on_no_match);
+      __ bind(&success);
+      break;
+    }
     case StandardCharacterSet::kNotWhitespace:
-      // The emitted code for generic character classes is good enough.
-      return false;
+      UNREACHABLE();
     case StandardCharacterSet::kDigit:
       // Match ASCII digits ('0'..'9')
       __ SubS64(r2, current_character(), Operand('0'));
       __ CmpU64(r2, Operand('9' - '0'));
       BranchOrBacktrack(gt, on_no_match);
-      return true;
+      break;
     case StandardCharacterSet::kNotDigit:
       // Match non ASCII-digits
       __ SubS64(r2, current_character(), Operand('0'));
       __ CmpU64(r2, Operand('9' - '0'));
       BranchOrBacktrack(le, on_no_match);
-      return true;
+      break;
     case StandardCharacterSet::kNotLineTerminator: {
       // Match non-newlines (not 0x0A('\n'), 0x0D('\r'), 0x2028 and 0x2029)
       __ XorP(r2, current_character(), Operand(0x01));
@@ -599,7 +595,7 @@ bool RegExpMacroAssemblerS390::CheckSpecialClassRanges(
       __ SubS64(r2, Operand(0x0B));
       __ CmpU64(r2, Operand(0x0C - 0x0B));
       BranchOrBacktrack(le, on_no_match);
-      if (mode_ == UC16) {
+      if (mode() == UC16) {
         // Compare original value to 0x2028 and 0x2029, using the already
         // computed (current_char ^ 0x01 - 0x0B). I.e., check for
         // 0x201D (0x2028 - 0x0B) or 0x201E.
@@ -607,7 +603,7 @@ bool RegExpMacroAssemblerS390::CheckSpecialClassRanges(
         __ CmpU64(r2, Operand(1));
         BranchOrBacktrack(le, on_no_match);
       }
-      return true;
+      break;
     }
     case StandardCharacterSet::kLineTerminator: {
       // Match newlines (0x0A('\n'), 0x0D('\r'), 0x2028 and 0x2029)
@@ -615,7 +611,7 @@ bool RegExpMacroAssemblerS390::CheckSpecialClassRanges(
       // See if current character is '\n'^1 or '\r'^1, i.e., 0x0B or 0x0C
       __ SubS64(r2, Operand(0x0B));
       __ CmpU64(r2, Operand(0x0C - 0x0B));
-      if (mode_ == LATIN1) {
+      if (mode() == LATIN1) {
         BranchOrBacktrack(gt, on_no_match);
       } else {
         Label done;
@@ -628,10 +624,10 @@ bool RegExpMacroAssemblerS390::CheckSpecialClassRanges(
         BranchOrBacktrack(gt, on_no_match);
         __ bind(&done);
       }
-      return true;
+      break;
     }
     case StandardCharacterSet::kWord: {
-      if (mode_ != LATIN1) {
+      if (mode() != LATIN1) {
         // Table is 1256 entries, so all LATIN1 characters can be tested.
         __ CmpS64(current_character(), Operand('z'));
         BranchOrBacktrack(gt, on_no_match);
@@ -641,11 +637,11 @@ bool RegExpMacroAssemblerS390::CheckSpecialClassRanges(
       __ LoadU8(r2, MemOperand(r2, current_character()));
       __ CmpU64(r2, Operand::Zero());
       BranchOrBacktrack(eq, on_no_match);
-      return true;
+      break;
     }
     case StandardCharacterSet::kNotWord: {
       Label done;
-      if (mode_ != LATIN1) {
+      if (mode() != LATIN1) {
         // Table is 256 entries, so all LATIN characters can be tested.
         __ CmpU64(current_character(), Operand('z'));
         __ bgt(&done);
@@ -655,14 +651,14 @@ bool RegExpMacroAssemblerS390::CheckSpecialClassRanges(
       __ LoadU8(r2, MemOperand(r2, current_character()));
       __ CmpU64(r2, Operand::Zero());
       BranchOrBacktrack(ne, on_no_match);
-      if (mode_ != LATIN1) {
+      if (mode() != LATIN1) {
         __ bind(&done);
       }
-      return true;
+      break;
     }
     case StandardCharacterSet::kEverything:
       // Match any character.
-      return true;
+      break;
   }
 }
 
@@ -672,26 +668,20 @@ void RegExpMacroAssemblerS390::Fail() {
 }
 
 void RegExpMacroAssemblerS390::LoadRegExpStackPointerFromMemory(Register dst) {
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_stack_pointer(isolate());
-  __ mov(dst, Operand(ref));
-  __ LoadU64(dst, MemOperand(dst));
+  __ mov(dst, Operand(regexp_stack_thread_local()));
+  __ LoadU64(dst, MemOperand(dst, Stack::kStackPointerOffset));
 }
 
 void RegExpMacroAssemblerS390::StoreRegExpStackPointerToMemory(
     Register src, Register scratch) {
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_stack_pointer(isolate());
-  __ mov(scratch, Operand(ref));
-  __ StoreU64(src, MemOperand(scratch));
+  __ mov(scratch, Operand(regexp_stack_thread_local()));
+  __ StoreU64(src, MemOperand(scratch, Stack::kStackPointerOffset));
 }
 
 void RegExpMacroAssemblerS390::PushRegExpBasePointer(Register stack_pointer,
                                                      Register scratch) {
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_memory_top_address(isolate());
-  __ mov(scratch, Operand(ref));
-  __ LoadU64(scratch, MemOperand(scratch));
+  __ mov(scratch, Operand(regexp_stack_thread_local()));
+  __ LoadU64(scratch, MemOperand(scratch, Stack::kMemoryTopOffset));
   __ SubS64(scratch, stack_pointer, scratch);
   __ StoreU64(scratch,
               MemOperand(frame_pointer(), kRegExpStackBasePointerOffset));
@@ -699,18 +689,16 @@ void RegExpMacroAssemblerS390::PushRegExpBasePointer(Register stack_pointer,
 
 void RegExpMacroAssemblerS390::PopRegExpBasePointer(Register stack_pointer_out,
                                                     Register scratch) {
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_memory_top_address(isolate());
   __ LoadU64(stack_pointer_out,
              MemOperand(frame_pointer(), kRegExpStackBasePointerOffset));
-  __ mov(scratch, Operand(ref));
-  __ LoadU64(scratch, MemOperand(scratch));
+  __ mov(scratch, Operand(regexp_stack_thread_local()));
+  __ LoadU64(scratch, MemOperand(scratch, Stack::kMemoryTopOffset));
   __ AddS64(stack_pointer_out, stack_pointer_out, scratch);
   StoreRegExpStackPointerToMemory(stack_pointer_out, scratch);
 }
 
 DirectHandle<HeapObject> RegExpMacroAssemblerS390::GetCode(
-    DirectHandle<String> source, RegExpFlags flags) {
+    DirectHandle<RegExpData> re_data, Flags flags) {
   Label return_r2;
 
   // Finalize code - write the entry point code now we know how many
@@ -809,7 +797,16 @@ DirectHandle<HeapObject> RegExpMacroAssemblerS390::GetCode(
   // memory when returning from this irregexp code object.
   PushRegExpBasePointer(backtrack_stackpointer(), r3);
 
-  {
+  // Skip the JS stack guard check for patterns whose register file fits within
+  // the stack limit's guaranteed slack: allocating it then can never push the
+  // stack past the point the check would catch, so the check is pure overhead
+  // on every match. This is the same slack that lets optimized JS elide the
+  // entry stack check for small leaf frames (see the static_assert and
+  // CodeGenerator::ShouldApplyOffsetToStackCheck).
+  static constexpr int kMaxRegistersWithoutStackCheck = 32;
+  static_assert(kMaxRegistersWithoutStackCheck * kSystemPointerSize <=
+                kStackLimitSlackForDeoptimizationInBytes);
+  if (num_registers_ > kMaxRegistersWithoutStackCheck) {
     // Check if we have space on the stack for registers.
     Label stack_limit_hit, stack_ok;
 
@@ -832,10 +829,12 @@ DirectHandle<HeapObject> RegExpMacroAssemblerS390::GetCode(
     __ b(&return_r2);
 
     __ bind(&stack_limit_hit);
+    StoreRegExpStackPointerToMemory(backtrack_stackpointer(), r3);
     CallCheckStackGuardState(r2, extra_space_for_variables);
     __ CmpS64(r2, Operand::Zero());
     // If returned value is non-zero, we exit with the returned value as result.
     __ bne(&return_r2);
+    LoadRegExpStackPointerFromMemory(backtrack_stackpointer());
 
     __ bind(&stack_ok);
   }
@@ -854,7 +853,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerS390::GetCode(
   // (effectively string position -1).
   __ mov(r1, r4);
   __ SubS64(r1, current_input_offset(), Operand(char_size()));
-  if (mode_ == UC16) {
+  if (mode() == UC16) {
     __ ShiftLeftU64(r0, r3, Operand(1));
     __ SubS64(r1, r1, r0);
   } else {
@@ -916,7 +915,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerS390::GetCode(
       __ LoadU64(r4, MemOperand(frame_pointer(), kStartIndexOffset));
       __ SubS64(r0, end_of_input_address(), r0);
       // r0 is length of input in bytes.
-      if (mode_ == UC16) {
+      if (mode() == UC16) {
         __ ShiftRightU64(r0, r0, Operand(1));
       }
       // r0 is length of input in characters.
@@ -932,7 +931,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerS390::GetCode(
         if ((false) && i < num_saved_registers_ - 4) {
           // TODO(john.yan): Can be optimized by SIMD instructions
           __ LoadMultipleP(r3, r6, register_location(i + 3));
-          if (mode_ == UC16) {
+          if (mode() == UC16) {
             __ ShiftRightS64(r3, r3, Operand(1));
             __ ShiftRightS64(r4, r4, Operand(1));
             __ ShiftRightS64(r5, r5, Operand(1));
@@ -953,7 +952,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerS390::GetCode(
           i += 4;
         } else {
           __ LoadMultipleP(r3, r4, register_location(i + 1));
-          if (mode_ == UC16) {
+          if (mode() == UC16) {
             __ ShiftRightS64(r3, r3, Operand(1));
             __ ShiftRightS64(r4, r4, Operand(1));
           }
@@ -1010,7 +1009,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerS390::GetCode(
         // Advance current position after a zero-length match.
         Label advance;
         __ bind(&advance);
-        __ AddS64(current_input_offset(), Operand((mode_ == UC16) ? 2 : 1));
+        __ AddS64(current_input_offset(), Operand((mode() == UC16) ? 2 : 1));
         if (global_unicode()) CheckNotInSurrogatePair(0, &advance);
       }
 
@@ -1126,8 +1125,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerS390::GetCode(
           .set_self_reference(masm_->CodeObject())
           .set_empty_source_position_table()
           .Build();
-  PROFILE(masm_->isolate(),
-          RegExpCodeCreateEvent(Cast<AbstractCode>(code), source, flags));
+  LogCode(masm_->isolate(), code, re_data, flags);
   return Cast<HeapObject>(code);
 }
 
@@ -1200,19 +1198,15 @@ void RegExpMacroAssemblerS390::ReadCurrentPositionFromRegister(int reg) {
 }
 
 void RegExpMacroAssemblerS390::WriteStackPointerToRegister(int reg) {
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_memory_top_address(isolate());
-  __ mov(r3, Operand(ref));
-  __ LoadU64(r3, MemOperand(r3));
+  __ mov(r3, Operand(regexp_stack_thread_local()));
+  __ LoadU64(r3, MemOperand(r3, Stack::kMemoryTopOffset));
   __ SubS64(r2, backtrack_stackpointer(), r3);
   __ StoreU64(r2, register_location(reg));
 }
 
 void RegExpMacroAssemblerS390::ReadStackPointerFromRegister(int reg) {
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_memory_top_address(isolate());
-  __ mov(r2, Operand(ref));
-  __ LoadU64(r2, MemOperand(r2));
+  __ mov(r2, Operand(regexp_stack_thread_local()));
+  __ LoadU64(r2, MemOperand(r2, Stack::kMemoryTopOffset));
   __ LoadU64(backtrack_stackpointer(), register_location(reg), r0);
   __ AddS64(backtrack_stackpointer(), backtrack_stackpointer(), r2);
 }
@@ -1345,8 +1339,8 @@ int RegExpMacroAssemblerS390::CheckStackGuardState(Address* return_address,
                                                    Address raw_code,
                                                    Address re_frame,
                                                    uintptr_t extra_space) {
-  Tagged<InstructionStream> re_code =
-      SbxCast<InstructionStream>(Tagged<Object>(raw_code));
+  Tagged<InstructionStream> re_code = SbxCast<InstructionStream>(
+      TrustedCast<TrustedObject>(Tagged<Object>(raw_code)));
   return NativeRegExpMacroAssembler::CheckStackGuardState(
       frame_entry<Isolate*>(re_frame, kIsolateOffset),
       frame_entry<intptr_t>(re_frame, kStartIndexOffset),
@@ -1461,10 +1455,8 @@ void RegExpMacroAssemblerS390::CheckPreemption() {
 }
 
 void RegExpMacroAssemblerS390::CheckStackLimit() {
-  ExternalReference stack_limit =
-      ExternalReference::address_of_regexp_stack_limit_address(isolate());
-  __ mov(r2, Operand(stack_limit));
-  __ CmpU64(backtrack_stackpointer(), MemOperand(r2));
+  __ mov(r2, Operand(regexp_stack_thread_local()));
+  __ CmpU64(backtrack_stackpointer(), MemOperand(r2, Stack::kLimitOffset));
   SafeCall(&stack_overflow_label_, le);
 }
 
@@ -1472,10 +1464,9 @@ void RegExpMacroAssemblerS390::AssertAboveStackLimitMinusSlack() {
   DCHECK(v8_flags.slow_debug_code);
   Label no_stack_overflow;
   ASM_CODE_COMMENT_STRING(masm_.get(), "AssertAboveStackLimitMinusSlack");
-  auto l = ExternalReference::address_of_regexp_stack_limit_address(isolate());
-  __ mov(r2, Operand(l));
-  __ LoadU64(r2, MemOperand(r2));
-  __ SubS64(r2, r2, Operand(RegExpStack::kStackLimitSlackSize));
+  __ mov(r2, Operand(regexp_stack_thread_local()));
+  __ LoadU64(r2, MemOperand(r2, Stack::kLimitOffset));
+  __ SubS64(r2, r2, Operand(Stack::kStackLimitSlackSize));
   __ CmpU64(backtrack_stackpointer(), r2);
   __ bgt(&no_stack_overflow);
   __ DebugBreak();
@@ -1502,10 +1493,9 @@ void RegExpMacroAssemblerS390::CallCFunctionUsingStub(
   __ mov(code_pointer(), Operand(masm_->CodeObject()));
 }
 
-
 void RegExpMacroAssemblerS390::LoadCurrentCharacterUnchecked(int cp_offset,
                                                              int characters) {
-  if (mode_ == LATIN1) {
+  if (mode() == LATIN1) {
     // using load reverse for big-endian platforms
     if (characters == 4) {
       __ LoadU32LE(current_character(),
@@ -1522,7 +1512,7 @@ void RegExpMacroAssemblerS390::LoadCurrentCharacterUnchecked(int cp_offset,
                            cp_offset * char_size()));
     }
   } else {
-    DCHECK(mode_ == UC16);
+    DCHECK(mode() == UC16);
     if (characters == 2) {
       __ LoadU32(current_character(),
                 MemOperand(current_input_offset(), end_of_input_address(),
@@ -1543,6 +1533,7 @@ void RegExpMacroAssemblerS390::LoadCurrentCharacterUnchecked(int cp_offset,
 
 #undef __
 
+}  // namespace regexp
 }  // namespace internal
 }  // namespace v8
 

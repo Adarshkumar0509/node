@@ -13,22 +13,31 @@ const callbacks = {
   onEndpointClose() {},
   onSessionNew() {},
   onSessionClose() {},
+  onSessionApplication() {},
   onSessionDatagram() {},
   onSessionDatagramStatus() {},
   onSessionHandshake() {},
   onSessionPathValidation() {},
   onSessionTicket() {},
+  onSessionNewToken() {},
+  onSessionKeyLog() {},
+  onSessionQlog() {},
+  onSessionEarlyDataRejected() {},
+  onSessionOrigin() {},
+  onSessionGoaway() {},
   onSessionVersionNegotiation() {},
+  onStreamAvailable() {},
   onStreamCreated() {},
   onStreamBlocked() {},
   onStreamClose() {},
+  onStreamDrain() {},
   onStreamReset() {},
+  onStreamStopSending() {},
   onStreamHeaders() {},
   onStreamTrailers() {},
 };
 // Fail if any callback is missing
 for (const fn of Object.keys(callbacks)) {
-  // eslint-disable-next-line no-unused-vars
   const { [fn]: _, ...rest } = callbacks;
   assert.throws(() => quic.setCallbacks(rest), {
     code: 'ERR_MISSING_ARGS',

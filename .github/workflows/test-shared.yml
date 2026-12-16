@@ -12,25 +12,33 @@ on:
       - android-configure.py
       - android-patches/**
       - benchmarks/**
-      - codecov.yml
+      - deps/LIEF/**
       - deps/ada/**
       - deps/brotli/**
       - deps/cares/**
-      - deps/crates/**
       - deps/corepack/**
+      - deps/crates/**
       - deps/googletest/**
       - deps/histogram/**
       - deps/icu-small/**
       - deps/icu-tmp/**
+      - deps/libffi/**
       - deps/llhttp/**
+      - deps/merve/**
       - deps/nbytes/**
       - deps/nghttp2/**
       - deps/ngtcp2/**
       - deps/openssl/*/**
+      - deps/perfetto/**
       - deps/simdjson/**
       - deps/sqlite/**
       - deps/uv/**
       - deps/uvwasi/**
+      - deps/v8/third_party/abseil-cpp/**
+      - deps/v8/third_party/highway/**
+      - deps/v8/third_party/simdutf/**
+      - deps/v8/third_party/zlib/**
+      - '!deps/v8/third_party/zlib/google/compression_utils_portable.*'
       - deps/zlib/**
       - deps/zstd/**
       - doc/**
@@ -42,10 +50,13 @@ on:
       - '!tools/nix/**'
       - '!tools/v8/**'
       - '!tools/v8_gypfiles/**'
+      - tools/nix/list-requisites.sh
       - typings/**
       - vcbuild.bat
       - .**
+      - '!.nycrc'
       - '!.github/workflows/test-shared.yml'
+      - '!.github/workflows/build-shared.yml'
     types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches:
@@ -61,25 +72,33 @@ on:
       - android-configure.py
       - android-patches/**
       - benchmarks/**
-      - codecov.yml
+      - deps/LIEF/**
       - deps/ada/**
       - deps/brotli/**
       - deps/cares/**
-      - deps/crates/**
       - deps/corepack/**
+      - deps/crates/**
       - deps/googletest/**
       - deps/histogram/**
       - deps/icu-small/**
       - deps/icu-tmp/**
+      - deps/libffi/**
       - deps/llhttp/**
+      - deps/merve/**
       - deps/nbytes/**
       - deps/nghttp2/**
       - deps/ngtcp2/**
       - deps/openssl/*/**
+      - deps/perfetto/**
       - deps/simdjson/**
       - deps/sqlite/**
       - deps/uv/**
       - deps/uvwasi/**
+      - deps/v8/third_party/abseil-cpp/**
+      - deps/v8/third_party/highway/**
+      - deps/v8/third_party/simdutf/**
+      - deps/v8/third_party/zlib/**
+      - '!deps/v8/third_party/zlib/google/compression_utils_portable.*'
       - deps/zlib/**
       - deps/zstd/**
       - doc/**
@@ -91,17 +110,17 @@ on:
       - '!tools/nix/**'
       - '!tools/v8/**'
       - '!tools/v8_gypfiles/**'
+      - tools/nix/list-requisites.sh
       - typings/**
       - vcbuild.bat
       - .**
+      - '!.nycrc'
       - '!.github/workflows/test-shared.yml'
+      - '!.github/workflows/build-shared.yml'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
-
-env:
-  FLAKY_TESTS: keep_retrying
 
 permissions:
   contents: read
@@ -110,29 +129,25 @@ jobs:
   build-tarball:
     if: github.event.pull_request.draft == false
     name: ${{ github.event_name == 'workflow_dispatch' && 'Skipped job' || 'Build slim tarball' }}
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-slim
     steps:
-      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
-        if: ${{ github.event_name != 'workflow_dispatch' }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
       - name: Make tarball
-        if: ${{ github.event_name != 'workflow_dispatch' }}
         run: |
           export DATESTRING=$(date "+%Y-%m-%d")
           export COMMIT=$(git rev-parse --short=10 "$GITHUB_SHA")
-          ./configure && make tar -j4 SKIP_XZ=1 SKIP_SHARED_DEPS=1
+          ./configure && make tar -j4 SKIP_XZ=1 SKIP_SHARED_DEPS=1 GZIP_COMPRESSION=6
         env:
           DISTTYPE: nightly
 
       - name: Upload tarball artifact
-        if: ${{ github.event_name != 'workflow_dispatch' }}
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: tarballs
           path: '*.tar.gz'
-          compression-level: 0
+          archive: false
 
   build:
     needs: build-tarball
@@ -142,63 +157,124 @@ jobs:
         include:
           - runner: ubuntu-24.04
             system: x86_64-linux
-          - runner: ubuntu-24.04-arm
-            system: aarch64-linux
+          # built separately in build-aarch64-linux-v8
+          # - runner: ubuntu-24.04-arm
+          #   system: aarch64-linux
           - runner: macos-15-intel
             system: x86_64-darwin
           - runner: macos-latest
             system: aarch64-darwin
     name: '${{ matrix.system }}: with shared libraries'
-    runs-on: ${{ matrix.runner }}
+    uses: $/.github/workflows/build-shared.yml
+    with:
+      runner: ${{ matrix.runner }}
+      with-sccache: ${{ github.base_ref == 'main' || github.ref_name == 'main' }}
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+  build-aarch64-linux-v8:
+    needs: build-tarball
+    runs-on: ubuntu-24.04-arm
+    name: 'aarch64-linux: Cache V8 build'
+    outputs:
+      local-cache: ${{ steps.upload.outcome != 'skipped' && 'true' || '' }}
+      matrix: ${{ steps.query.outputs.matrix }}
+    env:
+      HAS_CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN && 'true' }}
     steps:
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
-        if: ${{ github.event_name != 'workflow_dispatch' }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: tarballs
           path: tarballs
 
       - name: Extract tarball
-        if: ${{ github.event_name != 'workflow_dispatch' }}
+        shell: bash
         run: |
           tar xzf tarballs/*.tar.gz -C "$RUNNER_TEMP"
           echo "TAR_DIR=$RUNNER_TEMP/$(basename tarballs/*.tar.gz .tar.gz)" >> "$GITHUB_ENV"
 
-      - uses: cachix/install-nix-action@4e002c8ec80594ecd40e759629461e26c8abed15  # v31.9.0
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877  # v32.1.0
         with:
           extra_nix_config: sandbox = true
 
-      - uses: cachix/cachix-action@0fc020193b5a1fa3ac4575aa3a7d3aa6a35435ad  # v16
+      - name: Evaluate V8 derivation, check its cache status
+        id: v8-drv
+        working-directory: ${{ env.TAR_DIR }}
+        run: ./tools/nix/check-v8-cache.sh >> "$GITHUB_OUTPUT"
+
+      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866  # v17
+        if: ${{ steps.v8-drv.outputs.cached != 'true' }}
         with:
           name: nodejs
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
-      - name: Configure sccache
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd  # v8.0.0
+      - name: Build V8 to cache it
+        if: ${{ steps.v8-drv.outputs.cached != 'true' }}
+        run: nix-store --export "$(nix-build "$V8_DRV")" > libv8-aarch64-linux.nar
+        env:
+          V8_DRV: ${{ steps.v8-drv.outputs.V8_DRV }}
+
+      - name: Upload libv8-aarch64-linux.nar
+        if: ${{ steps.v8-drv.outputs.cached != 'true' && env.HAS_CACHIX_AUTH_TOKEN != 'true' }}
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          script: |
-            core.exportVariable('SCCACHE_GHA_VERSION', 'on');
-            core.exportVariable('ACTIONS_CACHE_SERVICE_V2', 'on');
-            core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+          name: libv8-aarch64-linux.nar
+          path: libv8-aarch64-linux.nar
 
-      - name: Load shell.nix
-        if: github.event_name != 'workflow_dispatch'
+      - name: Collect matrix of support OpenSSL versions
+        id: query
         run: |
-          mv "$TAR_DIR"/*.nix .
-          mkdir tools
-          mv "$TAR_DIR"/tools/nix tools/.
+          {
+            printf 'matrix='
+            nix-instantiate --eval --strict --json -E "
+              let
+                matrix = import $TAR_DIR/tools/nix/openssl-matrix.nix {};
+              in
+              builtins.map (attr: { inherit attr; inherit (builtins.getAttr attr matrix) name; }) (builtins.attrNames matrix)
+            "
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Build Node.js and run tests
-        run: |
-          nix-shell \
-            -I nixpkgs=./tools/nix/pkgs.nix \
-            --pure --keep TAR_DIR --keep FLAKY_TESTS \
-            --keep SCCACHE_GHA_VERSION --keep ACTIONS_CACHE_SERVICE_V2 --keep ACTIONS_RESULTS_URL --keep ACTIONS_RUNTIME_TOKEN \
-            --arg loadJSBuiltinsDynamically false \
-            --arg ccache '(import <nixpkgs> {}).sccache' \
-            --arg devTools '[]' \
-            --arg benchmarkTools '[]' \
-            ${{ endsWith(matrix.system, '-darwin') && '--arg withAmaro false --arg withSQLite false --arg extraConfigFlags ''["--without-inspector" "--without-node-options"]'' \' || '\' }}
-            --run '
-                make -C "$TAR_DIR" run-ci -j4 V=1 TEST_CI_ARGS="-p actions --measure-flakiness 9 --skip-tests=$CI_SKIP_TESTS"
-            '
+  # Builds and tests Node.js with shared libraries against every supported
+  # OpenSSL release version available in the repo-pinned nixpkgs. The default
+  # shared `openssl` from tools/nix/sharedLibDeps.nix is overridden per matrix
+  # entry, while all other shared libs remain at their defaults. Only runs on
+  # a single runner/system (aarch64-linux) to keep the matrix to a minimum.
+  build-openssl:
+    needs: build-aarch64-linux-v8
+    strategy:
+      fail-fast: false
+      matrix:
+        openssl: ${{ fromJSON(needs.build-aarch64-linux-v8.outputs.matrix) }}
+    name: 'aarch64-linux: with shared ${{ matrix.openssl.name }}'
+    uses: $/.github/workflows/build-shared.yml
+    with:
+      runner: ubuntu-24.04-arm
+      with-sccache: ${{ github.base_ref == 'main' || github.ref_name == 'main' }}
+      v8-nar: ${{ needs.build-aarch64-linux-v8.outputs.local-cache && 'libv8-aarch64-linux.nar' }}
+      pkcs11-store-test: ${{ matrix.openssl.attr == 'openssl_3_5' }}
+      # Override just the `openssl` attr of the default shared-lib set with
+      # the matrix-selected nixpkgs attribute (e.g. `openssl_3_6`). All
+      # other shared libs (brotli, cares, libuv, …) keep their defaults.
+      # `permittedInsecurePackages` whitelists just the matrix-selected
+      # release so EOL-with-extended-support cycles evaluate without relaxing
+      # nixpkgs' meta check globally.
+      extra-nix-flags: |
+        --arg sharedLibDeps "(import $TAR_DIR/tools/nix/sharedLibDeps.nix {}) // {
+            openssl = builtins.getAttr \"${{
+              !contains(matrix.openssl.attr, '$') && !contains(matrix.openssl.attr, '\"') && !contains(matrix.openssl.attr, '\') && !contains(matrix.openssl.attr, '`') && matrix.openssl.attr
+            }}\" (import $TAR_DIR/tools/nix/openssl-matrix.nix {});
+          }" \
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+  coverage:
+    needs: build-aarch64-linux-v8
+    name: 'aarch64-linux: coverage'
+    uses: $/.github/workflows/build-shared.yml
+    with:
+      runner: ubuntu-24.04-arm
+      coverage: true
+      with-sccache: ${{ github.base_ref == 'main' || github.ref_name == 'main' }}
+      v8-nar: ${{ needs.build-aarch64-linux-v8.outputs.local-cache && 'libv8-aarch64-linux.nar' }}
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}

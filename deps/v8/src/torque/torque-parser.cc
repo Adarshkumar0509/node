@@ -13,12 +13,12 @@
 
 #include "include/v8config.h"
 #include "src/common/globals.h"
-#include "src/flags/flags.h"
 #include "src/torque/ast.h"
 #include "src/torque/constants.h"
 #include "src/torque/declarations.h"
 #include "src/torque/earley-parser.h"
 #include "src/torque/global-context.h"
+#include "src/torque/torque-compiler.h"
 #include "src/torque/utils.h"
 
 namespace v8::internal::torque {
@@ -28,13 +28,6 @@ using TypeList = std::vector<TypeExpression*>;
 struct ExpressionWithSource {
   Expression* expression;
   std::string source;
-};
-
-struct TypeswitchCase {
-  SourcePosition pos;
-  std::optional<Identifier*> name;
-  TypeExpression* type;
-  Statement* block;
 };
 
 struct EnumEntry {
@@ -49,6 +42,10 @@ class BuildFlags : public base::ContextualClass<BuildFlags> {
     build_flags_["V8_EXTERNAL_CODE_SPACE"] = V8_EXTERNAL_CODE_SPACE_BOOL;
     build_flags_["TAGGED_SIZE_8_BYTES"] = TargetArchitecture::TaggedSize() == 8;
     build_flags_["V8_ENABLE_UNDEFINED_DOUBLE"] = V8_UNDEFINED_DOUBLE_BOOL;
+    build_flags_["V8_ENABLE_EXPERIMENTAL_TSA_BUILTINS"] =
+        V8_EXPERIMENTAL_TSA_BUILTINS_BOOL;
+    build_flags_["V8_ENABLE_EXPERIMENTAL_TSA_BUILTINS_WITHOUT_TQ_TO_TSA"] =
+        V8_EXPERIMENTAL_TSA_BUILTINS_BOOL && !V8_EXPERIMENTAL_TQ_TO_TSA_BOOL;
 #ifdef V8_INTL_SUPPORT
     build_flags_["V8_INTL_SUPPORT"] = true;
 #else
@@ -87,6 +84,16 @@ class BuildFlags : public base::ContextualClass<BuildFlags> {
 #else
     build_flags_["V8_ENABLE_DRUMBRAKE"] = false;
 #endif
+#ifdef V8_ENABLE_SEEDED_ARRAY_INDEX_HASH
+    build_flags_["V8_ENABLE_SEEDED_ARRAY_INDEX_HASH"] = true;
+#else
+    build_flags_["V8_ENABLE_SEEDED_ARRAY_INDEX_HASH"] = false;
+#endif
+#ifdef V8_IS_TSAN
+    build_flags_["V8_IS_TSAN"] = true;
+#else
+    build_flags_["V8_IS_TSAN"] = false;
+#endif
   }
   static bool GetFlag(const std::string& name, const char* production) {
     auto it = Get().build_flags_.find(name);
@@ -110,6 +117,12 @@ V8_EXPORT_PRIVATE const ParseResultTypeId ParseResultHolder<bool>::id =
 template <>
 V8_EXPORT_PRIVATE const ParseResultTypeId ParseResultHolder<int32_t>::id =
     ParseResultTypeId::kInt32;
+
+template <>
+V8_EXPORT_PRIVATE const ParseResultTypeId
+    ParseResultHolder<std::optional<int32_t>>::id =
+        ParseResultTypeId::kOptionalInt32;
+
 template <>
 V8_EXPORT_PRIVATE const ParseResultTypeId ParseResultHolder<double>::id =
     ParseResultTypeId::kDouble;
@@ -297,8 +310,6 @@ template <>
 V8_EXPORT_PRIVATE const ParseResultTypeId
     ParseResultHolder<GenericParameters>::id =
         ParseResultTypeId::kGenericParameters;
-
-namespace {
 
 bool ProcessIfAnnotation(ParseResultIterator* child_results);
 class AnnotationSet;
@@ -632,7 +643,7 @@ std::optional<ParseResult> MakeIntrinsicDeclaration(
   if (body) {
     declaration = MakeNode<TorqueMacroDeclaration>(
         false, name, std::optional<std::string>{}, args, return_type,
-        LabelAndTypesVector{}, false, body);
+        LabelAndTypesVector{}, false, false, body);
   } else {
     declaration = MakeNode<IntrinsicDeclaration>(name, args, return_type);
   }
@@ -735,10 +746,12 @@ class AnnotationSet {
 
 std::optional<ParseResult> MakeTorqueMacroDeclaration(
     ParseResultIterator* child_results) {
-  AnnotationSet annotations(child_results, {ANNOTATION_EXPORT},
+  AnnotationSet annotations(child_results,
+                            {ANNOTATION_EXPORT, ANNOTATION_SUPPORTS_TSA},
                             {ANNOTATION_IF, ANNOTATION_IFNOT});
   bool enabled = ProcessIfAnnotation(annotations);
   bool export_to_csa = annotations.Contains(ANNOTATION_EXPORT);
+  bool supports_tsa = annotations.Contains(ANNOTATION_SUPPORTS_TSA);
   auto transitioning = child_results->NextAs<bool>();
   auto operator_name = child_results->NextAs<std::optional<std::string>>();
   auto name = child_results->NextAs<Identifier*>();
@@ -757,7 +770,7 @@ std::optional<ParseResult> MakeTorqueMacroDeclaration(
   if (enabled) {
     CallableDeclaration* declaration = MakeNode<TorqueMacroDeclaration>(
         transitioning, name, operator_name, args, return_type,
-        std::move(labels), export_to_csa, body);
+        std::move(labels), export_to_csa, supports_tsa, body);
     result = {declaration};
     if (generic_parameters.empty()) {
       if (!body) ReportError("A non-generic declaration needs a body.");
@@ -871,7 +884,7 @@ std::optional<ParseResult> MakeMethodDeclaration(
   auto body = child_results->NextAs<Statement*>();
   Declaration* result = MakeNode<TorqueMacroDeclaration>(
       transitioning, name, operator_name, args, return_type, std::move(labels),
-      false, body);
+      false, false, body);
   return ParseResult{result};
 }
 
@@ -970,13 +983,16 @@ int GetAnnotationValue(const AnnotationSet& annotations, const char* name,
 
 std::optional<ParseResult> MakeTorqueBuiltinDeclaration(
     ParseResultIterator* child_results) {
-  AnnotationSet annotations(child_results,
-                            {ANNOTATION_CUSTOM_INTERFACE_DESCRIPTOR},
-                            {ANNOTATION_IF, ANNOTATION_INCREMENT_USE_COUNTER});
+  AnnotationSet annotations(
+      child_results,
+      {ANNOTATION_CUSTOM_INTERFACE_DESCRIPTOR, ANNOTATION_SUPPORTS_TSA},
+      {ANNOTATION_IF, ANNOTATION_IFNOT, ANNOTATION_INCREMENT_USE_COUNTER});
   const bool has_custom_interface_descriptor =
       annotations.Contains(ANNOTATION_CUSTOM_INTERFACE_DESCRIPTOR);
   std::optional<std::string> use_counter_name =
       annotations.GetStringParam(ANNOTATION_INCREMENT_USE_COUNTER);
+  const bool enabled = ProcessIfAnnotation(annotations);
+  const bool supports_tsa = annotations.Contains(ANNOTATION_SUPPORTS_TSA);
   auto transitioning = child_results->NextAs<bool>();
   auto javascript_linkage = child_results->NextAs<bool>();
   auto name = child_results->NextAs<Identifier*>();
@@ -992,7 +1008,7 @@ std::optional<ParseResult> MakeTorqueBuiltinDeclaration(
   auto body = child_results->NextAs<std::optional<Statement*>>();
   CallableDeclaration* declaration = MakeNode<TorqueBuiltinDeclaration>(
       transitioning, javascript_linkage, name, args, return_type,
-      has_custom_interface_descriptor, use_counter_name, body);
+      has_custom_interface_descriptor, supports_tsa, use_counter_name, body);
   Declaration* result = declaration;
   if (generic_parameters.empty()) {
     if (!body) ReportError("A non-generic declaration needs a body.");
@@ -1004,13 +1020,7 @@ std::optional<ParseResult> MakeTorqueBuiltinDeclaration(
     ReportError("@incrementUseCounter needs a body.");
   }
   std::vector<Declaration*> results;
-  if (std::optional<std::string> condition =
-          annotations.GetStringParam(ANNOTATION_IF)) {
-    if (!BuildFlags::GetFlag(*condition, ANNOTATION_IF)) {
-      return ParseResult{std::move(results)};
-    }
-  }
-  results.push_back(result);
+  if (enabled) results.push_back(result);
   return ParseResult{std::move(results)};
 }
 
@@ -1038,13 +1048,11 @@ std::optional<ParseResult> MakeClassDeclaration(
       child_results,
       {ANNOTATION_ABSTRACT, ANNOTATION_HAS_SAME_INSTANCE_TYPE_AS_PARENT,
        ANNOTATION_DO_NOT_GENERATE_CPP_CLASS, ANNOTATION_CUSTOM_CPP_CLASS,
-       ANNOTATION_CUSTOM_MAP, ANNOTATION_GENERATE_BODY_DESCRIPTOR,
-       ANNOTATION_EXPORT, ANNOTATION_DO_NOT_GENERATE_CAST,
+       ANNOTATION_CUSTOM_MAP, ANNOTATION_EXPORT,
+       ANNOTATION_DO_NOT_GENERATE_CAST,
        ANNOTATION_DO_NOT_GENERATE_INSTANCE_TYPE_CHECK,
-       ANNOTATION_GENERATE_UNIQUE_MAP, ANNOTATION_GENERATE_FACTORY_FUNCTION,
        ANNOTATION_HIGHEST_INSTANCE_TYPE_WITHIN_PARENT,
        ANNOTATION_LOWEST_INSTANCE_TYPE_WITHIN_PARENT,
-       ANNOTATION_CPP_OBJECT_DEFINITION,
        ANNOTATION_CPP_OBJECT_LAYOUT_DEFINITION},
       {ANNOTATION_RESERVE_BITS_IN_INSTANCE_TYPE,
        ANNOTATION_INSTANCE_TYPE_VALUE});
@@ -1055,17 +1063,14 @@ std::optional<ParseResult> MakeClassDeclaration(
   if (annotations.Contains(ANNOTATION_HAS_SAME_INSTANCE_TYPE_AS_PARENT)) {
     flags |= ClassFlag::kHasSameInstanceTypeAsParent;
   }
-  if (annotations.Contains(ANNOTATION_DO_NOT_GENERATE_INSTANCE_TYPE_CHECK)) {
-    flags |= ClassFlag::kDoNotGenerateInstanceTypeCheck;
-  }
   bool do_not_generate_cpp_class =
       annotations.Contains(ANNOTATION_DO_NOT_GENERATE_CPP_CLASS);
   if (annotations.Contains(ANNOTATION_CUSTOM_CPP_CLASS)) {
     Error(
         "@customCppClass is deprecated. Use 'extern' instead. "
-        "@generateBodyDescriptor, @generateUniqueMap, and "
-        "@generateFactoryFunction accomplish most of what '@export "
-        "@customCppClass' used to.");
+        "@generateUniqueMap accomplishes most of what '@export "
+        "@customCppClass' "
+        "used to.");
   }
   if (annotations.Contains(ANNOTATION_CUSTOM_MAP)) {
     Error(
@@ -1075,14 +1080,8 @@ std::optional<ParseResult> MakeClassDeclaration(
   if (annotations.Contains(ANNOTATION_DO_NOT_GENERATE_CAST)) {
     flags |= ClassFlag::kDoNotGenerateCast;
   }
-  if (annotations.Contains(ANNOTATION_GENERATE_BODY_DESCRIPTOR)) {
-    flags |= ClassFlag::kGenerateBodyDescriptor;
-  }
-  if (annotations.Contains(ANNOTATION_GENERATE_UNIQUE_MAP)) {
-    flags |= ClassFlag::kGenerateUniqueMap;
-  }
-  if (annotations.Contains(ANNOTATION_GENERATE_FACTORY_FUNCTION)) {
-    flags |= ClassFlag::kGenerateFactoryFunction;
+  if (annotations.Contains(ANNOTATION_DO_NOT_GENERATE_INSTANCE_TYPE_CHECK)) {
+    flags |= ClassFlag::kDoNotGenerateInstanceTypeCheck;
   }
   if (annotations.Contains(ANNOTATION_EXPORT)) {
     flags |= ClassFlag::kExport;
@@ -1092,9 +1091,6 @@ std::optional<ParseResult> MakeClassDeclaration(
   }
   if (annotations.Contains(ANNOTATION_LOWEST_INSTANCE_TYPE_WITHIN_PARENT)) {
     flags |= ClassFlag::kLowestInstanceTypeWithinParent;
-  }
-  if (annotations.Contains(ANNOTATION_CPP_OBJECT_DEFINITION)) {
-    flags |= ClassFlag::kCppObjectDefinition;
   }
   if (annotations.Contains(ANNOTATION_CPP_OBJECT_LAYOUT_DEFINITION)) {
     flags |= ClassFlag::kCppObjectLayoutDefinition;
@@ -1132,7 +1128,8 @@ std::optional<ParseResult> MakeClassDeclaration(
     flags |= ClassFlag::kUndefinedLayout;
   }
 
-  if (is_extern && body.has_value()) {
+  const bool is_shape = (flags & ClassFlag::kIsShape) != 0;
+  if (is_extern && body.has_value() && !is_shape) {
     if (!do_not_generate_cpp_class) {
       flags |= ClassFlag::kGenerateCppClassDefinitions;
     }
@@ -1170,7 +1167,7 @@ std::optional<ParseResult> MakeClassDeclaration(
   if (transient) abstract_type_flags |= AbstractTypeFlag::kTransient;
   TypeDeclaration* constexpr_decl = MakeNode<AbstractTypeDeclaration>(
       constexpr_name, abstract_type_flags, constexpr_extends,
-      generates ? UnwrapTNodeTypeName(*generates) : name->value);
+      generates ? *generates : name->value);
   constexpr_decl->pos = name->pos;
   result.push_back(constexpr_decl);
 
@@ -1283,22 +1280,36 @@ std::optional<ParseResult> MakeStructDeclaration(
 
 std::optional<ParseResult> MakeBitFieldStructDeclaration(
     ParseResultIterator* child_results) {
+  AnnotationSet annotations(child_results, {}, {ANNOTATION_CPP_SCOPE});
+  std::optional<std::string> cpp_scope =
+      annotations.GetStringParam(ANNOTATION_CPP_SCOPE);
   auto name = child_results->NextAs<Identifier*>();
   if (!IsValidTypeName(name->value)) {
     NamingConventionError("Bitfield struct", name, "UpperCamelCase");
   }
   auto extends = child_results->NextAs<TypeExpression*>();
   auto fields = child_results->NextAs<std::vector<BitFieldDeclaration>>();
-  Declaration* decl =
-      MakeNode<BitFieldStructDeclaration>(name, extends, std::move(fields));
+  Declaration* decl = MakeNode<BitFieldStructDeclaration>(
+      name, extends, std::move(fields), std::move(cpp_scope));
   return ParseResult{decl};
 }
 
 std::optional<ParseResult> MakeCppIncludeDeclaration(
     ParseResultIterator* child_results) {
+  auto include_selector = child_results->NextAs<std::optional<std::string>>();
   auto include_path = child_results->NextAs<std::string>();
+  IncludeSelector selector = IncludeSelector::kAny;
+  if (include_selector) {
+    if (include_selector.value() == "csa") {
+      selector = IncludeSelector::kCSA;
+    } else if (include_selector.value() == "tsa") {
+      selector = IncludeSelector::kTSA;
+    } else {
+      Error("'", include_selector.value(), "' is not a valid include selector");
+    }
+  }
   Declaration* result =
-      MakeNode<CppIncludeDeclaration>(std::move(include_path));
+      MakeNode<CppIncludeDeclaration>(std::move(include_path), selector);
   return ParseResult{result};
 }
 
@@ -1323,6 +1334,9 @@ std::optional<ParseResult> ProcessTorqueImportDeclaration(
 
 std::optional<ParseResult> MakeExternalBuiltin(
     ParseResultIterator* child_results) {
+  AnnotationSet annotations(child_results, {},
+                            {ANNOTATION_IF, ANNOTATION_IFNOT});
+  bool enabled = ProcessIfAnnotation(annotations);
   auto transitioning = child_results->NextAs<bool>();
   auto js_linkage = child_results->NextAs<bool>();
   auto name = child_results->NextAs<Identifier*>();
@@ -1336,7 +1350,9 @@ std::optional<ParseResult> MakeExternalBuiltin(
   if (!generic_parameters.empty()) {
     Error("External builtins cannot be generic.");
   }
-  return ParseResult{result};
+  std::vector<Declaration*> results;
+  if (enabled) results.push_back(result);
+  return ParseResult{std::move(results)};
 }
 
 std::optional<ParseResult> MakeExternalRuntime(
@@ -1605,8 +1621,9 @@ std::optional<ParseResult> MakeEnumDeclaration(
       if (generate_typed_constant) {
         // namespace Enum {
         //   const constexpr_constant_kEntry0: constexpr kEntry0 constexpr
-        //   'Enum::kEntry0'; const kEntry0 = %RawDownCast<T,
-        //   Base>(FromConstexpr<Enum>(constexpr_constant_kEntry0));
+        //       'Enum::kEntry0';
+        //   const kEntry0 = %RawDownCast<T, Base>(
+        //       FromConstexpr<Enum>(constexpr_constant_kEntry0));
         // }
         if (!generate_nonconstexpr) {
           Error(
@@ -1682,6 +1699,13 @@ std::optional<ParseResult> MakeTypeswitchStatement(
   CurrentSourcePosition::Scope matched_input_current_source_position(
       child_results->matched_input().pos);
 
+#ifdef V8_ENABLE_EXPERIMENTAL_TQ_TO_TSA
+  if (CurrentCompilerOptions::Get().output_tsa) {
+    Statement* result =
+        MakeNode<TypeswitchStatement>(expression, std::move(cases));
+    return ParseResult{result};
+  }
+#endif
   // typeswitch (expression) case (x1 : T1) {
   //   ...b1
   // } case (x2 : T2) {
@@ -1804,8 +1828,9 @@ std::optional<ParseResult> MakeVarDeclarationStatement(
 
   auto type = child_results->NextAs<std::optional<TypeExpression*>>();
   std::optional<Expression*> initializer;
-  if (child_results->HasNext())
+  if (child_results->HasNext()) {
     initializer = child_results->NextAs<Expression*>();
+  }
   if (!initializer && !type) {
     ReportError("Declaration is missing a type.");
   }
@@ -2250,7 +2275,8 @@ std::optional<ParseResult> MakeBitFieldDeclaration(
   auto name = child_results->NextAs<Identifier*>();
   auto type = child_results->NextAs<TypeExpression*>();
   auto num_bits = child_results->NextAs<int32_t>();
-  return ParseResult{BitFieldDeclaration{{name, type}, num_bits}};
+  auto offset = child_results->NextAs<std::optional<int32_t>>();
+  return ParseResult{BitFieldDeclaration{{name, type}, num_bits, offset}};
 }
 
 std::optional<ParseResult> ExtractAssignmentOperator(
@@ -2413,7 +2439,8 @@ struct TorqueGrammar : Grammar {
 
   // Result: std::string
   Symbol identifier = {Rule({Pattern(MatchIdentifier)}, YieldMatchedInput),
-                       Rule({Token("runtime")}, YieldMatchedInput)};
+                       Rule({Token("runtime")}, YieldMatchedInput),
+                       Rule({Token("type")}, YieldMatchedInput)};
 
   // Result: Identifier*
   Symbol name = {Rule({&identifier}, MakeIdentifier)};
@@ -2565,9 +2592,10 @@ struct TorqueGrammar : Grammar {
            MakeStructField)};
 
   // Result: BitFieldDeclaration
-  Symbol bitFieldDeclaration = {Rule({&name, Token(":"), &type, Token(":"),
-                                      &int32Literal, Token("bit"), Token(";")},
-                                     MakeBitFieldDeclaration)};
+  Symbol bitFieldDeclaration = {Rule(
+      {&name, Token(":"), &type, Token(":"), &int32Literal, Token("bit"),
+       Optional<int32_t>(Sequence({Token("at"), &int32Literal})), Token(";")},
+      MakeBitFieldDeclaration)};
 
   // Result: ParameterList
   Symbol parameterListNoVararg = {
@@ -2878,8 +2906,8 @@ struct TorqueGrammar : Grammar {
             ListAllowIfAnnotation<StructFieldExpression>(&structField),
             Token("}")},
            AsSingletonVector<Declaration*, MakeStructDeclaration>()),
-      Rule({Token("bitfield"), Token("struct"), &name, Token("extends"), &type,
-            Token("{"),
+      Rule({annotations, Token("bitfield"), Token("struct"), &name,
+            Token("extends"), &type, Token("{"),
             ListAllowIfAnnotation<BitFieldDeclaration>(&bitFieldDeclaration),
             Token("}")},
            AsSingletonVector<Declaration*, MakeBitFieldStructDeclaration>()),
@@ -2906,11 +2934,11 @@ struct TorqueGrammar : Grammar {
             TryOrDefault<GenericParameters>(&genericParameters),
             &typeListMaybeVarArgs, &returnType, optionalLabelList, Token(";")},
            MakeExternalMacro),
-      Rule({Token("extern"), CheckIf(Token("transitioning")),
+      Rule({annotations, Token("extern"), CheckIf(Token("transitioning")),
             CheckIf(Token("javascript")), Token("builtin"), &name,
             TryOrDefault<GenericParameters>(&genericParameters),
             &typeListMaybeVarArgs, &returnType, Token(";")},
-           AsSingletonVector<Declaration*, MakeExternalBuiltin>()),
+           MakeExternalBuiltin),
       Rule({Token("extern"), CheckIf(Token("transitioning")), Token("runtime"),
             &name, &typeListMaybeVarArgs, &returnType, Token(";")},
            AsSingletonVector<Declaration*, MakeExternalRuntime>()),
@@ -2931,7 +2959,10 @@ struct TorqueGrammar : Grammar {
             &genericSpecializationTypeList, &parameterListAllowVararg,
             &returnType, optionalLabelList, &block},
            MakeSpecializationDeclaration),
-      Rule({Token("#include"), &externalString},
+      Rule({Token("#include"),
+            Optional<std::string>(
+                Sequence({Token("["), &externalString, Token("]")})),
+            &externalString},
            AsSingletonVector<Declaration*, MakeCppIncludeDeclaration>()),
       Rule({CheckIf(Token("extern")), Token("enum"), &name,
             Optional<TypeExpression*>(Sequence({Token("extends"), &type})),
@@ -2954,11 +2985,42 @@ struct TorqueGrammar : Grammar {
                  Rule({&file, &declaration}, AddGlobalDeclarations), Rule({})};
 };
 
-}  // namespace
-
 void ParseTorque(const std::string& input) {
   BuildFlags::Scope build_flags_scope;
   TorqueGrammar().Parse(input);
+}
+
+namespace {
+
+// The annotation argument parsers run once per V8_TQ_TYPE / V8_TQ_EXTENT_NAME
+// argument; the grammar is immutable after construction, so build it once.
+TorqueGrammar& AnnotationGrammar() {
+  static TorqueGrammar* grammar = new TorqueGrammar();
+  return *grammar;
+}
+
+}  // namespace
+
+TypeExpression* ParseTorqueTypeExpression(const std::string& input) {
+  BuildFlags::Scope build_flags_scope;
+  TorqueGrammar& grammar = AnnotationGrammar();
+  std::optional<ParseResult> result =
+      grammar.Parse(&grammar.type, input, CurrentSourcePosition::Get());
+  if (!result.has_value()) {
+    ReportError("cannot parse Torque type expression: ", input);
+  }
+  return std::move(*result).Cast<TypeExpression*>();
+}
+
+Expression* ParseTorqueExpression(const std::string& input) {
+  BuildFlags::Scope build_flags_scope;
+  TorqueGrammar& grammar = AnnotationGrammar();
+  std::optional<ParseResult> result =
+      grammar.Parse(grammar.expression, input, CurrentSourcePosition::Get());
+  if (!result.has_value()) {
+    ReportError("cannot parse Torque expression: ", input);
+  }
+  return std::move(*result).Cast<Expression*>();
 }
 
 }  // namespace v8::internal::torque

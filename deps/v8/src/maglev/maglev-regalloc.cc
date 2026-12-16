@@ -40,6 +40,8 @@
 #include "src/codegen/s390/register-s390.h"
 #elif V8_TARGET_ARCH_PPC64
 #include "src/codegen/ppc/register-ppc.h"
+#elif V8_TARGET_ARCH_LOONG64
+#include "src/codegen/loong64/register-loong64.h"
 #else
 #error "Maglev does not supported this architecture."
 #endif
@@ -205,7 +207,7 @@ void StraightForwardRegisterAllocator::ApplyPatches(BasicBlock* block) {
 }
 
 ProcessingState StraightForwardRegisterAllocator::GetCurrentState() {
-  return ProcessingState(graph_->end(), block_it_);
+  return ProcessingState(graph_, current_block_id_);
 }
 
 StraightForwardRegisterAllocator::StraightForwardRegisterAllocator(
@@ -374,11 +376,13 @@ void StraightForwardRegisterAllocator::PrintLiveRegs() const {
 
 void StraightForwardRegisterAllocator::AllocateRegisters() {
   if (v8_flags.trace_maglev_regalloc) {
-    printing_visitor_.reset(new MaglevPrintingVisitor(std::cout));
+    printing_visitor_.reset(
+        new MaglevPrintingVisitor(std::cout, graph_, MaglevPhase::kRegAlloc));
     printing_visitor_->PreProcessGraph(graph_);
   }
 
-  for (const auto& [ref, constant] : graph_->constants()) {
+  // LINT.IfChange(maglev_constant_nodes)
+  for (const auto& [ref, constant] : graph_->heap_constants()) {
     constant->regalloc_info()->SetConstantLocation();
     USE(ref);
   }
@@ -410,6 +414,10 @@ void StraightForwardRegisterAllocator::AllocateRegisters() {
     constant->regalloc_info()->SetConstantLocation();
     USE(value);
   }
+  for (const auto& [value, constant] : graph_->holey_float64()) {
+    constant->regalloc_info()->SetConstantLocation();
+    USE(value);
+  }
   for (const auto& [value, constant] : graph_->heap_number()) {
     constant->regalloc_info()->SetConstantLocation();
     USE(value);
@@ -418,9 +426,11 @@ void StraightForwardRegisterAllocator::AllocateRegisters() {
     constant->regalloc_info()->SetConstantLocation();
     USE(ref);
   }
+  // LINT.ThenChange()
 
-  for (block_it_ = graph_->begin(); block_it_ != graph_->end(); ++block_it_) {
-    BasicBlock* block = *block_it_;
+  for (current_block_id_ = 0; current_block_id_ < graph_->num_blocks();
+       current_block_id_++) {
+    BasicBlock* block = graph_->blocks()[current_block_id_];
     DCHECK(!block->is_dead());
     current_node_ = nullptr;
 
@@ -472,7 +482,7 @@ void StraightForwardRegisterAllocator::AllocateRegisters() {
           } else if (control->Is<Return>()) {
             printing_visitor_->os() << " " << control->id() << ".";
             break;
-          } else if (control->Is<Deopt>() || control->Is<Abort>()) {
+          } else if (control->Is<TerminalControlNode>()) {
             printing_visitor_->os() << " " << control->id() << "✖️";
             break;
           }
@@ -539,6 +549,9 @@ void StraightForwardRegisterAllocator::AllocateRegisters() {
                         kSystemPointerSize +
                     interpreter::Register::receiver().index()));
             phi->result().SetAllocated(phi->regalloc_info()->spill_slot());
+#ifdef V8_COMPRESS_POINTERS
+            phi->SetTaggedResultNeedsDecompress();
+#endif
             // Break once both accumulator and receiver have been processed.
             break;
           }
@@ -736,7 +749,8 @@ GET_NODE_RESULT_REGISTER_T(DoubleRegister, AssignedDoubleRegister)
 }  // namespace
 #endif  // DEBUG
 
-void StraightForwardRegisterAllocator::AllocateNode(Node* node) {
+void StraightForwardRegisterAllocator::AllocateNode(NodeBase* node) {
+  DCHECK(node->Is<Node>() || node->Is<Throw>());
   // We shouldn't be visiting any gap moves during allocation, we should only
   // have inserted gap moves in past visits.
   DCHECK(!node->Is<GapMove>());
@@ -802,13 +816,19 @@ void StraightForwardRegisterAllocator::AllocateNode(Node* node) {
     printing_visitor_->os() << "\n";
   }
 
-  // Result register should not be in temporaries.
-  DCHECK_IMPLIES(GetNodeResultRegister(node) != Register::no_reg(),
-                 !node->regalloc_info()->general_temporaries().has(
-                     GetNodeResultRegister(node)));
-  DCHECK_IMPLIES(GetNodeResultDoubleRegister(node) != DoubleRegister::no_reg(),
-                 !node->regalloc_info()->double_temporaries().has(
-                     GetNodeResultDoubleRegister(node)));
+#ifdef DEBUG
+  if (node->Is<ValueNode>()) {
+    // Result register should not be in temporaries.
+    ValueNode* as_value_node = node->Cast<ValueNode>();
+    DCHECK_IMPLIES(GetNodeResultRegister(as_value_node) != Register::no_reg(),
+                   !node->regalloc_info()->general_temporaries().has(
+                       GetNodeResultRegister(as_value_node)));
+    DCHECK_IMPLIES(
+        GetNodeResultDoubleRegister(as_value_node) != DoubleRegister::no_reg(),
+        !node->regalloc_info()->double_temporaries().has(
+            GetNodeResultDoubleRegister(as_value_node)));
+  }
+#endif
 
   // All the temporaries should be free by the end.
   DCHECK_EQ(
@@ -891,8 +911,9 @@ void StraightForwardRegisterAllocator::AllocateNodeResult(ValueNode* node) {
       Input input = node->input(operand.input_index());
       node->result().SetAllocated(ForceAllocate(input, node));
       // Clear any hint that (probably) comes from this constraint.
-      if (node->regalloc_info()->has_hint())
+      if (node->regalloc_info()->has_hint()) {
         input.node()->regalloc_info()->clear_hint();
+      }
       break;
     }
 
@@ -946,8 +967,9 @@ void StraightForwardRegisterAllocator::DropRegisterValue(
   // Return if the removed value already has another register or is loadable
   // from memory.
   if (node->regalloc_info()->has_register() ||
-      node->regalloc_info()->is_loadable())
+      node->regalloc_info()->is_loadable()) {
     return;
+  }
   // Try to move the value to another register. Do so without blocking that
   // register, as we may still want to use it elsewhere.
   if (!registers.UnblockedFreeIsEmpty() && !force_spill) {
@@ -1058,8 +1080,9 @@ void StraightForwardRegisterAllocator::AllocateControlNode(ControlNode* node,
                                                            BasicBlock* block) {
   current_node_ = node;
 
-  // Control nodes can't lazy deopt at the moment.
-  DCHECK(!node->properties().can_lazy_deopt());
+  // Only Throw can lazy deopt and throw so far.
+  DCHECK_EQ(node->properties().can_lazy_deopt(), node->Is<Throw>());
+  DCHECK_EQ(node->properties().can_throw(), node->Is<Throw>());
 
   if (node->Is<Abort>()) {
     // Do nothing.
@@ -1091,6 +1114,8 @@ void StraightForwardRegisterAllocator::AllocateControlNode(ControlNode* node,
     if (v8_flags.trace_maglev_regalloc) {
       printing_visitor_->Process(node, GetCurrentState());
     }
+  } else if (node->Is<Throw>()) {
+    AllocateNode(node);
   } else if (auto unconditional = node->TryCast<UnconditionalControlNode>()) {
     // No temporaries.
     DCHECK(node->regalloc_info()->general_temporaries().is_empty());
@@ -1115,9 +1140,15 @@ void StraightForwardRegisterAllocator::AllocateControlNode(ControlNode* node,
           UpdateUse(phi->input(predecessor_id));
         }
       }
+    } else if (target->is_edge_split_block()) {
+      // MaglevOptimizer can rewrite control flow when folding conditionals.
+      // This can make a spurious edge split block connected by unconditional
+      // jumps.
+      // TODO(victorgomes): consider eliminating those empty blocks before
+      // regalloc.
+      InitializeEmptyBlockRegisterValues(node, target);
     } else {
       // Fallthrough.
-      DCHECK(!target->is_edge_split_block());
       DCHECK_EQ(unconditional->id() + 1, target->first_id());
       DCHECK(AllUsedRegistersLiveAt(target));
     }
@@ -1256,7 +1287,8 @@ void StraightForwardRegisterAllocator::AddMoveBeforeCurrentNode(
   if (compilation_info_->has_graph_labeller()) {
     graph_labeller()->RegisterNode(gap_move);
   }
-  BasicBlock* block = *block_it_;
+
+  BasicBlock* block = graph_->blocks()[current_block_id_];
   if (node_it_ == block->nodes().end()) {
     DCHECK(current_node_->Is<ControlNode>());
     // We're at the control node, so append instead.
@@ -1817,13 +1849,6 @@ compiler::AllocatedOperand StraightForwardRegisterAllocator::AllocateRegister(
 }
 
 namespace {
-template <typename RegisterT>
-static RegisterT GetRegisterHint(const compiler::InstructionOperand& hint) {
-  if (hint.IsInvalid()) return RegisterT::no_reg();
-  DCHECK(hint.IsUnallocated());
-  return RegisterT::from_code(
-      compiler::UnallocatedOperand::cast(hint).fixed_register_index());
-}
 
 }  // namespace
 
@@ -2271,8 +2296,9 @@ void StraightForwardRegisterAllocator::HoistLoopSpills(BasicBlock* target) {
 
 void StraightForwardRegisterAllocator::InitializeBranchTargetRegisterValues(
     ControlNode* source, BasicBlock* target) {
-  MergePointRegisterState& target_state = target->state()->register_state();
-  DCHECK(!target_state.is_initialized());
+  DCHECK(!target->state()->has_register_state());
+  MergePointRegisterState* target_state =
+      compilation_info_->zone()->New<MergePointRegisterState>();
   auto init = [&](auto& registers, auto reg, RegisterState& state) {
     ValueNode* node = nullptr;
     DCHECK(registers.blocked().is_empty());
@@ -2285,7 +2311,8 @@ void StraightForwardRegisterAllocator::InitializeBranchTargetRegisterValues(
   HoistLoopReloads(target, general_registers_);
   HoistLoopReloads(target, double_registers_);
   HoistLoopSpills(target);
-  ForEachMergePointRegisterState(target_state, init);
+  ForEachMergePointRegisterState(*target_state, init);
+  target->state()->set_register_state(target_state);
 }
 
 void StraightForwardRegisterAllocator::InitializeEmptyBlockRegisterValues(
@@ -2294,7 +2321,6 @@ void StraightForwardRegisterAllocator::InitializeEmptyBlockRegisterValues(
   MergePointRegisterState* register_state =
       compilation_info_->zone()->New<MergePointRegisterState>();
 
-  DCHECK(!register_state->is_initialized());
   auto init = [&](auto& registers, auto reg, RegisterState& state) {
     ValueNode* node = nullptr;
     DCHECK(registers.blocked().is_empty());
@@ -2316,11 +2342,11 @@ void StraightForwardRegisterAllocator::MergeRegisterValues(ControlNode* control,
     return InitializeEmptyBlockRegisterValues(control, target);
   }
 
-  MergePointRegisterState& target_state = target->state()->register_state();
-  if (!target_state.is_initialized()) {
+  if (!target->state()->has_register_state()) {
     // This is the first block we're merging, initialize the values.
     return InitializeBranchTargetRegisterValues(control, target);
   }
+  MergePointRegisterState& target_state = target->state()->register_state();
 
   if (v8_flags.trace_maglev_regalloc) {
     printing_visitor_->os() << "Merging registers...\n";
@@ -2380,7 +2406,7 @@ void StraightForwardRegisterAllocator::MergeRegisterValues(ControlNode* control,
       // This can only happen for conversion nodes, as they can split and take
       // over the liveness of the node they are converting.
       // TODO(v8:7700): Overeager DCHECK.
-      // DCHECK(node->properties().is_conversion());
+      // DCHECK(node->is_conversion());
       if (v8_flags.trace_maglev_regalloc) {
         printing_visitor_->os()
             << "  " << reg << " - can't load " << PrintNodeLabel(node)
@@ -2429,7 +2455,7 @@ void StraightForwardRegisterAllocator::MergeRegisterValues(ControlNode* control,
       // TODO(v8:7700): This DCHECK is overeager, {incoming} can be a Phi node
       // containing conversion nodes.
       // DCHECK_IMPLIES(!IsInRegister(target_state, incoming),
-      //                incoming->properties().is_conversion());
+      //                incoming->is_conversion());
       if (v8_flags.trace_maglev_regalloc) {
         printing_visitor_->os()
             << "  " << reg << " - can't load incoming "

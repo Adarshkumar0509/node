@@ -39,6 +39,10 @@ class GCCallbacks final {
     AllowGarbageCollection scope;
     for (const CallbackData& callback_data : callbacks_) {
       if (gc_type & callback_data.gc_type) {
+        Isolate* isolate = reinterpret_cast<Isolate*>(callback_data.isolate);
+        USE(isolate);
+        DCHECK(!AllowJavascriptExecution::IsAllowed(isolate));
+        DCHECK(!AllowJSObjectModification::IsAllowed(isolate));
         callback_data.callback(callback_data.isolate, gc_type,
                                gc_callback_flags, callback_data.user_data);
       }
@@ -84,13 +88,20 @@ class GCCallbacks final {
 // relocated. Note that in order to do so `Iterate()` may be invoked more than
 // once per GC.
 //
+// Users can also override `GCEpilogueInSafepoint`. This method gets called once
+// at the end of a GC.
+//
 // Note that an object implementing GCRootsProvider still needs to be registered
-// with a thread (=LocalHeap/LocalIsolate) using GCRootsProviderScope.
+// with a thread (=LocalHeap/LocalIsolate) using GCRootsProviderScope. Some
+// roots like e.g. IdentityMap are passed around between threads, such objects
+// can be registered on a global list in Heap using
+// Heap::AddGlobalGCRootsProvider.
 class GCRootsProvider {
  public:
   virtual ~GCRootsProvider() {}
 
   virtual void Iterate(RootVisitor* v) = 0;
+  virtual void GCEpilogueInSafepoint(GCType gc_type) {}
 };
 
 class GCCallbacksInSafepoint final {
@@ -115,8 +126,9 @@ class GCCallbacksInSafepoint final {
   void Invoke(GCType gc_type) const {
     DisallowGarbageCollection scope;
     for (const CallbackData& callback_data : callbacks_) {
-      if (callback_data.gc_type_ & gc_type)
+      if (callback_data.gc_type_ & gc_type) {
         callback_data.callback(callback_data.user_data);
+      }
     }
   }
 

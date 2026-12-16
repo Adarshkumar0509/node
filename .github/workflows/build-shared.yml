@@ -1,0 +1,176 @@
+name: Build Node.js (shared libraries)
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: The runner to use for the job.
+        required: true
+        type: string
+      coverage:
+        description: Whether to run coverage
+        type: boolean
+        required: false
+        default: false
+      extra-nix-flags:
+        description: Additional CLI arguments appended to the nix-shell invocation.
+        required: false
+        type: string
+        default: ''
+      with-sccache:
+        description: Whether to enable sccache
+        required: false
+        type: boolean
+        default: false
+      v8-nar:
+        description: An optional name for the NAR archive for V8 that needs to be downloaded
+        required: false
+        type: string
+        default: ''
+      pkcs11-store-test:
+        description: Whether to enable the PKCS#11-backed crypto STORE test
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      CACHIX_AUTH_TOKEN:
+        description: Cachix auth token for nodejs.cachix.org.
+        required: false
+
+permissions: {}
+
+env:
+  FLAKY_TESTS: keep_retrying
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          path: tarballs
+          pattern: '*.tar.gz'
+          merge-multiple: true
+
+      - name: Extract tarball
+        shell: bash
+        run: |
+          tar xzf tarballs/*.tar.gz -C "$RUNNER_TEMP"
+          echo "TAR_DIR=$RUNNER_TEMP/$(basename tarballs/*.tar.gz .tar.gz)" >> "$GITHUB_ENV"
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877  # v32.1.0
+        with:
+          extra_nix_config: sandbox = true
+          install_url: ${{ inputs.runner == 'macos-15-intel' && 'https://releases.nixos.org/nix/nix-2.35.6/install' || '' }}
+          install_sha256: ${{ inputs.runner == 'macos-15-intel' && '6f7bf206efb54cd4941fb274930dbc74fdfc16fcb06757ef261c8d7d69cfd60e' || '' }}
+
+      - name: Build Cachix
+        if: ${{ inputs.runner == 'macos-15-intel' }}
+        id: build_cachix
+        run: |
+          nix-build --no-out-link -I "nixpkgs=$TAR_DIR/tools/nix/pkgs.nix" -E '(import <nixpkgs> {}).cachix'
+          {
+            printf "BIN="
+            nix-instantiate --eval --raw -I "nixpkgs=$TAR_DIR/tools/nix/pkgs.nix" -E 'with (import <nixpkgs> {});lib.getExe cachix'
+            printf '\n'
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866  # v17
+        with:
+          name: nodejs
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachixBin: ${{ steps.build_cachix.outputs.BIN || '' }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        if: inputs.v8-nar
+        with:
+          name: ${{ inputs.v8-nar }}
+
+      - name: Configure sccache
+        if: inputs.with-sccache
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        with:
+          script: |
+            core.exportVariable('SCCACHE_GHA_ENABLED', 'on');
+            core.exportVariable('ACTIONS_CACHE_SERVICE_V2', 'on');
+            core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+            core.exportVariable('NIX_SCCACHE', '(import <nixpkgs> {}).sccache');
+
+      # Using `nix-instantiate` here to skip re-evaluating the Nix expression at each step.
+      # It also avoids repeating the `--arg` flags.
+      - name: Instantiate CI shell
+        id: nix-shell
+        run: |
+          {
+            printf "CI_SHELL_DRV="
+            nix-instantiate \
+              -I "nixpkgs=$TAR_DIR/tools/nix/pkgs.nix" \
+              --arg ccache "${NIX_SCCACHE:-null}" \
+              --arg coverage ${{ inputs.coverage }} \
+              --arg pkcs11 ${{ inputs.pkcs11-store-test }} \
+              ${{ inputs.v8-nar && format('--arg useSeparateDerivationForV8 "$(nix-store --import < {0})"', inputs.v8-nar) || '' }} \
+              ${{ inputs.extra-nix-flags }} \
+              "$TAR_DIR/tools/nix/ci-shell.nix"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build Node.js
+        shell: bash
+        run: |
+          nix-shell \
+            -I "nixpkgs=$TAR_DIR/tools/nix/pkgs.nix" \
+            --pure --keep TAR_DIR \
+            --keep SCCACHE_GHA_ENABLED --keep ACTIONS_CACHE_SERVICE_V2 --keep ACTIONS_RESULTS_URL --keep ACTIONS_RUNTIME_TOKEN \
+            --run '
+                make -C "$TAR_DIR" build-ci -j4 V=1
+            ' "$CI_SHELL"
+        env:
+          CI_SHELL: ${{ steps.nix-shell.outputs.CI_SHELL_DRV }}
+
+      - name: Run tests
+        run: |
+          nix-shell \
+            -I "nixpkgs=$TAR_DIR/tools/nix/pkgs.nix" \
+            --pure --keep TAR_DIR --keep FLAKY_TESTS \
+            ${{ inputs.coverage && '--keep NODE_V8_COVERAGE' || '' }} \
+            --keep SCCACHE_GHA_ENABLED --keep ACTIONS_CACHE_SERVICE_V2 --keep ACTIONS_RESULTS_URL --keep ACTIONS_RUNTIME_TOKEN \
+            --run '
+              make -C "$TAR_DIR" ${{ inputs.coverage && 'test-cov' || 'test-ci' }} -j4 V=1 \
+                TEST_CI_ARGS="-p actions --measure-flakiness 9 --skip-tests=$CI_SKIP_TESTS"
+            ' "$CI_SHELL"
+        env:
+          CI_SHELL: ${{ steps.nix-shell.outputs.CI_SHELL_DRV }}
+          NODE_V8_COVERAGE: coverage/tmp
+
+      - name: Report JS coverage
+        if: inputs.coverage
+        working-directory: ${{ env.TAR_DIR }}
+        run: npx c8 report --check-coverage
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+
+      - name: Report C++ coverage
+        if: inputs.coverage
+        working-directory: ${{ env.TAR_DIR }}
+        run: |
+          nix-shell \
+            -I "nixpkgs=$TAR_DIR/tools/nix/pkgs.nix" \
+            --pure --keep TAR_DIR \
+            --keep SCCACHE_GHA_ENABLED --keep ACTIONS_CACHE_SERVICE_V2 --keep ACTIONS_RESULTS_URL --keep ACTIONS_RUNTIME_TOKEN \
+            --run '
+              gcovr --object-directory=out -v --filter src --xml -o ./coverage/coverage-cxx.xml --root="$TAR_DIR"
+            ' "$CI_SHELL"
+        env:
+          CI_SHELL: ${{ steps.nix-shell.outputs.CI_SHELL_DRV }}
+
+      # Clean temporary output from gcov and c8, so that it's not uploaded:
+      - name: Clean coverage tmp files
+        if: inputs.coverage
+        run: rm -rf "$TAR_DIR/coverage/tmp"
+
+      - name: Upload coverage data
+        if: inputs.coverage
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        with:
+          working-directory: ${{ env.TAR_DIR }}
+          directory: ${{ env.TAR_DIR }}/coverage

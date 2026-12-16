@@ -5,10 +5,10 @@ const common = require('../common');
 if (!common.hasCrypto)
   common.skip('missing crypto');
 
-const { hasOpenSSL } = require('../common/crypto');
+const { isBoringSSL } = require('../common/crypto');
 
-if (!hasOpenSSL(3))
-  common.skip('requires OpenSSL >= 3');
+if (isBoringSSL)
+  common.skip('KMAC is not supported by BoringSSL');
 
 const assert = require('assert');
 const { subtle } = globalThis.crypto;
@@ -17,10 +17,14 @@ const vectors = require('../fixtures/crypto/kmac')();
 
 async function testVerify({ algorithm,
                             key,
+                            keyLength,
                             data,
                             customization,
-                            length,
+                            outputLength,
                             expected }) {
+  const importAlgorithm = keyLength === undefined ?
+    { name: algorithm } :
+    { name: algorithm, length: keyLength };
   const [
     verifyKey,
     noVerifyKey,
@@ -29,13 +33,13 @@ async function testVerify({ algorithm,
     subtle.importKey(
       'raw-secret',
       key,
-      { name: algorithm },
+      importAlgorithm,
       false,
       ['verify']),
     subtle.importKey(
       'raw-secret',
       key,
-      { name: algorithm },
+      importAlgorithm,
       false,
       ['sign']),
     subtle.generateKey(
@@ -46,7 +50,7 @@ async function testVerify({ algorithm,
 
   const signParams = {
     name: algorithm,
-    length,
+    outputLength,
     customization,
   };
 
@@ -69,7 +73,7 @@ async function testVerify({ algorithm,
   // Test failure when using the wrong algorithms
   await assert.rejects(
     subtle.verify(signParams, keyPair.publicKey, expected, data), {
-      message: /Unable to use this key to verify/
+      message: /Key algorithm mismatch/
     });
 
   // Test failure when signature is altered
@@ -112,17 +116,21 @@ async function testVerify({ algorithm,
   {
     assert(!(await subtle.verify({
       ...signParams,
-      length: length === 256 ? 512 : 256,
+      outputLength: outputLength === 256 ? 512 : 256,
     }, verifyKey, expected, data)));
   }
 }
 
 async function testSign({ algorithm,
                           key,
+                          keyLength,
                           data,
                           customization,
-                          length,
+                          outputLength,
                           expected }) {
+  const importAlgorithm = keyLength === undefined ?
+    { name: algorithm } :
+    { name: algorithm, length: keyLength };
   const [
     signKey,
     noSignKey,
@@ -131,13 +139,13 @@ async function testSign({ algorithm,
     subtle.importKey(
       'raw-secret',
       key,
-      { name: algorithm },
+      importAlgorithm,
       false,
       ['verify', 'sign']),
     subtle.importKey(
       'raw-secret',
       key,
-      { name: algorithm },
+      importAlgorithm,
       false,
       ['verify']),
     subtle.generateKey(
@@ -148,7 +156,7 @@ async function testSign({ algorithm,
 
   const signParams = {
     name: algorithm,
-    length,
+    outputLength,
     customization,
   };
 
@@ -177,7 +185,7 @@ async function testSign({ algorithm,
   // Test failure when using the wrong algorithms
   await assert.rejects(
     subtle.sign(signParams, keyPair.privateKey, data), {
-      message: /Unable to use this key to sign/
+      message: /Key algorithm mismatch/
     });
 }
 
@@ -190,4 +198,65 @@ async function testSign({ algorithm,
   }
 
   await Promise.all(variations);
+})().then(common.mustCall());
+
+(async function() {
+  const key = await subtle.importKey(
+    'raw-secret',
+    new Uint8Array(16),
+    { name: 'KMAC128' },
+    false,
+    ['sign', 'verify']);
+  const algorithm = {
+    name: 'KMAC128',
+    outputLength: 16,
+    customization: new Uint8Array(),
+  };
+  const data = new Uint8Array([1, 2, 3]);
+
+  const signature = await subtle.sign(algorithm, key, data);
+  assert.strictEqual(signature.byteLength, 2);
+  assert(await subtle.verify(algorithm, key, signature, data));
+
+  const signature128 = await subtle.sign({
+    ...algorithm,
+    outputLength: 128,
+  }, key, data);
+  assert.strictEqual(signature128.byteLength, 16);
+  assert(await subtle.verify({
+    ...algorithm,
+    outputLength: 128,
+  }, key, signature128, data));
+
+  const invalidSignature = new Uint8Array(signature);
+  invalidSignature[0] ^= 0b00000001;
+  assert(!(await subtle.verify(algorithm, key, invalidSignature, data)));
+
+  const nonByteOutput = { ...algorithm, outputLength: 9 };
+  await assert.rejects(
+    subtle.sign(nonByteOutput, key, data),
+    { name: 'NotSupportedError', message: 'Invalid KmacParams outputLength' });
+  await assert.rejects(
+    subtle.verify(nonByteOutput, key, signature, data),
+    { name: 'NotSupportedError', message: 'Invalid KmacParams outputLength' });
+
+  await assert.rejects(
+    subtle.importKey(
+      'raw-secret',
+      new Uint8Array([0xff, 0xff, 0xff, 0xff]),
+      { name: 'KMAC128', length: 25 },
+      false,
+      ['sign', 'verify']),
+    { name: 'NotSupportedError', message: 'Invalid key length' });
+})().then(common.mustCall());
+
+(async function() {
+  for (const name of ['KMAC128', 'KMAC256']) {
+    for (const byteLength of [0, 1, 2, 3]) {
+      await assert.rejects(
+        subtle.importKey(
+          'raw-secret', new Uint8Array(byteLength), name, true, ['sign', 'verify']),
+        { name: 'NotSupportedError', message: 'Invalid key length' });
+    }
+  }
 })().then(common.mustCall());
